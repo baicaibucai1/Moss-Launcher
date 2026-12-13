@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use url::Url;
 
+pub mod v2;
+
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PACK_CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_FILES: usize = 20_000;
@@ -20,6 +22,8 @@ pub const MAX_PACK_METADATA_BYTES: u64 = 64 * 1024;
 pub const ACCOUNT_API_SCHEMA_VERSION: u32 = 1;
 pub const RECOVERY_CODE_LENGTH: usize = 6;
 pub const MAX_SKIN_BYTES: u64 = 256 * 1024;
+pub const HOME_PATH: &str = "/v1/home";
+pub const MAX_HOME_BYTES: usize = 1024 * 1024;
 pub const RECOVERY_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const DEVICE_PROOF_HEX_LENGTH: usize = 32;
 const DEVICE_PROOF_DOMAIN: &[u8] = b"mossbridge-device-proof-v1\0";
@@ -500,6 +504,16 @@ pub fn validate_pack_catalog(catalog: &PackCatalog, catalog_url: &str) -> Result
 }
 
 pub fn validate_file_entries(files: &[ServerFile]) -> Result<u64> {
+    validate_file_records(
+        files
+            .iter()
+            .map(|file| (file.path.as_str(), file.sha256.as_str(), file.size)),
+    )
+}
+
+fn validate_file_records<'a>(
+    files: impl ExactSizeIterator<Item = (&'a str, &'a str, u64)>,
+) -> Result<u64> {
     if files.len() > MAX_MANIFEST_FILES {
         bail!("manifest contains too many files");
     }
@@ -507,32 +521,26 @@ pub fn validate_file_entries(files: &[ServerFile]) -> Result<u64> {
     let mut normalized_paths = Vec::with_capacity(files.len());
     let mut seen_paths = HashSet::with_capacity(files.len());
     let mut total_bytes = 0_u64;
-    for file in files {
-        validate_relative_path(&file.path, "update file path", false)?;
-        if file.path.len() > MAX_PATH_BYTES {
-            bail!("update path exceeds {MAX_PATH_BYTES} bytes: {}", file.path);
+    for (path, sha256, size) in files {
+        validate_relative_path(path, "update file path", false)?;
+        if path.len() > MAX_PATH_BYTES {
+            bail!("update path exceeds {MAX_PATH_BYTES} bytes: {path}");
         }
-        if file.path.split('/').count() > MAX_PATH_SEGMENTS {
-            bail!(
-                "update path exceeds {MAX_PATH_SEGMENTS} segments: {}",
-                file.path
-            );
+        if path.split('/').count() > MAX_PATH_SEGMENTS {
+            bail!("update path exceeds {MAX_PATH_SEGMENTS} segments: {path}");
         }
-        let normalized = file.path.to_lowercase();
+        let normalized = path.to_lowercase();
         if !seen_paths.insert(normalized.clone()) {
-            bail!("duplicate update path: {}", file.path);
+            bail!("duplicate update path: {path}");
         }
-        if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            bail!("invalid SHA-256 for {}", file.path);
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("invalid SHA-256 for {path}");
         }
-        if file.size > MAX_CLIENT_FILE_BYTES {
-            bail!(
-                "update file exceeds {MAX_CLIENT_FILE_BYTES} bytes: {}",
-                file.path
-            );
+        if size > MAX_CLIENT_FILE_BYTES {
+            bail!("update file exceeds {MAX_CLIENT_FILE_BYTES} bytes: {path}");
         }
         total_bytes = total_bytes
-            .checked_add(file.size)
+            .checked_add(size)
             .context("manifest total size overflow")?;
         if total_bytes > MAX_CLIENT_TOTAL_BYTES {
             bail!("manifest total size exceeds {MAX_CLIENT_TOTAL_BYTES} bytes");

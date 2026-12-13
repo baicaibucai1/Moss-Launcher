@@ -105,4 +105,5 @@ export interface JavaInstallProgress {
 export interface SelectedPack {
   path: string;
   inspection: PackInspection;
+  ownerId?: string | null;
 }

@@ -102,7 +102,7 @@ export function loadSettings(): Settings {
           ? Math.min(16384, Math.max(512, saved.memoryMb))
           : DEFAULT_SETTINGS.memoryMb,
       server:
-        typeof saved.server === "string" && saved.server.trim()
+        typeof saved.server === "string"
           ? saved.server
           : DEFAULT_SETTINGS.server,
       oauthClientId:

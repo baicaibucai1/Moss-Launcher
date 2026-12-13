@@ -34,6 +34,7 @@ export interface JavaInstallResult {
   path: string;
   version: string;
   major: number;
+  taskId: string;
 }
 
 export interface PreparedGame {
@@ -48,24 +49,266 @@ export interface GameInstance {
   name: string;
   server: string;
   gameRoot: string;
+  runtimeRoot: string;
   minecraftVersion: string | null;
   loader: PackLoader | null;
   autoJoin: boolean;
   active: boolean;
+  account: string | null;
+  java: {
+    path: string | null;
+    major: number | null;
+  };
+  memoryMb: number;
+  jvmArgs: string[];
+  gameArgs: string[];
+  isolation: "shared" | "modded" | "full";
+  managedFilesVersion: number;
+  manifestError?: string;
 }
 
 export interface InstanceList {
   activeId: string;
   installRoot: string;
   instances: GameInstance[];
+  recoveryIssues?: InstanceRecoveryIssue[];
+}
+
+export interface InstanceRecoveryIssue {
+  id: string;
+  directory: string;
+  message: string;
 }
 
 export interface CreateInstanceRequest {
   name: string;
-  server: string;
+  server?: string;
   autoJoin?: boolean;
   minecraftVersion?: string | null;
   loader?: PackLoader | null;
+  account?: string | null;
+  java?: {
+    path?: string | null;
+    major?: number | null;
+  };
+  memoryMb?: number;
+  jvmArgs?: string[];
+  gameArgs?: string[];
+  isolation?: "shared" | "modded" | "full";
+}
+
+export interface MinecraftVersionEntry {
+  id: string;
+  versionType: string;
+  releaseTime: string;
+  url: string;
+  sha1: string | null;
+  installed: boolean;
+  javaMajor: number | null;
+}
+
+export interface MinecraftVersionCatalog {
+  schemaVersion: number;
+  fetchedAt: number;
+  stale: boolean;
+  latestRelease: string | null;
+  latestSnapshot: string | null;
+  versions: MinecraftVersionEntry[];
+}
+
+export interface LoaderVersionEntry {
+  version: string;
+  stable: boolean;
+  recommended: boolean;
+  gameVersion: string;
+  channel: string | null;
+  releasedAt: string | null;
+}
+
+export type ModSource =
+  | "player"
+  | "server"
+  | "unknown"
+  | { modrinth: { projectId: string; versionId: string } }
+  | { pack: { owner: string } };
+
+export interface ModOwnership {
+  owner: string;
+  recordSource: string;
+  expectedSha256: string;
+  appliedSha256: string;
+  modified: boolean;
+  protection: "managed" | "userData";
+}
+
+export interface InstalledMod {
+  fileName: string;
+  relativePath: string;
+  enabled: boolean;
+  size: number;
+  sha256: string;
+  name: string;
+  version: string;
+  modId: string;
+  authors: string[];
+  description: string;
+  loaders: string[];
+  icon: string | null;
+  source: ModSource;
+  owner: string | null;
+  managed: boolean;
+  modified: boolean;
+  ownership: ModOwnership | null;
+  environment: string | null;
+  minecraftDependency: string | null;
+  loaderDependency: string | null;
+  parseError: string | null;
+  warning: string | null;
+}
+
+export interface ModScanReport {
+  modsDir: string;
+  mods: InstalledMod[];
+  warnings: string[];
+  skippedEntries: number;
+  truncated: boolean;
+}
+
+export interface InstanceModCount {
+  instanceId: string;
+  count: number;
+}
+
+export type ModrinthSide = "required" | "optional" | "unsupported" | "unknown";
+export type ModrinthVersionType = "release" | "beta" | "alpha" | "unknown";
+export type ModrinthDependencyType =
+  | "required"
+  | "optional"
+  | "incompatible"
+  | "embedded";
+
+export interface ModrinthSearchHit {
+  projectId: string;
+  projectType: string;
+  slug: string;
+  author: string;
+  title: string;
+  description: string;
+  categories: string[];
+  versions: string[];
+  downloads: number;
+  follows: number;
+  iconUrl: string | null;
+  dateModified: string;
+  clientSide: ModrinthSide;
+  serverSide: ModrinthSide;
+}
+
+export interface ModrinthSearchResults {
+  hits: ModrinthSearchHit[];
+  offset: number;
+  limit: number;
+  totalHits: number;
+}
+
+export interface ModrinthFileHashes {
+  sha1: string | null;
+  sha512: string | null;
+}
+
+export interface ModrinthFile {
+  url: string;
+  filename: string;
+  primary: boolean;
+  size: number;
+  hashes: ModrinthFileHashes;
+}
+
+export interface ModrinthDependency {
+  versionId: string | null;
+  projectId: string | null;
+  fileName: string | null;
+  dependencyType: ModrinthDependencyType;
+}
+
+export interface ModrinthVersion {
+  id: string;
+  projectId: string;
+  name: string;
+  versionNumber: string;
+  versionType: ModrinthVersionType;
+  gameVersions: string[];
+  loaders: string[];
+  datePublished: string;
+  downloads: number;
+  files: ModrinthFile[];
+  dependencies: ModrinthDependency[];
+}
+
+export interface ModrinthPlanEntry {
+  projectId: string;
+  versionId: string;
+  name: string;
+  versionNumber: string;
+  versionType: ModrinthVersionType;
+  gameVersions: string[];
+  loaders: string[];
+  file: ModrinthFile;
+  filename: string;
+  relativePath: string;
+  depth: number;
+}
+
+export interface ModrinthPlanIssue {
+  kind: string;
+  projectId: string | null;
+  versionId: string | null;
+  dependencyType: ModrinthDependencyType | null;
+  message: string;
+  blocking: boolean;
+}
+
+export interface ModrinthPlan {
+  primary: ModrinthPlanEntry | null;
+  required: ModrinthPlanEntry[];
+  optional: ModrinthPlanEntry[];
+  embedded: ModrinthPlanEntry[];
+  satisfied: ModrinthPlanEntry[];
+  missing: ModrinthPlanIssue[];
+  unresolved: ModrinthPlanIssue[];
+  incompatible: ModrinthPlanIssue[];
+  conflicts: ModrinthPlanIssue[];
+  cycles: ModrinthPlanIssue[];
+  totalBytes: number;
+  downloadItems: Array<{
+    projectId: string;
+    versionId: string;
+    filename: string;
+    relativePath: string;
+    url: string;
+    size: number;
+    sha1: string | null;
+    sha512: string | null;
+  }>;
+}
+
+export interface ModrinthInstallReport {
+  installed: Array<{
+    relativePath: string;
+    projectId: string;
+    versionId: string;
+    sha256: string;
+    size: number;
+  }>;
+  skipped: Array<{
+    relativePath: string;
+    projectId: string;
+    versionId: string;
+    reason: string;
+  }>;
+  conflicts: ModrinthPlanIssue[];
+  bytes: number;
+  ownershipRevision: number;
 }
 
 export interface LaunchRequest {
@@ -82,6 +325,15 @@ export interface LaunchRequest {
 
 export interface LaunchStarted {
   pid: number;
+  startedAt: number;
+}
+
+export interface ActiveLaunch {
+  pid: number;
+  instanceId: string;
+  instanceName: string;
+  startedAt: number;
+  processCreatedAt100ns?: number;
 }
 
 export interface MinecraftProfile {
@@ -171,6 +423,7 @@ export interface ServerStatus {
 
 export interface ServerSyncStatus {
   supported: boolean;
+  gameRoot: string | null;
   manifestUrl: string | null;
   insecureTransport: boolean;
   name: string | null;
@@ -190,6 +443,39 @@ export interface ServerSyncApplied {
   updatedFiles: number;
   skippedFiles: number;
   downloadedBytes: number;
+  deletedFiles: number;
+  protectedFiles: number;
+  conflictFiles: number;
+}
+
+export type ServerSyncChange =
+  | "added"
+  | "changed"
+  | "deleted"
+  | "userModified"
+  | "extra"
+  | "conflict"
+  | "unchanged";
+
+export interface ServerSyncOperation {
+  relativePath: string;
+  change: ServerSyncChange;
+  reason: string;
+}
+
+export interface ServerSyncPlan {
+  supported: boolean;
+  gameRoot: string;
+  manifestUrl: string | null;
+  revision: string | null;
+  additions: number;
+  changes: number;
+  deletions: number;
+  protectedFiles: number;
+  conflictFiles: number;
+  extraFiles: number;
+  downloadBytes: number;
+  operations: ServerSyncOperation[];
 }
 
 export type PackFormat =
@@ -271,25 +557,31 @@ export interface PackExportReport {
 export interface ExportInstanceRequest {
   destination: string;
   includeUserFiles: boolean;
+  instanceId?: string;
 }
 
 export interface ServerPackDownload {
   path: string;
   inspection: PackInspection;
   server: string | null;
+  ownerId: string | null;
 }
 
 export interface InstallPackInstanceRequest {
   name: string;
   server?: string | null;
+  autoJoin?: boolean | null;
   packPath: string;
+  ownerId?: string | null;
 }
 
 export type StageKind =
+  | "metadata"
   | "checking"
   | "downloading"
   | "installing"
   | "preparing"
+  | "ready"
   | "launching"
   | "running"
   | "exited"
@@ -301,9 +593,12 @@ export interface StagePayload {
   stage: StageKind;
   message: string;
   level: StageLevel;
+  taskId?: string;
 }
 
 export interface ExitedPayload {
+  pid: number;
+  startedAt: number;
   code: number | null;
   success: boolean;
 }
@@ -313,6 +608,46 @@ export interface JavaInstallPayload {
   message: string;
   downloadedBytes: number | null;
   totalBytes: number | null;
+  taskId?: string;
+}
+
+export type TaskStatus =
+  | "pending"
+  | "running"
+  | "cancelling"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type TaskErrorCode =
+  | "cancelled"
+  | "interrupted"
+  | "invalid_plan"
+  | "dependency_failed"
+  | "network"
+  | "timeout"
+  | "hash_mismatch"
+  | "size_mismatch"
+  | "io"
+  | "security"
+  | "authentication"
+  | "not_found"
+  | "unsupported"
+  | "other";
+
+export interface TaskSnapshot {
+  id: string;
+  kind: string;
+  status: TaskStatus;
+  phase: string;
+  completedSteps: number;
+  totalSteps: number;
+  completedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  error: { code: TaskErrorCode; message: string } | null;
+  startedAtMs: number;
+  finishedAtMs: number | null;
 }
 
 interface LauncherEventHandlers {
@@ -321,6 +656,7 @@ interface LauncherEventHandlers {
   onJavaInstall: (payload: JavaInstallPayload) => void;
   onAuthDeviceCode: (payload: DeviceCodePrompt) => void;
   onAccountChanged: (payload: MinecraftProfile) => void;
+  onTask?: (payload: TaskSnapshot) => void;
 }
 
 const demoStatus: LauncherStatus = {
@@ -345,15 +681,69 @@ const demoSystemMemory: SystemMemory = {
   availableMb: 10 * 1024,
 };
 
+const demoServerSyncPlan: ServerSyncPlan = {
+  supported: true,
+  gameRoot: "浏览器预览模式",
+  manifestUrl: "https://example.com/v1/client/manifest.json",
+  revision: "preview-2026-12-12",
+  additions: 3,
+  changes: 2,
+  deletions: 1,
+  protectedFiles: 4,
+  conflictFiles: 1,
+  extraFiles: 2,
+  downloadBytes: 48_234_496,
+  operations: [
+    {
+      relativePath: "mods/example-camera-1.2.0.jar",
+      change: "added",
+      reason: "服务器新增文件",
+    },
+    {
+      relativePath: "config/example-client.toml",
+      change: "changed",
+      reason: "服务器文件摘要已更新",
+    },
+    {
+      relativePath: "mods/obsolete-overlay.jar",
+      change: "deleted",
+      reason: "服务器已移除该受管文件",
+    },
+    {
+      relativePath: "config/local-keybinds.toml",
+      change: "userModified",
+      reason: "检测到本地修改，更新时将保留",
+    },
+    {
+      relativePath: "resourcepacks/custom-pack.zip",
+      change: "extra",
+      reason: "用户额外文件，不参与服务器更新",
+    },
+    {
+      relativePath: "mods/shared-library.jar",
+      change: "conflict",
+      reason: "该文件由其他来源管理，更新不会覆盖",
+    },
+  ],
+};
+
 const demoBase: GameInstance = {
   id: "default",
   name: demoStatus.instanceName,
   server: demoStatus.instanceServer,
   gameRoot: demoStatus.dataRoot,
+  runtimeRoot: demoStatus.installRoot,
   minecraftVersion: demoStatus.gameVersion,
   loader: { kind: "neoForge", version: "21.1.268" },
   autoJoin: true,
   active: true,
+  account: null,
+  java: { path: null, major: null },
+  memoryMb: 4096,
+  jvmArgs: [],
+  gameArgs: [],
+  isolation: "modded",
+  managedFilesVersion: 0,
 };
 
 const demoInstances: InstanceList = {
@@ -398,6 +788,81 @@ export async function getSystemMemory(): Promise<SystemMemory> {
   }
 
   return invoke<SystemMemory>("get_system_memory");
+}
+
+export async function listTasks(): Promise<TaskSnapshot[]> {
+  if (!isTauriRuntime()) {
+    return demoTaskHistory();
+  }
+
+  return invoke<TaskSnapshot[]>("list_tasks");
+}
+
+function demoTaskHistory(): TaskSnapshot[] {
+  const now = Date.now();
+  return [
+    {
+      id: "demo-pack-install",
+      kind: "pack-install",
+      status: "completed",
+      phase: "completed",
+      completedSteps: 8,
+      totalSteps: 8,
+      completedBytes: 382_664_704,
+      totalBytes: 382_664_704,
+      speedBps: 0,
+      error: null,
+      startedAtMs: now - 12 * 60_000,
+      finishedAtMs: now - 9 * 60_000,
+    },
+    {
+      id: "demo-server-sync",
+      kind: "server-sync",
+      status: "failed",
+      phase: "downloading",
+      completedSteps: 42,
+      totalSteps: 119,
+      completedBytes: 86_507_520,
+      totalBytes: 372_897_389,
+      speedBps: 0,
+      error: {
+        code: "network",
+        message: "下载源连接超时，任务已安全停止，未完成的文件不会写入实例。",
+      },
+      startedAtMs: now - 38 * 60_000,
+      finishedAtMs: now - 34 * 60_000,
+    },
+    {
+      id: "demo-java-install",
+      kind: "java-install",
+      status: "completed",
+      phase: "completed",
+      completedSteps: 3,
+      totalSteps: 3,
+      completedBytes: 47_185_920,
+      totalBytes: 47_185_920,
+      speedBps: 0,
+      error: null,
+      startedAtMs: now - 2 * 60 * 60_000,
+      finishedAtMs: now - 2 * 60 * 60_000 + 74_000,
+    },
+  ];
+}
+
+export async function getTask(taskId: string): Promise<TaskSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("任务状态需要在桌面应用中使用");
+  }
+
+  return invoke<TaskSnapshot>("get_task", { taskId });
+}
+
+export async function cancelTask(taskId: string): Promise<TaskSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("取消任务需要在桌面应用中使用");
+  }
+
+  return invoke<TaskSnapshot>("cancel_task", { taskId });
 }
 
 export async function getAccountStatus(): Promise<AccountStatus> {
@@ -516,7 +981,7 @@ export async function renameServerAccount(
 
 export async function uploadServerAccountSkin(
   cliUrl: string,
-  path: string,
+  bytes: number[],
   model: SkinModel,
 ): Promise<ServerAccountView> {
   if (!isTauriRuntime()) {
@@ -525,7 +990,7 @@ export async function uploadServerAccountSkin(
 
   return invoke<ServerAccountView>("upload_server_account_skin", {
     cliUrl,
-    path,
+    bytes,
     model,
   });
 }
@@ -621,8 +1086,189 @@ export async function createInstance(
   return invoke<GameInstance>("create_instance", { request });
 }
 
+export async function createGameInstance(
+  request: CreateInstanceRequest,
+  install = true,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    throw new Error("创建实例需要在桌面应用中使用");
+  }
+
+  return invoke<GameInstance>("create_game_instance", { request, install });
+}
+
+export async function installInstance(
+  instanceId: string,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    throw new Error("安装实例需要在桌面应用中使用");
+  }
+  return invoke<GameInstance>("install_instance", { instanceId });
+}
+
+export async function getMinecraftVersionCatalog(
+  refresh = false,
+): Promise<MinecraftVersionCatalog> {
+  if (!isTauriRuntime()) {
+    throw new Error("Minecraft 版本列表需要在桌面应用中使用");
+  }
+  return invoke<MinecraftVersionCatalog>("list_minecraft_versions", {
+    refresh,
+  });
+}
+
+export async function getLoaderVersions(
+  kind: LoaderKind,
+  minecraftVersion: string,
+  refresh = false,
+): Promise<LoaderVersionEntry[]> {
+  if (!isTauriRuntime()) {
+    throw new Error("加载器版本列表需要在桌面应用中使用");
+  }
+  return invoke<LoaderVersionEntry[]>("list_loader_versions", {
+    kind,
+    minecraftVersion,
+    refresh,
+  });
+}
+
+export async function getMinecraftVersionJavaMajor(
+  versionId: string,
+): Promise<number | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<number | null>("get_minecraft_version_java_major", {
+    versionId,
+  });
+}
+
+export async function listInstanceMods(
+  instanceId: string,
+): Promise<ModScanReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组管理需要在桌面应用中使用");
+  }
+  return invoke<ModScanReport>("list_instance_mods", { instanceId });
+}
+
+export async function setInstanceModEnabled(
+  instanceId: string,
+  relativePath: string,
+  enabled: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组管理需要在桌面应用中使用");
+  }
+  await invoke("set_instance_mod_enabled", {
+    instanceId,
+    relativePath,
+    enabled,
+  });
+}
+
+export async function deleteInstanceMod(
+  instanceId: string,
+  relativePath: string,
+  allowManaged = false,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组管理需要在桌面应用中使用");
+  }
+  await invoke("delete_instance_mod", {
+    instanceId,
+    relativePath,
+    allowManaged,
+  });
+}
+
+export async function addInstanceMod(
+  instanceId: string,
+  sourcePath: string,
+): Promise<ModScanReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组管理需要在桌面应用中使用");
+  }
+  return invoke<ModScanReport>("add_instance_mod", {
+    instanceId,
+    sourcePath,
+  });
+}
+
+export async function listInstanceModCounts(): Promise<InstanceModCount[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<InstanceModCount[]>("list_instance_mod_counts");
+}
+
+export async function searchModrinthMods(request: {
+  query: string;
+  gameVersion: string;
+  loader: LoaderKind;
+  offset?: number;
+  limit?: number;
+  index?: string;
+}): Promise<ModrinthSearchResults> {
+  if (!isTauriRuntime()) {
+    throw new Error("Modrinth 搜索需要在桌面应用中使用");
+  }
+  return invoke<ModrinthSearchResults>("search_modrinth_mods", request);
+}
+
+export async function listModrinthProjectVersions(
+  projectId: string,
+  gameVersion: string,
+  loader: LoaderKind,
+): Promise<ModrinthVersion[]> {
+  if (!isTauriRuntime()) {
+    throw new Error("Modrinth 版本列表需要在桌面应用中使用");
+  }
+  return invoke<ModrinthVersion[]>("list_modrinth_project_versions", {
+    projectId,
+    gameVersion,
+    loader,
+  });
+}
+
+export async function planModrinthInstall(
+  instanceId: string,
+  versionId: string,
+  includeBeta = false,
+  includeAlpha = false,
+): Promise<ModrinthPlan> {
+  if (!isTauriRuntime()) {
+    throw new Error("Modrinth 安装计划需要在桌面应用中使用");
+  }
+  return invoke<ModrinthPlan>("plan_modrinth_install", {
+    instanceId,
+    versionId,
+    includeBeta,
+    includeAlpha,
+  });
+}
+
+export async function installModrinth(
+  instanceId: string,
+  versionId: string,
+  includeBeta = false,
+  includeAlpha = false,
+): Promise<ModrinthInstallReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("Modrinth 安装需要在桌面应用中使用");
+  }
+  return invoke<ModrinthInstallReport>("install_modrinth", {
+    instanceId,
+    versionId,
+    includeBeta,
+    includeAlpha,
+  });
+}
+
 export async function updateInstanceServer(
+  instanceId: string,
   server: string,
+  autoJoin?: boolean,
 ): Promise<GameInstance> {
   if (!isTauriRuntime()) {
     return {
@@ -631,7 +1277,51 @@ export async function updateInstanceServer(
     };
   }
 
-  return invoke<GameInstance>("update_instance_server", { server });
+  return invoke<GameInstance>("update_instance_server", {
+    instanceId,
+    server,
+    autoJoin,
+  });
+}
+
+export async function renameInstance(
+  id: string,
+  name: string,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    const instance = demoInstances.instances.find((item) => item.id === id);
+    if (!instance) {
+      throw new Error("Instance not found");
+    }
+    return { ...instance, name };
+  }
+  return invoke<GameInstance>("rename_instance", { id, name });
+}
+
+export async function copyInstance(
+  id: string,
+  name: string,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    const instance = demoInstances.instances.find((item) => item.id === id);
+    if (!instance) {
+      throw new Error("Instance not found");
+    }
+    return {
+      ...instance,
+      id: `${id}-copy`,
+      name,
+      active: false,
+    };
+  }
+  return invoke<GameInstance>("copy_instance", { id, name });
+}
+
+export async function deleteInstance(id: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("delete_instance", { id });
 }
 
 export async function prepareGame(): Promise<PreparedGame> {
@@ -662,16 +1352,21 @@ export async function choosePackFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export async function chooseSkinFile(): Promise<string | null> {
+export async function chooseModFile(): Promise<string | null> {
   if (!isTauriRuntime()) {
-    throw new Error("皮肤选择需要在桌面应用中使用");
+    throw new Error("添加本地模组需要在桌面应用中使用");
   }
 
   const selected = await open({
-    title: "选择 Minecraft 皮肤",
+    title: "选择 Minecraft 模组",
     multiple: false,
     directory: false,
-    filters: [{ name: "Minecraft 皮肤 (.png)", extensions: ["png"] }],
+    filters: [
+      {
+        name: "Minecraft 模组 (.jar)",
+        extensions: ["jar"],
+      },
+    ],
   });
 
   return typeof selected === "string" ? selected : null;
@@ -763,6 +1458,14 @@ export async function getServerStatus(
   return invoke<ServerStatus>("get_server_status", { address });
 }
 
+export function getServerHomepage(address: string, manifestUrl: string | null) {
+  return invoke<string | null>("get_server_homepage", { address, manifestUrl });
+}
+
+export function getOnlinePlayerSkin(address: string, manifestUrl: string | null, playerName: string) {
+  return invoke<number[] | null>("get_online_player_skin", { address, manifestUrl, playerName });
+}
+
 export async function checkServerSync(
   address: string,
 ): Promise<ServerSyncStatus> {
@@ -771,6 +1474,16 @@ export async function checkServerSync(
   }
 
   return invoke<ServerSyncStatus>("check_server_sync", { address });
+}
+
+export async function planServerSync(
+  address: string,
+): Promise<ServerSyncPlan> {
+  if (!isTauriRuntime()) {
+    return demoServerSyncPlan;
+  }
+
+  return invoke<ServerSyncPlan>("plan_server_sync", { address });
 }
 
 export async function applyServerSync(
@@ -793,6 +1506,14 @@ export async function launchGame(
   return invoke<LaunchStarted>("launch_game", { request });
 }
 
+export async function getLaunchStatus(): Promise<ActiveLaunch | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ActiveLaunch | null>("get_launch_status");
+}
+
 export async function subscribeToLauncherEvents(
   handlers: LauncherEventHandlers,
 ): Promise<() => void> {
@@ -800,23 +1521,47 @@ export async function subscribeToLauncherEvents(
     return () => undefined;
   }
 
-  const unlisteners: UnlistenFn[] = await Promise.all([
-    listen<StagePayload>("launcher://stage", (event) => {
-      handlers.onStage(event.payload);
-    }),
-    listen<ExitedPayload>("launcher://exited", (event) => {
-      handlers.onExited(event.payload);
-    }),
-    listen<JavaInstallPayload>("launcher://java-install", (event) => {
-      handlers.onJavaInstall(event.payload);
-    }),
-    listen<DeviceCodePrompt>("launcher://auth-device-code", (event) => {
-      handlers.onAuthDeviceCode(event.payload);
-    }),
-    listen<MinecraftProfile>("launcher://account-changed", (event) => {
-      handlers.onAccountChanged(event.payload);
-    }),
-  ]);
+  const unlisteners: UnlistenFn[] = [];
+  try {
+    unlisteners.push(
+      await listen<StagePayload>("launcher://stage", (event) => {
+        handlers.onStage(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<ExitedPayload>("launcher://exited", (event) => {
+        handlers.onExited(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<JavaInstallPayload>("launcher://java-install", (event) => {
+        handlers.onJavaInstall(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<TaskSnapshot>("launcher://task", (event) => {
+        handlers.onTask?.(event.payload);
+      }),
+    );
+    unlisteners.push(
+      await listen<DeviceCodePrompt>(
+        "launcher://auth-device-code",
+        (event) => {
+          handlers.onAuthDeviceCode(event.payload);
+        },
+      ),
+    );
+    unlisteners.push(
+      await listen<MinecraftProfile>("launcher://account-changed", (event) => {
+        handlers.onAccountChanged(event.payload);
+      }),
+    );
+  } catch (error) {
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+    throw error;
+  }
 
   return () => {
     for (const unlisten of unlisteners) {

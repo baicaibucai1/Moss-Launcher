@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
+import { useAccounts } from "./hooks/useAccounts";
 import { loadLoadingMessages } from "./launcher-config";
 import { LauncherHeader } from "./components/Shell";
 import { BootScreen } from "./components/BootScreen";
@@ -7,7 +8,6 @@ import { DeviceCodeDialog } from "./components/DeviceCodeDialog";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { OverviewPage } from "./pages/OverviewPage";
 import { InstancesPage } from "./pages/InstancesPage";
-import { PacksPage } from "./pages/PacksPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AccountPage } from "./pages/AccountPage";
@@ -16,7 +16,8 @@ import { BOOT_MIN_DURATION_MS } from "./launcher-config";
 
 export default function App() {
   const controller = useLauncherState();
-  const [page, setPage] = useState<PageId>("overview");
+  const accountBook = useAccounts(controller);
+  const [page, setPage] = useState<PageId>(() => location.hash === "#account" ? "account" : "overview");
   const [bootReady, setBootReady] = useState(false);
   const [bootMounted, setBootMounted] = useState(true);
   const bootStartedAt = useRef(performance.now());
@@ -74,6 +75,11 @@ export default function App() {
   }, [page]);
 
   const handleNavigate = (next: PageId) => {
+    if (!controller.tauriRuntime) {
+      const url = new URL(location.href);
+      url.hash = next === "account" ? "account" : "";
+      history.replaceState(history.state, "", url);
+    }
     setPage(next);
   };
 
@@ -83,8 +89,8 @@ export default function App() {
       aria-busy={!bootReady || busy !== null}
     >
       <div className="app-body">
-        <LauncherHeader controller={controller} page={page} onNavigate={handleNavigate} />
-        <main className={`app-main${page === "overview" ? " is-home" : ""}`} ref={mainRef} aria-busy={busy !== null}>
+        <LauncherHeader controller={controller} accountBook={accountBook} page={page} onNavigate={handleNavigate} />
+        <main className={`app-main${page === "overview" ? " is-home" : page === "account" ? " is-accounts" : ""}`} ref={mainRef} aria-busy={busy !== null}>
           {controller.updateInfo && !controller.updateDismissed ? (
             <UpdateBanner
               update={controller.updateInfo}
@@ -100,18 +106,18 @@ export default function App() {
               <OverviewPage controller={controller} onNavigate={handleNavigate} />
             ) : null}
             {page === "account" ? (
-              <AccountPage controller={controller} />
+              <AccountPage controller={controller} book={accountBook} />
             ) : null}
             {page === "instances" ? (
               <InstancesPage controller={controller} onNavigate={handleNavigate} />
             ) : null}
-            {page === "packs" ? <PacksPage controller={controller} /> : null}
             {page === "activity" ? <ActivityPage controller={controller} /> : null}
             {page === "settings" ? <SettingsPage controller={controller} /> : null}
           </div>
 
           {page !== "overview" && (
             <footer className="app-footer">
+              {page === "account" && !controller.tauriRuntime && "Web 预览 · 含示例账户 · "}
               Mossbridge {controller.appVersion} · Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。
             </footer>
           )}

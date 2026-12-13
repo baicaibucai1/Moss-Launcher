@@ -10,11 +10,8 @@ use mossbridge_protocol::{
     validate_player_name,
 };
 use serde::Serialize;
-use std::fs;
-use std::path::PathBuf;
 use tauri::State;
 
-const MAX_SKIN_FILE_BYTES: u64 = mossbridge_protocol::MAX_SKIN_BYTES;
 const DEFAULT_DEVICE_NAME: &str = "Mossbridge Windows";
 
 #[derive(Clone, Debug, Serialize)]
@@ -246,19 +243,11 @@ pub async fn rename_server_account(
 pub async fn upload_server_account_skin(
     state: State<'_, AppState>,
     cli_url: String,
-    path: String,
+    bytes: Vec<u8>,
     model: String,
 ) -> Result<ServerAccountView, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let path = PathBuf::from(path);
-        let metadata = fs::metadata(&path)
-            .map_err(|error| anyhow::anyhow!("读取皮肤文件 {} 失败: {error}", path.display()))?;
-        if metadata.len() == 0 || metadata.len() > MAX_SKIN_FILE_BYTES {
-            anyhow::bail!("皮肤文件必须小于 256 KiB");
-        }
-        let bytes = fs::read(&path)
-            .map_err(|error| anyhow::anyhow!("读取皮肤文件 {} 失败: {error}", path.display()))?;
         validate_skin_bytes(&bytes)?;
         let model = parse_skin_model(&model)?;
         let token = require_token(&cli_url)?;
@@ -340,16 +329,78 @@ pub async fn get_server_account_skin(
     .map_err(|error| format!("{error:#}"))
 }
 
+fn public_cli_url(
+    state: &AppState,
+    address: &str,
+    manifest_url: Option<&str>,
+) -> Result<Option<String>, String> {
+    let instance = state.active_instance().map_err(|error| error.to_string())?;
+    if address.is_empty() || !instance.server.trim().eq_ignore_ascii_case(address.trim()) {
+        return Ok(None);
+    }
+    let bound = {
+        let store = state
+            .server_accounts
+            .read()
+            .map_err(|_| "服务器账户状态锁已损坏".to_string())?;
+        store
+            .account_for_server(&instance.server)
+            .map(|record| record.cli_url.clone())
+    };
+    Ok(bound.or_else(|| {
+        launcher_core::server_sync::account_origin_for_manifest(address, manifest_url?)
+    }))
+}
+
+#[tauri::command]
+pub async fn get_server_homepage(
+    state: State<'_, AppState>,
+    address: String,
+    manifest_url: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(cli_url) = public_cli_url(&state, &address, manifest_url.as_deref())? else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::server_account::public_homepage(&cli_url)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn get_online_player_skin(
+    state: State<'_, AppState>,
+    address: String,
+    manifest_url: Option<String>,
+    player_name: String,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(cli_url) = public_cli_url(&state, &address, manifest_url.as_deref())? else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::server_account::public_player_skin(&cli_url, &player_name)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn resolve_launch_account(
     state: &AppState,
     server: &str,
+    account_ref: Option<&str>,
 ) -> anyhow::Result<Option<LaunchServerAccount>> {
     let record = {
         let store = state
             .server_accounts
             .read()
             .map_err(|_| anyhow::anyhow!("服务器账户状态锁已损坏"))?;
-        store.account_for_server(server).cloned()
+        account_ref
+            .and_then(|value| normalize_cli_url(value).ok())
+            .and_then(|cli_url| store.find(&cli_url).cloned())
+            .or_else(|| store.account_for_server(server).cloned())
     };
     let Some(record) = record else {
         return Ok(None);

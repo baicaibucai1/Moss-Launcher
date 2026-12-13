@@ -3,19 +3,21 @@ import type { LauncherController } from "../hooks/useLauncherState";
 import type { PageId } from "../types";
 import { formatMemoryMb, LOADER_LABELS } from "../lib/format";
 import { resolveMemoryMb } from "../lib/settings";
+import { taskPhaseLabel, taskProgress } from "../lib/tasks";
 import {
-  CheckIcon, ChevronDownIcon, DownloadIcon, InfoIcon, PackageIcon,
+  CheckIcon, ChevronDownIcon, DownloadIcon, EditIcon, InfoIcon, PackageIcon,
   PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
 } from "../components/Icons";
 import { Field, KeyValueList, Modal, Notice } from "../components/Primitives";
 import { LaunchNotices } from "../components/LaunchNotices";
 import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
 import { WorldPostcard } from "../components/WorldPostcard";
+import { OnlinePlayers } from "../components/OnlinePlayers";
 
 const previewStats = [
-  { onlinePlayers: 7, maxPlayers: 20, latencyMs: 32 },
-  { onlinePlayers: 3, maxPlayers: 12, latencyMs: 48 },
-  { onlinePlayers: 12, maxPlayers: 24, latencyMs: 26 },
+  { onlinePlayers: 7, maxPlayers: 20, latencyMs: 32, playerNames: ["Rowan", "Yuki", "Mika", "Kite", "Pine", "Rin", "Nova"] },
+  { onlinePlayers: 3, maxPlayers: 12, latencyMs: 48, playerNames: ["Yuki", "Mika"] },
+  { onlinePlayers: 12, maxPlayers: 24, latencyMs: 26, playerNames: [] },
 ];
 
 export function OverviewPage({ controller, onNavigate }: {
@@ -24,12 +26,14 @@ export function OverviewPage({ controller, onNavigate }: {
 }) {
   const {
     tauriRuntime, status, activeInstance, instanceList, serverStatus, serverSync,
-    phase, busy, pid, derived, instanceBusy, serverAddressPending,
-    settings, systemMemory, accountStatus, serverAccount, handleLaunch, handleSync,
-    handleSwitchInstance, refreshServerStatus, refreshServerSync, updateSettings,
+    phase, busy, pid, activeTask, derived, instanceBusy, serverAddressPending,
+    settings, systemMemory, accountStatus, serverAccount, activeServerAddress,
+    handleLaunch, handleSync, handleSwitchInstance, refreshServerStatus,
+    refreshServerSync, updateSettings,
   } = controller;
   const [dialog, setDialog] = useState<"switch" | "details" | "cover" | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const [homeRefresh, setHomeRefresh] = useState(0);
   useEffect(() => {
     if (!previewing) return;
     const timer = window.setTimeout(() => setPreviewing(false), 3600);
@@ -39,23 +43,29 @@ export function OverviewPage({ controller, onNavigate }: {
   const instances = instanceList?.instances ?? [];
   const index = instances.findIndex((instance) => instance.id === activeInstance?.id);
   const name = activeInstance?.name ?? status?.instanceName ?? "好友服务器";
-  const stats = tauriRuntime ? serverStatus.data : previewStats[index];
-  const offline = serverStatus.phase === "offline";
+  const hasServer = activeServerAddress.length > 0;
+  const manifest = hasServer && !serverAddressPending && serverSync.data?.supported ? serverSync.data : null;
+  const serverName = manifest?.name?.trim();
+  const stats = tauriRuntime ? (hasServer ? serverStatus.data : null) : previewStats[index];
+  const offline = hasServer && serverStatus.phase === "offline";
   const minecraft = serverSync.data?.minecraft ?? activeInstance?.minecraftVersion ?? status?.gameVersion;
   const loader = serverSync.data?.loader ?? activeInstance?.loader;
   const loaderLabel = loader ? `${LOADER_LABELS[loader.kind]} ${loader.version}` : "Vanilla";
-  const autoJoin = serverSync.data?.autoJoin ?? activeInstance?.autoJoin ?? status?.instanceAutoJoin;
+  const autoJoin = hasServer
+    ? (serverSync.data?.autoJoin ?? activeInstance?.autoJoin ?? status?.instanceAutoJoin)
+    : false;
   const memory = resolveMemoryMb(settings, systemMemory?.totalMb, systemMemory?.availableMb);
   const missingName = !serverAccount && !accountStatus.profile && !settings.username.trim();
   const locked = derived.instanceActionsLocked || previewing;
-  const needsUpdate = serverSync.phase === "update";
-  const recheck = serverSync.phase === "error";
-  const checking = serverAddressPending || serverSync.phase === "probing";
+  const needsUpdate = hasServer && serverSync.phase === "update";
+  const recheck = hasServer && serverSync.phase === "error";
+  const checking = hasServer && (serverAddressPending || serverSync.phase === "probing");
   const traveling = previewing || phase === "checking" || phase === "launching" ||
     busy === "launching" || busy === "syncing" || busy === "preparing";
+  const progress = activeTask ? taskProgress(activeTask).value : null;
   const disabled = tauriRuntime
     ? needsUpdate || recheck
-      ? locked
+      ? locked || (needsUpdate && activeInstance?.isolation === "shared")
       : derived.launchDisabled
     : locked || !activeInstance;
 
@@ -81,6 +91,7 @@ export function OverviewPage({ controller, onNavigate }: {
     if (traveling) return phase === "checking" ? "正在准备" : "正在启动";
     if (instanceBusy) return "处理中";
     if (checking) return "检查同步";
+    if (!hasServer) return "启动游戏";
     if (needsUpdate) return "更新客户端";
     if (recheck) return "重新检查";
     return autoJoin === false ? "启动游戏" : "进入服务器";
@@ -88,6 +99,7 @@ export function OverviewPage({ controller, onNavigate }: {
 
   function statusLabel() {
     if (!tauriRuntime) return previewing ? "模拟启动，不会打开游戏" : "浏览器预览";
+    if (activeTask) return taskPhaseLabel(activeTask.phase);
     if (derived.isRunning) return pid ? `运行中 · PID ${pid}` : "游戏运行中";
     if (traveling || checking || instanceBusy) return launchLabel();
     if (recheck) return "同步检查失败";
@@ -95,6 +107,7 @@ export function OverviewPage({ controller, onNavigate }: {
     if (!status) return "等待启动器就绪";
     if (!derived.javaAvailable) return "等待安装 Java";
     if (missingName) return "请设置游戏昵称";
+    if (!hasServer) return "单人游戏实例";
     return serverSync.phase === "current" ? "客户端已同步" : "常规服务器";
   }
 
@@ -103,9 +116,14 @@ export function OverviewPage({ controller, onNavigate }: {
   return (
     <div className="page-overview">
       <WorldPostcard instances={instances} index={index} locked={locked} traveling={traveling}
-        onSwitch={switchTo} />
+        address={serverAddressPending ? "" : activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null} refresh={homeRefresh}
+        progress={progress} onSwitch={switchTo}>
+        <button className="world-version" type="button" title="查看运行环境" onClick={() => setDialog("details")}>
+          <PackageIcon /><span>Minecraft {minecraft ?? "—"}</span><span>{loaderLabel}</span>
+        </button>
+      </WorldPostcard>
 
-      <LaunchNotices key={activeInstance?.id} controller={controller} />
+      <LaunchNotices key={activeInstance?.id} controller={controller} onNavigate={onNavigate} />
       {tauriRuntime && missingName && (
         <Notice tone="warning" title="请先设置游戏昵称" action={
           <button type="button" className="text-button" onClick={() => onNavigate("account")}>前往账户</button>
@@ -115,37 +133,46 @@ export function OverviewPage({ controller, onNavigate }: {
       <div className="launchpad">
         <div className="world-identity">
           <h1>
-            <button className="world-title" type="button" aria-haspopup="dialog" title={`${name} · 切换实例`}
+            <button className={`world-title${Array.from(name).length > 16 ? " is-long" : ""}`} type="button" aria-haspopup="dialog" title={`${name} · 切换实例`}
               onClick={() => setDialog("switch")}>
               <span>{name}</span><ChevronDownIcon />
             </button>
           </h1>
+          {serverName && serverName !== name && <p className="world-server-name">{serverName}</p>}
           <div className="world-meta">
-            <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
-              <PlayersIcon />
-              {offline ? "服务器离线" : serverAddressPending || !stats ? "正在查询" : `${stats.onlinePlayers} / ${stats.maxPlayers} 在线`}
-              {!offline && !serverAddressPending && stats && <><SignalIcon />{stats.latencyMs} ms</>}
-            </button>
-            {tauriRuntime && (
+            {hasServer && !offline && !serverAddressPending && stats ? <>
+              <OnlinePlayers key={`${activeInstance?.id}:${activeServerAddress}`}
+                address={activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null}
+                serverName={serverName || name} stats={stats} checkedAt={serverStatus.checkedAt} preview={!tauriRuntime} />
+              <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
+                <SignalIcon />{stats.latencyMs} ms
+              </button>
+            </> : (
+              <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
+                <PlayersIcon />{!hasServer ? "未绑定服务器 · 主界面" : offline ? "服务器离线" : "正在查询"}
+              </button>
+            )}
+            {tauriRuntime && hasServer && (
               <button type="button" aria-label="刷新服务器状态与同步" title="刷新服务器状态与同步"
                 disabled={locked || checking || serverStatus.phase === "loading"}
-                onClick={() => { void refreshServerStatus(); void refreshServerSync(); }}>
+                onClick={() => { setHomeRefresh((value) => value + 1); void refreshServerStatus(); void refreshServerSync(); }}>
                 <RefreshIcon />
               </button>
             )}
+            {activeInstance && <button type="button" disabled={locked} title="编辑首页" aria-label="编辑首页" onClick={() => setDialog("cover")}>
+              <EditIcon />
+            </button>}
           </div>
         </div>
         <button type="button" className="launch-button" disabled={disabled} onClick={start}
           title={tauriRuntime ? undefined : "浏览器预览仅演示启动动画"}>
           {working ? <Spinner /> : needsUpdate ? <DownloadIcon /> : recheck ? <RefreshIcon /> : <PlayIcon />}
           {launchLabel()}
+          {traveling && progress !== null && <span className="launch-progress" style={{ width: `${progress}%` }} />}
         </button>
       </div>
 
       <footer className="world-footer">
-        <button type="button" title="查看运行环境" onClick={() => setDialog("details")}>
-          <PackageIcon /><span>Minecraft {minecraft ?? "—"}</span><span>{loaderLabel}</span>
-        </button>
         <button type="button" title="查看下载任务" onClick={() => onNavigate("activity")}>
           {ready ? <CheckIcon /> : <InfoIcon />}<span role="status">{statusLabel()}</span>
         </button>
@@ -153,7 +180,7 @@ export function OverviewPage({ controller, onNavigate }: {
 
       <Modal open={dialog === "switch"} onClose={() => setDialog(null)} title="切换实例" size="small"
         footer={<>
-          {activeInstance && <button type="button" className="text-button" onClick={() => setDialog("cover")}>编辑当前封面</button>}
+          {activeInstance && <button type="button" className="text-button" onClick={() => setDialog("cover")}>编辑当前首页</button>}
           <button type="button" className="button" onClick={() => onNavigate("instances")}>管理实例</button>
         </>}>
         {instances.length === 0 && <p>还没有实例，可以从整合包创建。</p>}
@@ -174,7 +201,11 @@ export function OverviewPage({ controller, onNavigate }: {
             disabled={instanceBusy || !!busy || phase !== "idle" || previewing}
             onChange={(event) => updateSettings({ server: event.target.value })} />
         </Field>
-        {offline ? <Notice tone="warning" title="服务器离线">{serverStatus.error}</Notice> : serverStatus.data && (
+        {!hasServer ? (
+          <Notice tone="info" title="当前是单人游戏实例">
+            没有绑定服务器。启动后直接进入 Minecraft 主界面；需要服务器时可在上方填写地址。
+          </Notice>
+        ) : offline ? <Notice tone="warning" title="服务器离线">{serverStatus.error}</Notice> : serverStatus.data && (
           <div className="server-description">
             {serverStatus.data.favicon && <img src={serverStatus.data.favicon} alt="" />}
             <p>{serverStatus.data.motd || "暂无服务器简介"}</p>

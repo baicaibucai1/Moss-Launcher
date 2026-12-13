@@ -1,6 +1,6 @@
 # Mossbridge
 
-面向私人 Java 版 Minecraft 服务器的 Windows 启动器。
+面向 Windows 的 Minecraft Java 版启动器，常规启动器能力与服务器接入/CLI 能力并行发展。
 
 ## 当前状态
 
@@ -9,13 +9,13 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Mossbridge 服务器托管账户与皮肤预览、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge / Forge / Fabric / Quilt 运行时安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、整合包内置服务器地址、Tauri 签名自动更新、Mossbridge 客户端同步探测与服务端发布 CLI、NeoForge 登录桥接、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、多实例隔离与切换、真实 Mojang 版本目录与缓存、Fabric/Quilt/Forge/NeoForge 版本目录、普通实例创建与立即安装、本地模组扫描/启停/添加/删除、Modrinth 搜索/依赖解析/事务安装、服务器状态、Mossbridge 服务器托管账户与皮肤预览、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、整合包内置服务器地址、Tauri 签名自动更新、Mossbridge 客户端同步探测与服务端发布 CLI、NeoForge 登录桥接、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.3_x64-setup.exe`
-- 最后更新：2026-12-10
+- 最后更新：2026-12-11
 
 ## 产品原则
 
-启动器只做“私服客户端发行器”：让朋友稳定地拿到同一套客户端、连同一个服，而不是做通用启动器。
+启动器优先服务私人服务器和朋友群体，但通用启动器基础必须保持可用：Java、原版版本、加载器、实例、整合包和启动流程不能因服务器功能而被削减。服务器同步、账户、协议和 CLI 是主要差异化方向，并应复用同一套核心安装、下载、完整性和任务基础设施。
 
 ## 文档
 
@@ -23,6 +23,7 @@
 - [客户端同步协议](docs/server-sync.md)
 - [微软登录](docs/microsoft-auth.md)
 - [服务器账户与皮肤](docs/accounts.md)
+- [发布与签名](docs/release.md)
 - [NeoForge 登录桥接](server-bridge/README.md)
 - [Spike 计划](docs/spike-plan.md)
 - [应用图标](app-icon.svg)
@@ -30,14 +31,22 @@
 
 ## 首页与实例封面
 
-点击左上角 Mossbridge 返回首页。点击实例名打开快速切换菜单，或用封面两侧的箭头切换实例。点击在线人数或版本栏可查看服务器简介、运行环境和进程。下载图标打开任务与日志，右上角头像打开账户。
+点击左上角 Mossbridge 返回首页。点击实例名打开快速切换菜单，或用封面两侧的箭头切换实例。点击头像组或在线人数可查看游戏服务器公开的玩家名单，服务器可能只返回部分名字。CLI 提供公开皮肤时，首页最多显示三个头像。点击延迟或版本栏可查看服务器简介、运行环境和进程。下载图标打开任务与日志，右上角头像打开账户。
 
-在「实例库 → 编辑封面」中选择内置场景、浮岛线稿，或使用一张不超过 10 MB 的本地 JPG、PNG 或 WebP 图片。点击首页图片可以临时隐藏或显示题字。清空标题和寄语后保存可只显示图片。封面和文字按照实例 ID 存在本机 WebView 的 IndexedDB 中，不上传到服务器，不随整合包导出。默认实例使用松林主题，其他未配置的实例以及无法加载图片的实例显示浮岛线稿。
+点击延迟旁的铅笔或「实例列表 → 编辑首页」选择首页来源。设置按实例 ID 存在本机 WebView 的 IndexedDB 中，不上传到服务器，不随整合包导出。启动时仍显示过桥动画。
+
+- **跟随服务器**。新实例默认使用此模式。桌面端从已绑定的 CLI 或与当前游戏地址匹配的清单来源读取公开的 `GET /v1/home`，不带账户凭据，不跟随重定向。停留在首页时每 5 分钟刷新，也可以点击刷新按钮。服务器没有提供网页、超时或内容无效时，回退到明信片。
+- **自定义网页**。直接修改 HTML 或导入单个 `.html` 文件，预览后保存。此模式不请求服务器首页。
+- **明信片**。旧版已保存的封面保持此模式。选择内置场景、浮岛线稿或不超过 10 MB 的本地 JPG、PNG 或 WebP 图片。点击图片可以切换题字，清空标题和寄语后保存可只显示图片。也可在选好备用封面后切回「跟随服务器」再保存。
+
+服主可以将 [松林小报示例](docs/home.html) 复制到 `mossbridge-server serve` 的发布目录，与 `manifest.json` 同级，文件名为 `home.html`。CLI 每次请求读取该文件，修改后无需重启。这个接口公开访问，请勿写入私密信息。使用反向代理时也需转发 `/v1/home`。
+
+两种网页均使用沙箱，支持 UTF-8 单文件 HTML（最多 1 MiB、5000 个元素）、内联 CSS、Base64 内嵌的 PNG、JPEG、WebP、GIF 图片和 `<details>` 折叠内容。脚本、表单、外部资源、页面跳转及嵌套网页均禁用。浏览器预览的松林实例使用本地示例，其他两个实例演示明信片回退。
 
 ## 安装版
 
 ```powershell
-Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
+Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.3_x64-setup.exe'
 ```
 
 默认安装到当前用户目录 `%LOCALAPPDATA%\Mossbridge`。游戏数据位于 `%APPDATA%\Mossbridge\minecraft`，日志位于 `%LOCALAPPDATA%\com.mossbridge.launcher\logs`。
@@ -45,15 +54,16 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 多实例数据布局：
 
 - `%APPDATA%\Mossbridge\minecraft`：默认实例的游戏目录，同时保存共享的 `versions`、`libraries`、`assets`。
-- `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的独立游戏目录，只存放该服务器的 mods、config、存档、资源包等。
-- `%APPDATA%\Mossbridge\instances.json`：实例名称、服务器地址和当前实例。
+- `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的游戏目录；Modded 实例共享运行时缓存，Full 实例还会在此保存独立的 `.runtime`，Shared 实例只保存元数据并使用共享游戏根。
+- `%APPDATA%\Mossbridge\instances.json`：稳定实例 ID、显示名、目录和当前实例的索引。
+- `%APPDATA%\Mossbridge\instances\<instance-id>\.mossbridge\instance.json`：每实例 manifest，保存版本、加载器、服务器、隔离、Java/内存/参数和所有者修订；索引与 manifest 同时存在时以 manifest 为运行期设置权威来源。
 - `%APPDATA%\Mossbridge\java\runtime\temurin-21`：Mossbridge 管理的 Java 运行时，位于游戏目录之外，避免整合包覆盖文件被误当成 Java。
 
-顶部「实例库」可以切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。「整合包」页可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。「导出当前实例」可以生成可重新导入的 `.mrpack`，默认不含存档和个人设置。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
+顶部「实例列表」是本地游戏环境的统一入口。新建实例提供「下载游戏 / 导入整合包 / 从服务器获取」三种来源：下载游戏使用真实 Mojang 版本目录和动态加载器版本；导入整合包可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；从服务器获取复用现有 Mossbridge Server CLI 目录、密钥、校验和安装流程。普通实例可以不填服务器地址并直接启动到单人游戏主界面；服务器地址和自动加入分别管理。每个实例可以打开独立的模组管理，扫描 `mods/` 元数据、启用/禁用、添加本地 JAR，并通过 Modrinth 搜索、解析依赖和事务安装。Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。实例可以重命名、复制、删除和导出可重新导入的 `.mrpack`，默认不含存档和个人设置。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口。点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
 
-首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会尝试将旧目录原子迁移到新位置；迁移失败时继续使用旧目录，保证已有客户端仍可启动。
+首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会优先把整个旧父目录 `%APPDATA%\MCLauncher` 迁移到 `%APPDATA%\Mossbridge`，同时带上 `instances.json`、`instances/`、受管 Java、`server-accounts.json` 和 `launch-session.json`。如果目标父目录已经存在，则只迁移尚不存在的游戏目录和状态条目，不覆盖新目录中的文件；默认游戏目录迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 
-实例记录会保存 Minecraft 版本和加载器。当前默认实例使用 Minecraft `1.21.1` + NeoForge `21.1.268`；从整合包或服务端同步清单读到版本信息后会自动更新实例记录。首次启动缺少加载器运行时时，启动器按实例选择 NeoForge、Forge、Fabric 或 Quilt：NeoForge/Forge 调用官方 installer 的 headless `--installClient` 流程并校验安装器哈希，Fabric/Quilt 使用官方 meta profile；日志写入游戏目录下的 `logs/loaders/`。加载器安装和整合包写入使用事务日志，失败会恢复旧版本目录和 `launcher_profiles.json`；安装期间会阻止重复启动任务。
+实例记录会保存 Minecraft 版本和加载器。当前默认实例使用 Minecraft `1.21.1` + NeoForge `21.1.268`；通过新建向导下载游戏时会立即安装所选版本和加载器，从整合包或服务端同步清单读到版本信息后也会更新实例记录。加载器安装按实例选择 NeoForge、Forge、Fabric 或 Quilt：NeoForge/Forge 调用官方 installer 的 headless `--installClient` 流程，并强制校验安装器 SHA-256；缺少 SHA-256 时 fail-closed，不降级到 SHA-1。Fabric/Quilt 使用官方 meta profile；日志写入游戏目录下的 `logs/loaders/`。加载器安装和整合包写入使用事务日志，失败会恢复旧版本目录和 `launcher_profiles.json`；安装期间会阻止重复启动任务。
 
 启动器会按以下顺序查找 Java 21：`MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、受管运行时、`JAVA_HOME`、Windows 注册表与常见安装目录、`PATH`。没有可用 Java 时，首页和设置页可以一键安装 Eclipse Temurin JRE 21：元数据来自 Adoptium，优先使用清华镜像下载，失败后回退到 Adoptium 官方 GitHub Release；安装前校验 Adoptium 提供的 SHA-256 与文件大小，安装后执行 `java -version` 复验。自动安装当前仅支持 Windows x64。
 
@@ -65,7 +75,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 pnpm dev
 ```
 
-打开 <http://127.0.0.1:1420/>。浏览器预览提供三个示例实例，可以切换封面和演示过桥动画，不探测本机 Java，也不会启动游戏。预览的封面设置与桌面版独立。修改 `src/` 后会即时热更新。功能完成后仍需执行 `pnpm build` 和 `pnpm tauri build` 验证桌面产物。
+打开 <http://127.0.0.1:1420/>。浏览器预览提供三个示例实例，可以切换封面和演示过桥动画，不探测本机 Java，也不会启动游戏。预览的封面设置与桌面版独立。修改 `src/` 后会即时热更新。执行 `pnpm build` 和 `pnpm tauri build --no-bundle` 可验证前端和桌面可执行文件，生成安装包时参见[发布与签名](docs/release.md)。
 
 ```powershell
 pnpm install
@@ -88,11 +98,31 @@ target\debug\launcher-cli.exe doctor
 target\debug\launcher-cli.exe auth status
 target\debug\launcher-cli.exe auth login
 target\debug\launcher-cli.exe java install --root .minecraft-test
+target\debug\launcher-cli.exe java install --root .minecraft-test --json
 target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server play.example.com:25565
 target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>
 target\debug\launcher-cli.exe server sync mc.example.com:35383 --root .minecraft-test
 target\debug\launcher-cli.exe server update mc.example.com:35383 --root .minecraft-test
+target\debug\launcher-cli.exe server update mc.example.com:35383 --root .minecraft-test --json
 ```
+
+根 CI 位于 `.github/workflows/ci.yml`，固定 Rust `1.94.0`、Node.js `22.12.0` 和 pnpm `11.25.0`。本地可离线执行的核心检查为：
+
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
+pnpm install --frozen-lockfile --offline
+pnpm build
+```
+
+联网时可执行只读 Modrinth 联调（搜索 + 具体版本依赖计划，不写入游戏目录）：
+
+```powershell
+cargo run -p launcher-core --example modrinth_smoke
+```
+
+Windows runner 需要 MSVC v143、Windows SDK 和 WebView2；完整 CI 还需要联网安装依赖。签名密钥只存放在受保护的 GitHub Environment `release` 中，不写入仓库；普通 push、PR 和不带 tag 的 `workflow_dispatch` 不读取密钥、不发布。不带 tag 的手动触发只构建未签名的 Windows 安装包与 CLI 并上传 Actions artifact，不能用于自动更新。发布所需 secrets、Environment 审批和完整流程见 [发布与签名](docs/release.md)。
 
 服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供只读 HTTP 服务；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
 
@@ -120,7 +150,7 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
 
-点击右上角头像管理服务器账户。服务端 CLI 的 `offline`、`managed`、`mixed` 模式都可以登记账户；`managed` 必须配置访问密钥。创建时会显示一次 6 位换绑码，设备令牌保存在 Windows 凭据管理器。托管账户支持改名、换绑和 PNG 皮肤上传；`mixed` 模式仍允许游客按原名进入。稳定 UUID 需要部署 [`server-bridge`](server-bridge/README.md)，否则原版离线服务端仍会按游戏名计算 UUID。原版客户端不接受未签名的服务器皮肤，因此皮肤目前只在启动器中预览。详见 [服务器账户与皮肤](docs/accounts.md)。
+点击右上角头像管理服务器账户。服务端 CLI 的 `offline`、`managed`、`mixed` 模式都可以登记账户，`managed` 必须配置访问密钥。创建时会显示一次 6 位换绑码，设备令牌保存在 Windows 凭据管理器。托管账户支持改名、换绑和 PNG 皮肤上传，`mixed` 模式仍允许游客按原名进入。稳定 UUID 需要部署 [`server-bridge`](server-bridge/README.md)，否则原版离线服务端仍会按游戏名计算 UUID。原版客户端不接受未签名的服务器皮肤，因此皮肤目前只在启动器中预览。详见 [服务器账户与皮肤](docs/accounts.md)。
 
 微软登录需要自有 Azure 应用 client ID。可在账户页填写 Azure 应用 ID，也可设置 `MOSSBRIDGE_MS_CLIENT_ID` 或在构建时提供同名环境变量。登录只把 refresh token 与公开档案写入 Windows Credential Manager，access token 仅存在内存中。Minecraft Services 对新 Azure 应用有独立准入要求，具体配置与验证方法见 [微软登录](docs/microsoft-auth.md)。
 
@@ -141,11 +171,11 @@ CurseForge 安装需要个人 API key。可以在“设置 → 整合包下载�
 
 服务端 CLI 的 `pack` 命令可以把客户端目录打成带服务器元数据的 `.mrpack`。元数据位于 `overrides/.mossbridge/server.json`，客户端识别后会直接填入服务器地址；从服务端整合包目录下载时，也会使用目录响应中的 `server` 字段作为回退。`.mossbridge/` 只用于识别和实例配置，安装时不会写入游戏目录。
 
-服务器同步探测会优先检查 Minecraft 端口的下一个端口（HTTPS，失败后回退 HTTP，如 `35383` → `35384`）以及 `/.well-known/mossbridge.json`。清单必须声明同一个 Minecraft 服务器地址；本地 mods、配置和资源包一致时显示“Mossbridge · 已同步”，有差异时显示“需更新”，可在界面内一键下载并校验。服务端发布工具见 [tools/server-cli](tools/server-cli/README.md)。
+服务器同步探测会检查 Minecraft 端口的下一个端口和 `/.well-known/mossbridge.json`，远程清单及其声明的每个文件下载 URL 都强制使用 HTTPS；仅 `localhost`/回环地址允许 HTTP，便于本地测试。清单必须声明同一个 Minecraft 服务器地址；本地 mods、配置和资源包一致时显示“Mossbridge · 已同步”，有差异时显示“需更新”，可在界面内一键下载并校验。服务端发布工具见 [tools/server-cli](tools/server-cli/README.md)。
 
 ## 自动更新
 
-启动器使用 Tauri updater，更新端点为 `https://github.com/baicaibucai1/Mossbridge/releases/latest/download/latest.json`。发布包使用 minisign 签名，公钥写在 `src-tauri/tauri.conf.json`，私钥只保留在发布机上，不进入仓库。构建安装包时需要设置 `TAURI_SIGNING_PRIVATE_KEY` 指向私钥文件；每次发布必须同时上传安装包、`.sig` 签名和 `latest.json`。
+启动器使用 Tauri updater，更新端点为 `https://github.com/baicaibucai1/Mossbridge/releases/latest/download/latest.json`。发布包使用 minisign 签名，公钥写在 `src-tauri/tauri.conf.json`，私钥只保留在受保护的发布环境中，不进入仓库；`requireSignedVersion` 已启用，更新器会拒绝未绑定当前版本或版本不匹配的签名。CI 的 tag 发布使用 Tauri CLI `2.13.0` 的 `tauri signer sign --app-version` 生成 `.sig`，再用配置中的公钥和固定版本的 minisign 校验安装包；Tauri CLI 当前没有 `signer verify` 子命令，任何签名或清单校验失败都会阻止发布。GitHub Release 会同时上传安装包、`.sig`、`latest.json`、启动器 CLI、服务端 CLI 和 `SHA256SUMS.txt`。
 
 测试或迁移时可以用 `MOSSBRIDGE_HOME`（兼容 `MC_LAUNCHER_HOME`）覆盖游戏数据根目录。
 
@@ -157,4 +187,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-CurseForge、完整 ZIP、Forge、Fabric、Quilt、实例导出、安装回滚、整合包内置服务器地址、服务器账户与自动更新已完成；NeoForge 登录桥接已提供可构建源码，仍需在实际 NeoForge 服务端完成登录联调。剩余阻塞项是 S4 微软登录的真实联调：需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。
+任务运行时、服务器同步的 `InstallPlan`、部分统一下载器、分级完整性缓存、每实例 manifest、Full 独立运行时、稳定整合包 ownership、整合包/服务器同步的增量更新、实例列表重命名/复制/删除、普通实例创建向导、真实版本/加载器目录、本地模组管理和 Modrinth 事务安装，以及 CLI Ctrl+C/SIGTERM 协作取消已经落地。仍在推进的是已有实例的版本/加载器切换界面、Modrinth 已安装模组更新检查、加载器和原版安装的统一下载、完整 `InstallPlan` 迁移、统一任务表驱动前端，以及 CLI/Tauri 能力进一步下沉；CurseForge 无 project ID 的回退 owner 仍会在项目集合变化时产生保守冲突，详见 [架构文档](docs/architecture.md)。NeoForge 登录桥接仍需要在实际 NeoForge 服务端完成联调；微软登录真实联调需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。

@@ -24,6 +24,35 @@ pub fn client_with_timeout_and_redirects(timeout: Duration, redirects: Policy) -
     build_client(timeout, Some(redirects))
 }
 
+pub fn safe_redirect_policy(limit: usize) -> Policy {
+    Policy::custom(move |attempt| {
+        match validate_redirect_chain(attempt.previous(), attempt.url(), limit) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn validate_redirect_chain(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    limit: usize,
+) -> Result<(), String> {
+    if previous.len() >= limit {
+        return Err("download exceeded the redirect limit".to_string());
+    }
+    if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
+        return Err("download redirected to an unsupported URL".to_string());
+    }
+    if next.username() != "" || next.password().is_some() {
+        return Err("download redirected to a URL containing credentials".to_string());
+    }
+    if previous.iter().any(|url| url.scheme() == "https") && next.scheme() != "https" {
+        return Err("HTTPS download was redirected to insecure HTTP".to_string());
+    }
+    Ok(())
+}
+
 fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> {
     let mut builder = Client::builder()
         .user_agent(format!(
@@ -34,9 +63,7 @@ fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> 
         .connect_timeout(timeout.min(Duration::from_secs(20)))
         .timeout(timeout);
 
-    if let Some(policy) = redirects {
-        builder = builder.redirect(policy);
-    }
+    builder = builder.redirect(redirects.unwrap_or_else(|| safe_redirect_policy(10)));
 
     if let Some(proxy) = configured_proxy() {
         builder = builder
@@ -469,5 +496,24 @@ mod tests {
     fn recognizes_registry_dword_proxy_flag() {
         assert!(proxy_enabled("0x1"));
         assert!(!proxy_enabled("0x0"));
+    }
+
+    #[test]
+    fn redirect_validation_rejects_downgrade_credentials_and_bad_schemes() {
+        let https = reqwest::Url::parse("https://downloads.example.com/file").unwrap();
+        let http = reqwest::Url::parse("http://downloads.example.com/file").unwrap();
+        let https_mirror = reqwest::Url::parse("https://mirror.example.com/file").unwrap();
+        let credentials =
+            reqwest::Url::parse("https://user:secret@downloads.example.com/file").unwrap();
+        let file = reqwest::Url::parse("file:///tmp/file").unwrap();
+
+        assert!(validate_redirect_chain(std::slice::from_ref(&https), &https_mirror, 10).is_ok());
+        assert!(validate_redirect_chain(std::slice::from_ref(&http), &http, 10).is_ok());
+        assert!(validate_redirect_chain(std::slice::from_ref(&https), &http, 10).is_err());
+        assert!(validate_redirect_chain(std::slice::from_ref(&https), &credentials, 10).is_err());
+        assert!(validate_redirect_chain(std::slice::from_ref(&https), &file, 10).is_err());
+
+        let previous = vec![https; 3];
+        assert!(validate_redirect_chain(&previous, &https_mirror, 3).is_err());
     }
 }

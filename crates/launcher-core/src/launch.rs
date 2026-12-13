@@ -1,13 +1,12 @@
 use crate::arguments::{OsContext, collect_arguments};
 use crate::auth::AuthSession;
-use crate::paths::GamePaths;
+use crate::paths::{GamePaths, safe_absolute_directory};
 use crate::process::hide_console_window;
 use crate::version::InstalledVersion;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -23,6 +22,8 @@ pub struct LaunchConfig {
     pub server: Option<String>,
     pub auth: Option<AuthSession>,
     pub environment: Vec<(String, String)>,
+    pub extra_jvm_args: Vec<String>,
+    pub extra_game_args: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,9 +59,9 @@ pub fn prepare_launch(
         .filter(|server| !server.is_empty());
     let config = &config;
 
-    fs::create_dir_all(&config.game_dir)
+    safe_absolute_directory(&config.game_dir)
         .with_context(|| format!("create game directory {}", config.game_dir.display()))?;
-    fs::create_dir_all(&version.natives_dir)
+    safe_absolute_directory(&version.natives_dir)
         .with_context(|| format!("create natives directory {}", version.natives_dir.display()))?;
 
     let uuid = config
@@ -98,6 +99,7 @@ pub fn prepare_launch(
             logging_config.display()
         ));
     }
+    jvm_args.extend(config.extra_jvm_args.iter().cloned());
 
     let jvm_section = version
         .version_json
@@ -117,10 +119,11 @@ pub fn prepare_launch(
     {
         // Legacy fallback. 1.21.1 uses arguments.jvm/game, but keeping this
         // branch avoids a hard failure when old version JSON is tested.
-        let game_args = legacy_args
+        let mut game_args = legacy_args
             .split_whitespace()
             .map(|value| crate::arguments::substitute(value, &substitutions))
             .collect::<Vec<_>>();
+        game_args.extend(config.extra_game_args.iter().cloned());
         jvm_args.push("-cp".to_string());
         jvm_args.push(classpath.clone());
         let main_class = required_str(&version.version_json, "mainClass")?;
@@ -139,7 +142,8 @@ pub fn prepare_launch(
         .get("arguments")
         .and_then(|value| value.get("game"))
         .context("version JSON has no arguments.game")?;
-    let game_args = collect_arguments(game_section, &features, &os, &substitutions);
+    let mut game_args = collect_arguments(game_section, &features, &os, &substitutions);
+    game_args.extend(config.extra_game_args.iter().cloned());
     let main_class = required_str(&version.version_json, "mainClass")?;
 
     Ok(PreparedLaunch {
@@ -446,6 +450,8 @@ mod tests {
             game_dir: PathBuf::new(),
             server: None,
             environment: Vec::new(),
+            extra_jvm_args: Vec::new(),
+            extra_game_args: Vec::new(),
             auth: Some(AuthSession {
                 access_token: "fixture-access".to_string(),
                 username: "OnlinePlayer".to_string(),

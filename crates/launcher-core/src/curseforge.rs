@@ -344,8 +344,8 @@ fn validate_sha1(value: &str) -> Result<String> {
 
 fn validate_download_url(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value).context("CurseForge 下载地址无效")?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("CurseForge 下载地址必须是 HTTP(S)");
+    if url.scheme() != "https" || url.host_str().is_none() {
+        bail!("CurseForge 下载地址必须使用 HTTPS");
     }
     let authority_has_credentials = url
         .as_str()
@@ -376,6 +376,7 @@ mod tests {
         assert!(validate_file_name("folder/example.jar").is_err());
         assert!(validate_download_url("https://edge.forgecdn.net/files/1/2/a.jar").is_ok());
         assert!(validate_download_url("file:///C:/a.jar").is_err());
+        assert!(validate_download_url("http://edge.forgecdn.net/files/1/2/a.jar").is_err());
     }
 
     #[test]

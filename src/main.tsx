@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./styles.css";
 import "./postcards.css";
+import "./accounts.css";
 
 const root = document.getElementById("root");
 

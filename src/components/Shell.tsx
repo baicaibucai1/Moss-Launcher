@@ -3,25 +3,26 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { LauncherController } from "../hooks/useLauncherState";
 import type { PageId } from "../types";
 import { Brand } from "./Brand";
-import { DownloadIcon, GearIcon, HomeIcon, LayersIcon, PackageIcon } from "./Icons";
-import { ServerAccountAvatar } from "./ServerAccountPanel";
+import { DownloadIcon, GearIcon, HomeIcon, LayersIcon } from "./Icons";
+import type { AccountBook } from "../hooks/useAccounts";
+import { SkinFace } from "./SkinPreview";
+import { UserIcon } from "./Icons";
 import { WindowControls } from "./WindowControls";
 
 const navigation = [
-  { id: "instances", label: "实例库", icon: LayersIcon },
-  { id: "packs", label: "整合包", icon: PackageIcon },
+  { id: "instances", label: "实例列表", icon: LayersIcon },
   { id: "activity", label: "下载任务", icon: DownloadIcon },
   { id: "settings", label: "设置", icon: GearIcon },
 ] as const;
 
-export function LauncherHeader({ controller, page, onNavigate }: {
+export function LauncherHeader({ controller, accountBook, page, onNavigate }: {
   controller: LauncherController;
+  accountBook: AccountBook;
   page: PageId;
   onNavigate: (page: PageId) => void;
 }) {
-  const { tauriRuntime, accountStatus, settings, serverAccount, updateInfo } = controller;
-  const activeTaskCount = controller.busy || controller.derived.isRunning ? 1 : 0;
-  const name = serverAccount?.account.playerName ?? accountStatus.profile?.name ?? settings.username;
+  const { tauriRuntime, activeTaskCount, updateInfo } = controller;
+  const { current, skinFor } = accountBook;
 
   function drag(event: MouseEvent<HTMLElement>) {
     if (!tauriRuntime || event.button !== 0 ||
@@ -50,23 +51,15 @@ export function LauncherHeader({ controller, page, onNavigate }: {
             <button className="nav-item" key={id} type="button" aria-label={label} title={label}
               aria-current={page === id ? "page" : undefined} onClick={() => onNavigate(id)}>
               <Icon />
-              {(id === "instances" || id === "packs") && <span className="nav-label">{label}</span>}
+              {id === "instances" && <span className="nav-label">{label}</span>}
               {id === "activity" && activeTaskCount > 0 && <span className="nav-count">{activeTaskCount}</span>}
               {id === "settings" && updateInfo && <span className="nav-dot" title="有可用更新" />}
             </button>
           ))}
           <button className="nav-item account-link" type="button" onClick={() => onNavigate("account")}
-            aria-label="账户" title={`账户 · ${name || "未命名玩家"}`} aria-current={page === "account" ? "page" : undefined}>
-            {serverAccount?.account.skin ? <ServerAccountAvatar account={serverAccount} /> : (
-              <svg className="player-portrait" viewBox="0 0 8 8" shapeRendering="crispEdges" aria-hidden="true">
-                <path fill="#292622" d="M0 0h8v8H0z"/>
-                <path fill="#49392c" d="M1 1h1v1H1zm2 0h3v1H3zM1 2h6v2H1z"/>
-                <path fill="#ffbd81" d="M0 4h1V3h2v1h2V3h2v1h1v3H7v1H1V7H0z"/>
-                <path fill="#151515" d="M1 5h1v1H1zm5 0h1v1H6z"/>
-                <path fill="#db783f" d="M3 6h2v1H3z"/>
-              </svg>
-            )}
-            <span className="player-name">{name || "未命名玩家"}</span>
+            aria-label="账户" title={`账户 · ${current?.name ?? "未选择账户"}`} aria-current={page === "account" ? "page" : undefined}>
+            {current ? <SkinFace skin={skinFor(current)} /> : <UserIcon />}
+            <span className="player-name">{current?.name ?? "账户"}</span>
           </button>
         </nav>
       </div>

@@ -1,0 +1,11 @@
+[package]
+name = "mossbridge-server-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Mossbridge server discovery and admission policy"
+
+[dependencies]
+anyhow.workspace = true
+mossbridge-protocol = { path = "../mossbridge-protocol" }

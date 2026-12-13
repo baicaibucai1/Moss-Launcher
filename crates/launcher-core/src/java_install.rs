@@ -1,10 +1,12 @@
+use crate::download::{
+    self, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
+};
 use crate::http;
 use crate::java::{JavaRuntime, inspect_java};
+use crate::task::{CancelToken, TaskCancelled, TaskErrorCode};
 use anyhow::{Context, Result, bail};
 use mossbridge_protocol::validate_relative_path;
-use reqwest::blocking::Response;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,9 +42,17 @@ struct AdoptiumPackage {
     checksum: Option<String>,
 }
 
-pub fn install_temurin_jre<F>(
+pub fn install_temurin_jre<F>(install_root: &Path, major: u32, progress: F) -> Result<JavaRuntime>
+where
+    F: FnMut(u64, u64),
+{
+    install_temurin_jre_with_control(install_root, major, &CancelToken::new(), progress)
+}
+
+pub fn install_temurin_jre_with_control<F>(
     install_root: &Path,
     major: u32,
+    cancel: &CancelToken,
     mut progress: F,
 ) -> Result<JavaRuntime>
 where
@@ -51,9 +61,10 @@ where
     if !cfg!(all(windows, target_arch = "x86_64")) {
         bail!("automatic Java installation is currently supported on Windows x64 only");
     }
+    cancel.check()?;
 
     let runtime_root = install_root.join("runtime");
-    fs::create_dir_all(&runtime_root)
+    crate::paths::safe_absolute_directory(&runtime_root)
         .with_context(|| format!("create Java runtime directory {}", runtime_root.display()))?;
     let destination = runtime_root.join(format!("temurin-{major}"));
     let destination_java = destination.join("bin").join(java_executable());
@@ -64,7 +75,7 @@ where
     }
 
     let client = http::client_with_timeout(Duration::from_secs(30 * 60))?;
-    let asset = fetch_latest_asset(&client, major)?;
+    let asset = fetch_latest_asset(&client, major, cancel)?;
     let checksum = asset
         .binary
         .package
@@ -81,26 +92,52 @@ where
     let download_urls = download_urls(&asset.binary.package, major)?;
 
     let unique = unique_suffix();
-    let archive = runtime_root.join(format!(".temurin-{major}-{unique}.zip"));
+    let archive_name = format!(".temurin-{major}-{unique}.zip");
+    let archive = runtime_root.join(&archive_name);
     let staging = runtime_root.join(format!(".temurin-{major}-extract-{unique}"));
-    let download_result = download_archive(
-        &client,
-        &asset.binary.package,
-        &download_urls,
-        checksum,
-        &archive,
-        &mut progress,
-    );
+    let mut item = DownloadItem::new(
+        &runtime_root,
+        &archive_name,
+        DownloadResourceKind::JavaRuntime,
+    )
+    .with_size(asset.binary.package.size)
+    .with_sha256(checksum)
+    .with_timeout(Duration::from_secs(30 * 60))
+    .with_retries(1)
+    .with_max_bytes(MAX_ARCHIVE_BYTES)
+    .with_overwrite(false);
+    for (index, url) in download_urls.iter().enumerate() {
+        item = item.with_source(DownloadSource::new(
+            url,
+            if index == 0 {
+                DownloadSourceKind::Mirror
+            } else {
+                DownloadSourceKind::Official
+            },
+        ));
+    }
+    let download_result = download::download(&client, &item, cancel, |update| {
+        progress(update.completed_bytes, update.total_bytes);
+    })
+    .map_err(|error| {
+        if error.code() == TaskErrorCode::Cancelled {
+            anyhow::Error::new(TaskCancelled).context("Java runtime download was cancelled")
+        } else {
+            anyhow::Error::new(error)
+        }
+    });
     if let Err(error) = download_result {
         let _ = fs::remove_file(&archive);
         return Err(error);
     }
 
     let install_result = (|| -> Result<JavaRuntime> {
-        fs::create_dir_all(&staging)
+        cancel.check()?;
+        crate::paths::safe_absolute_directory(&staging)
             .with_context(|| format!("create Java extraction directory {}", staging.display()))?;
-        extract_archive(&archive, &staging)?;
+        extract_archive_with_control(&archive, &staging, Some(cancel))?;
         let java_home = unique_java_home(&staging, major)?;
+        cancel.check()?;
         replace_runtime(&java_home, &destination, major)?;
         let runtime = inspect_java(&destination.join("bin").join(java_executable()))
             .context("verify installed Java runtime")?;
@@ -118,8 +155,13 @@ where
     install_result
 }
 
-fn fetch_latest_asset(client: &reqwest::blocking::Client, major: u32) -> Result<AdoptiumAsset> {
+fn fetch_latest_asset(
+    client: &reqwest::blocking::Client,
+    major: u32,
+    cancel: &CancelToken,
+) -> Result<AdoptiumAsset> {
     let url = format!("{ADOPTIUM_ASSETS_API}/{major}/hotspot");
+    cancel.check()?;
     let assets = client
         .get(&url)
         .query(&[
@@ -128,12 +170,14 @@ fn fetch_latest_asset(client: &reqwest::blocking::Client, major: u32) -> Result<
             ("os", "windows"),
             ("vendor", "eclipse"),
         ])
+        .timeout(Duration::from_secs(30))
         .send()
         .with_context(|| format!("request Adoptium Java metadata from {url}"))?
         .error_for_status()
         .context("Adoptium Java metadata request failed")?
         .json::<Vec<AdoptiumAsset>>()
         .context("parse Adoptium Java metadata")?;
+    cancel.check()?;
 
     assets
         .into_iter()
@@ -168,123 +212,16 @@ fn download_urls(package: &AdoptiumPackage, major: u32) -> Result<Vec<String>> {
     Ok(vec![mirror, official.to_string()])
 }
 
-fn download_archive<F>(
-    client: &reqwest::blocking::Client,
-    package: &AdoptiumPackage,
-    urls: &[String],
-    expected_sha256: &str,
-    destination: &Path,
-    progress: &mut F,
-) -> Result<()>
-where
-    F: FnMut(u64, u64),
-{
-    let mut last_error = None;
-    for url in urls {
-        match download_archive_from(client, package, url, expected_sha256, destination, progress) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(destination);
-                last_error = Some(error);
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Java archive download source available")))
-        .with_context(|| format!("download Java runtime from {}", urls.join(", ")))
-}
-
-fn download_archive_from<F>(
-    client: &reqwest::blocking::Client,
-    package: &AdoptiumPackage,
-    url: &str,
-    expected_sha256: &str,
-    destination: &Path,
-    progress: &mut F,
-) -> Result<()>
-where
-    F: FnMut(u64, u64),
-{
-    let mut response = client
-        .get(url)
-        .send()
-        .with_context(|| format!("download Java runtime from {url}"))?
-        .error_for_status()
-        .context("Java runtime download failed")?;
-    if response.url().scheme() != "https" {
-        bail!("Java runtime download redirected to a non-HTTPS URL");
-    }
-    if let Some(length) = response.content_length()
-        && length != package.size
-    {
-        bail!(
-            "Java runtime size does not match Adoptium metadata: metadata {} bytes, response {length} bytes",
-            package.size
-        );
-    }
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .with_context(|| format!("create Java archive {}", destination.display()))?;
-    stream_archive(
-        &mut response,
-        &mut file,
-        package.size,
-        expected_sha256,
-        progress,
-    )?;
-    file.flush()
-        .with_context(|| format!("flush Java archive {}", destination.display()))?;
-    file.sync_all()
-        .with_context(|| format!("sync Java archive {}", destination.display()))?;
-    Ok(())
-}
-
-fn stream_archive<F>(
-    response: &mut Response,
-    file: &mut File,
-    expected_size: u64,
-    expected_sha256: &str,
-    progress: &mut F,
-) -> Result<()>
-where
-    F: FnMut(u64, u64),
-{
-    let mut hasher = Sha256::new();
-    let mut written = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    progress(0, expected_size);
-    loop {
-        let read = response
-            .read(&mut buffer)
-            .context("read Java runtime archive")?;
-        if read == 0 {
-            break;
-        }
-        written = written
-            .checked_add(read as u64)
-            .context("Java runtime archive size overflow")?;
-        if written > expected_size || written > MAX_ARCHIVE_BYTES {
-            bail!("Java runtime archive exceeds the expected size");
-        }
-        file.write_all(&buffer[..read])
-            .context("write Java runtime archive")?;
-        hasher.update(&buffer[..read]);
-        progress(written, expected_size);
-    }
-    if written != expected_size {
-        bail!("Java runtime size mismatch: expected {expected_size}, downloaded {written}");
-    }
-    let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
-        bail!("Java runtime SHA-256 mismatch");
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 fn extract_archive(archive_path: &Path, destination: &Path) -> Result<()> {
+    extract_archive_with_control(archive_path, destination, None)
+}
+
+fn extract_archive_with_control(
+    archive_path: &Path,
+    destination: &Path,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     let file = File::open(archive_path)
         .with_context(|| format!("open Java archive {}", archive_path.display()))?;
     let mut archive = ZipArchive::new(file)
@@ -295,6 +232,9 @@ fn extract_archive(archive_path: &Path, destination: &Path) -> Result<()> {
 
     let mut total_bytes = 0_u64;
     for index in 0..archive.len() {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(anyhow::Error::new(TaskCancelled));
+        }
         let entry = archive
             .by_index(index)
             .with_context(|| format!("read Java archive entry {index}"))?;
@@ -332,8 +272,25 @@ fn extract_archive(archive_path: &Path, destination: &Path) -> Result<()> {
         let limit = declared_size
             .checked_add(1)
             .context("Java archive entry size overflow")?;
-        let copied = std::io::copy(&mut entry.take(limit), &mut file)
-            .with_context(|| format!("extract Java file {}", output.display()))?;
+        let mut limited = entry.take(limit);
+        let mut copied = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(anyhow::Error::new(TaskCancelled));
+            }
+            let read = limited
+                .read(&mut buffer)
+                .with_context(|| format!("extract Java file {}", output.display()))?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])
+                .with_context(|| format!("write Java file {}", output.display()))?;
+            copied = copied
+                .checked_add(read as u64)
+                .context("Java archive extracted size overflow")?;
+        }
         if copied != declared_size {
             bail!("Java archive entry size mismatch: {name}");
         }

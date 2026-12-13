@@ -1,18 +1,21 @@
+use crate::ActiveLaunch;
 use crate::instances::{CreateInstanceRequest, InstanceList, InstanceView};
-use crate::{AppState, mark_idle, try_mark_busy};
+use crate::tasks::AppTask;
+use crate::{AppState, BusyGuard};
+use anyhow::Context;
 use launcher_core::{
-    GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef, MinecraftProfile,
-    PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
-    authenticate_with_device_code, detect_java, http, inspect_pack, install_loader,
-    install_version, launch, microsoft_client_id, ping_server, refresh_saved_account,
-    saved_profile, sign_out,
+    CancelToken, GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef,
+    MinecraftProfile, PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
+    TaskId, TaskSnapshot, authenticate_with_device_code, detect_java, http, inspect_java,
+    inspect_pack, install_loader_with_control, install_version_with_control, launch,
+    microsoft_client_id, ping_server, refresh_saved_account, saved_profile, sign_out,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 
 const GAME_VERSION: &str = "1.21.1";
-const REQUIRED_JAVA_MAJOR: u32 = 21;
+pub(crate) const REQUIRED_JAVA_MAJOR: u32 = 21;
 const COMPILED_MICROSOFT_CLIENT_ID: Option<&str> = option_env!("MOSSBRIDGE_MS_CLIENT_ID");
 
 #[derive(Clone, Debug, Serialize)]
@@ -56,6 +59,7 @@ pub struct JavaInstallResult {
     path: String,
     version: String,
     major: u32,
+    task_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -77,8 +81,10 @@ pub struct LaunchRequest {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LaunchStarted {
     pid: u32,
+    started_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,6 +105,8 @@ pub struct CurseForgeKeyStatus {
 pub struct ExportInstanceRequest {
     destination: String,
     include_user_files: bool,
+    #[serde(default)]
+    instance_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -132,14 +140,20 @@ pub struct PackInspection {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct StagePayload {
     stage: String,
     message: String,
     level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ExitedPayload {
+    pid: u32,
+    started_at: u64,
     code: Option<i32>,
     success: bool,
 }
@@ -151,6 +165,8 @@ struct JavaInstallPayload {
     message: String,
     downloaded_bytes: Option<u64>,
     total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
 }
 
 #[tauri::command]
@@ -169,6 +185,74 @@ pub fn get_system_memory() -> Result<SystemMemoryStatus, String> {
         total_mb: memory.total_mb,
         available_mb: memory.available_mb,
     })
+}
+
+#[tauri::command]
+pub fn list_tasks(state: State<'_, AppState>) -> Vec<TaskSnapshot> {
+    state.tasks.list()
+}
+
+#[tauri::command]
+pub fn get_task(task_id: String, state: State<'_, AppState>) -> Result<TaskSnapshot, String> {
+    let task_id = TaskId::parse(&task_id).map_err(|error| format!("任务 ID 无效: {error}"))?;
+    state
+        .tasks
+        .snapshot(&task_id)
+        .ok_or_else(|| "任务不存在或已过期".to_string())
+}
+
+#[tauri::command]
+pub fn cancel_task(
+    app: AppHandle,
+    task_id: String,
+    state: State<'_, AppState>,
+) -> Result<TaskSnapshot, String> {
+    let task_id = TaskId::parse(&task_id).map_err(|error| format!("任务 ID 无效: {error}"))?;
+    let snapshot = state
+        .tasks
+        .cancel(&task_id)
+        .ok_or_else(|| "任务不存在或已过期".to_string())?;
+    let _ = app.emit("launcher://task", snapshot.clone());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn get_launch_status(state: State<'_, AppState>) -> Result<Option<ActiveLaunch>, String> {
+    state
+        .active_launch()
+        .map_err(|error| format!("读取启动状态失败: {error:#}"))
+}
+
+pub(crate) fn monitor_restored_launch(app: AppHandle, state: AppState, pid: u32, started_at: u64) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let launch = match state.active_launch() {
+                Ok(Some(launch)) => launch,
+                _ => return,
+            };
+            if launch.pid != pid || launch.started_at != started_at {
+                return;
+            }
+            if crate::process_is_alive(launch.pid, launch.process_created_at_100ns) {
+                continue;
+            }
+
+            let payload = ExitedPayload {
+                pid,
+                started_at,
+                code: None,
+                success: false,
+            };
+            let _ = app.emit("launcher://exited", payload);
+            if let Err(error) = state.clear_active_launch(pid) {
+                log::error!("could not clear restored launch state for PID {pid}: {error:#}");
+                return;
+            }
+            crate::mark_idle(&state);
+            return;
+        }
+    });
 }
 
 fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
@@ -226,11 +310,9 @@ pub fn switch_instance(id: String, state: State<'_, AppState>) -> Result<Instanc
     }
 
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待游戏退出或当前操作结束".to_string());
-    }
+    let _busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待游戏退出或当前操作结束".to_string())?;
     let result = state.switch_instance(id.trim());
-    mark_idle(&state);
     result.map_err(|error| format!("切换实例失败: {error:#}"))
 }
 
@@ -240,22 +322,76 @@ pub fn create_instance(
     state: State<'_, AppState>,
 ) -> Result<InstanceView, String> {
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待游戏退出或当前操作结束".to_string());
-    }
+    let _busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待游戏退出或当前操作结束".to_string())?;
     let result = state.create_instance(&request);
-    mark_idle(&state);
     result.map_err(|error| format!("创建实例失败: {error:#}"))
 }
 
 #[tauri::command]
 pub fn update_instance_server(
+    instance_id: String,
     server: String,
+    auto_join: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<InstanceView, String> {
+    let _busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
     state
-        .update_instance_server(&server)
+        .update_instance_server(&instance_id, &server, auto_join)
         .map_err(|error| format!("保存服务器地址失败: {error:#}"))
+}
+
+#[tauri::command]
+pub fn rename_instance(
+    id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<InstanceView, String> {
+    let state = state.inner().clone();
+    let _busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
+    state
+        .rename_instance(id.trim(), name.trim())
+        .map_err(|error| format!("重命名实例失败: {error:#}"))
+}
+
+#[tauri::command]
+pub async fn copy_instance(
+    id: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<InstanceView, String> {
+    let state = state.inner().clone();
+    let busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        state
+            .copy_instance(id.trim(), name.trim())
+            .map_err(|error| format!("复制实例失败: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("复制实例任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn delete_instance(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let state = state.inner().clone();
+    let busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        let fallback = state
+            .list_instances()
+            .map_err(|error| format!("读取当前实例失败: {error:#}"))?
+            .active_id;
+        state
+            .remove_instance(id.trim(), &fallback)
+            .map_err(|error| format!("删除实例失败: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("删除实例任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -282,14 +418,17 @@ pub async fn export_instance_pack(
         return Err("导出路径为空".to_string());
     }
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待当前操作结束".to_string());
-    }
-    let instance = match state.active_instance() {
+    let busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
+    let instance = match request
+        .instance_id
+        .as_deref()
+        .map(|id| state.instance_by_id(id))
+        .unwrap_or_else(|| state.active_instance())
+    {
         Ok(instance) => instance,
         Err(error) => {
-            mark_idle(&state);
-            return Err(format!("读取当前实例失败: {error:#}"));
+            return Err(format!("读取实例失败: {error:#}"));
         }
     };
     let game_version = instance
@@ -309,14 +448,15 @@ pub async fn export_instance_pack(
         version,
         game_version,
         loader: instance.loader,
-        server: Some(instance.server),
-        auto_join: instance.auto_join,
+        server: (!instance.server.trim().is_empty()).then_some(instance.server.clone()),
+        auto_join: instance.auto_join && !instance.server.trim().is_empty(),
         include_user_files: request.include_user_files,
     };
     let app_for_task = app.clone();
     let destination = PathBuf::from(destination);
     let game_root = instance.game_root;
     let joined = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
         emit_stage(&app_for_task, "preparing", "正在整理实例文件", "info");
         launcher_core::export_instance_mrpack(&game_root, &destination, &options, |progress| {
             emit_stage(
@@ -331,9 +471,30 @@ pub async fn export_instance_pack(
         })
     })
     .await;
-    mark_idle(&state);
-    let result = joined.map_err(|error| format!("整合包导出任务失败: {error}"))?;
-    result.map_err(|error| format!("整合包导出失败: {error:#}"))
+    match joined {
+        Ok(Ok(report)) => {
+            emit_stage(
+                &app,
+                "ready",
+                format!(
+                    "整合包导出完成：{} 个文件，{} 字节",
+                    report.file_count, report.bytes
+                ),
+                "success",
+            );
+            Ok(report)
+        }
+        Ok(Err(error)) => {
+            let message = format!("整合包导出失败: {error:#}");
+            emit_stage(&app, "error", &message, "error");
+            Err(message)
+        }
+        Err(error) => {
+            let message = format!("整合包导出任务异常退出: {error}");
+            emit_stage(&app, "error", &message, "error");
+            Err(message)
+        }
+    }
 }
 
 #[tauri::command]
@@ -342,63 +503,135 @@ pub async fn install_java(
     state: State<'_, AppState>,
 ) -> Result<JavaInstallResult, String> {
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待当前操作结束".to_string());
-    }
-
+    let task = AppTask::begin(&state, "java-install")?;
+    let task_id = task.id();
+    let context = task.context();
+    context.set_phase("metadata");
+    context.set_steps(0, 2);
+    emit_task_stage(
+        &app,
+        &context,
+        "metadata",
+        "正在获取 Temurin Java 21 运行时信息",
+        "info",
+    );
+    emit_java_install(
+        &app,
+        "metadata",
+        "正在获取 Temurin Java 21 运行时信息",
+        None,
+        None,
+        Some(&task_id),
+    );
     let java_root = state.java_root.clone();
     let app_for_task = app.clone();
+    let context_for_task = context.clone();
+    let task_id_for_task = task_id.clone();
+    let task_handle = task.handle();
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        emit_java_install(
-            &app_for_task,
-            "metadata",
-            "正在获取 Temurin Java 21 运行时信息",
-            None,
-            None,
-        );
-        let mut last_percent = u64::MAX;
-        let runtime = launcher_core::install_temurin_jre(
-            &java_root,
-            REQUIRED_JAVA_MAJOR,
-            |downloaded, total| {
-                let percent = downloaded
-                    .saturating_mul(100)
-                    .checked_div(total)
-                    .unwrap_or(0);
-                if percent != last_percent {
-                    last_percent = percent;
-                    emit_java_install(
-                        &app_for_task,
-                        "downloading",
-                        &format!(
+        let result = (|| -> anyhow::Result<launcher_core::JavaRuntime> {
+            let cancel = context_for_task.cancel_token();
+            let mut last_percent = u64::MAX;
+            let runtime = launcher_core::install_temurin_jre_with_control(
+                &java_root,
+                REQUIRED_JAVA_MAJOR,
+                &cancel,
+                |downloaded, total| {
+                    context_for_task.set_phase("downloading");
+                    context_for_task.set_steps(1, 2);
+                    context_for_task.set_bytes(downloaded, total);
+                    let percent = downloaded
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0);
+                    if percent != last_percent {
+                        last_percent = percent;
+                        let message = format!(
                             "正在下载 Java 21：{}%（{} / {} MiB）",
                             percent,
                             downloaded / (1024 * 1024),
                             total / (1024 * 1024)
-                        ),
-                        Some(downloaded),
-                        Some(total),
-                    );
-                }
-            },
-        )?;
-        emit_java_install(
-            &app_for_task,
-            "complete",
-            &format!("Java {} 已安装并完成校验", runtime.version),
-            None,
-            None,
-        );
-        Ok::<_, anyhow::Error>(JavaInstallResult {
-            path: runtime.path.to_string_lossy().into_owned(),
-            version: runtime.version,
-            major: runtime.major,
-        })
+                        );
+                        emit_task_stage(
+                            &app_for_task,
+                            &context_for_task,
+                            "downloading",
+                            &message,
+                            "info",
+                        );
+                        emit_java_install(
+                            &app_for_task,
+                            "downloading",
+                            &message,
+                            Some(downloaded),
+                            Some(total),
+                            Some(&task_id_for_task),
+                        );
+                    }
+                },
+            )?;
+            context_for_task.set_phase("verifying");
+            context_for_task.set_steps(2, 2);
+            emit_task_stage(
+                &app_for_task,
+                &context_for_task,
+                "checking",
+                "正在校验并安装 Java 运行时",
+                "info",
+            );
+            emit_java_install(
+                &app_for_task,
+                "complete",
+                &format!("Java {} 已安装并完成校验", runtime.version),
+                None,
+                None,
+                Some(&task_id_for_task),
+            );
+            Ok(runtime)
+        })();
+        (task, result)
     })
     .await;
-    mark_idle(&state);
-    let result = joined.map_err(|error| format!("Java 安装任务失败: {error}"))?;
-    result.map_err(|error| format!("Java 安装失败: {error:#}"))
+
+    match joined {
+        Ok((task, Ok(runtime))) => {
+            context.set_phase("completed");
+            context.set_steps(2, 2);
+            emit_stage_with_task(
+                &app,
+                &task_id,
+                "ready",
+                format!("Java {} 已安装并完成校验", runtime.version),
+                "success",
+            );
+            let snapshot = task.complete();
+            emit_task_snapshot(&app, &snapshot);
+            Ok(JavaInstallResult {
+                path: runtime.path.to_string_lossy().into_owned(),
+                version: runtime.version,
+                major: runtime.major,
+                task_id: task_id.to_string(),
+            })
+        }
+        Ok((task, Err(error))) => {
+            let (snapshot, message) = if launcher_core::is_cancelled_error(&error) {
+                let message = "Java 安装已取消".to_string();
+                (task.cancel(), message)
+            } else {
+                let message = format!("Java 安装失败: {error:#}");
+                (task.fail_from_error(&error), message)
+            };
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
+        }
+        Err(error) => {
+            let message = format!("Java 安装任务异常退出: {error}");
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &task_handle.snapshot());
+            Err(message)
+        }
+    }
 }
 
 pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result<PackInspection> {
@@ -510,32 +743,53 @@ pub async fn check_server_sync(
         .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
     let instance_id = instance.id;
     let game_root = instance.game_root;
+    let expected_server = address.clone();
+    let address_for_check = address.clone();
     let status = tauri::async_runtime::spawn_blocking(move || {
-        launcher_core::check_server_sync(&address, &game_root)
+        launcher_core::check_server_sync(&address_for_check, &game_root)
     })
     .await
     .map_err(|error| format!("同步检查任务失败: {error}"))?;
     let status = status.map_err(|error| format!("同步检查失败: {error:#}"))?;
 
     if status.supported
-        && let Err(error) = state.update_instance_runtime_for(
+        && let Err(error) = state.apply_server_sync_metadata(
             &instance_id,
+            &expected_server,
             status.minecraft.as_deref(),
             status.loader.clone(),
+            status.auto_join,
         )
     {
-        log::warn!("could not persist server runtime metadata: {error:#}");
-    }
-    if let Some(auto_join) = status.auto_join
-        && let Err(error) = state.update_instance_auto_join(&instance_id, auto_join)
-    {
-        log::warn!("could not persist server auto-join setting: {error:#}");
+        log::warn!("could not persist server sync metadata: {error:#}");
     }
     Ok(status)
 }
 
 #[tauri::command]
+pub async fn plan_server_sync(
+    address: String,
+    state: State<'_, AppState>,
+) -> Result<launcher_core::ServerSyncPlan, String> {
+    if address.trim().is_empty() {
+        return Err("服务器地址为空".to_string());
+    }
+
+    let instance = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let game_root = instance.game_root;
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::plan_server_sync(&address, &game_root, None)
+    })
+    .await
+    .map_err(|error| format!("同步计划任务失败: {error}"))?
+    .map_err(|error| format!("生成同步计划失败: {error:#}"))
+}
+
+#[tauri::command]
 pub async fn apply_server_sync(
+    app: AppHandle,
     address: String,
     state: State<'_, AppState>,
 ) -> Result<launcher_core::ServerSyncApplied, String> {
@@ -544,23 +798,115 @@ pub async fn apply_server_sync(
     }
 
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待当前操作结束".to_string());
+    let task = AppTask::begin(&state, "server-sync")?;
+    let task_id = task.id();
+    let context = task.context();
+    let instance = match state.active_instance() {
+        Ok(instance) => instance,
+        Err(error) => {
+            let message = format!("读取当前实例失败: {error:#}");
+            let snapshot = task.fail_from_error(&error);
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            return Err(message);
+        }
+    };
+    if let Err(message) = validate_server_sync_write_target(&instance, &state.install_root) {
+        let snapshot = task.fail_from_error(&anyhow::anyhow!(message.clone()));
+        emit_stage_with_task(&app, &task_id, "error", &message, "error");
+        emit_task_snapshot(&app, &snapshot);
+        return Err(message);
     }
-    let game_root = state
-        .active_instance()
-        .map_err(|error| format!("读取当前实例失败: {error:#}"))?
-        .game_root;
+    let game_root = instance.game_root;
+    context.set_phase("checking");
+    emit_task_stage(
+        &app,
+        &context,
+        "checking",
+        "正在检查服务器客户端文件",
+        "info",
+    );
+    let address_for_task = address.clone();
+    let context_for_task = context.clone();
+    let callback_context = context.clone();
+    let app_for_task = app.clone();
+    let task_handle = task.handle();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        launcher_core::apply_server_sync(&address, &game_root, None)
+        let result = launcher_core::apply_server_sync_with_context(
+            &address_for_task,
+            &game_root,
+            None,
+            &context_for_task,
+            move |progress| {
+                emit_task_stage(
+                    &app_for_task,
+                    &callback_context,
+                    "downloading",
+                    format!(
+                        "正在更新服务器客户端文件 {}/{}：{}",
+                        progress.current, progress.total, progress.path
+                    ),
+                    "info",
+                );
+            },
+        );
+        (task, result)
     })
     .await;
-    mark_idle(&state);
 
     match result {
-        Ok(result) => result.map_err(|error| format!("客户端更新失败: {error:#}")),
-        Err(error) => Err(format!("客户端更新任务失败: {error}")),
+        Ok((task, Ok(applied))) => {
+            context.set_phase("completed");
+            emit_stage_with_task(
+                &app,
+                &task_id,
+                "ready",
+                "服务器客户端文件已更新完成",
+                "success",
+            );
+            let snapshot = task.complete();
+            emit_task_snapshot(&app, &snapshot);
+            Ok(applied)
+        }
+        Ok((task, Err(error))) => {
+            let cancelled = context.cancel_requested() || launcher_core::is_cancelled_error(&error);
+            let message = if cancelled {
+                "客户端更新已取消".to_string()
+            } else {
+                format!("客户端更新失败: {error:#}")
+            };
+            let snapshot = if cancelled {
+                task.cancel()
+            } else {
+                task.fail_from_error(&error)
+            };
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
+        }
+        Err(error) => {
+            let message = format!("客户端更新任务异常退出: {error}");
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &task_handle.snapshot());
+            Err(message)
+        }
     }
+}
+
+fn validate_server_sync_write_target(
+    instance: &crate::instances::ActiveInstance,
+    install_root: &std::path::Path,
+) -> Result<(), String> {
+    if instance.isolation == launcher_core::IsolationMode::Shared
+        || instance.game_root == install_root
+    {
+        return Err(format!(
+            "实例「{}」使用共享游戏根（{}）。服务器同步会写入共享目录并影响其他实例；请改用 modded 或 full 隔离实例。只读检查仍会显示该共享根。",
+            instance.name,
+            instance.game_root.display()
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -665,54 +1011,90 @@ pub async fn prepare_game(
     state: State<'_, AppState>,
 ) -> Result<PreparedGame, String> {
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待当前操作结束".to_string());
-    }
+    let task = AppTask::begin(&state, "prepare-game")?;
+    let task_id = task.id();
+    let context = task.context();
+    let instance = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    context.set_phase("checking");
+    emit_task_stage(&app, &context, "checking", "正在检查实例运行环境", "info");
     log::info!("preparing active instance runtime");
 
     let app_for_task = app.clone();
     let install_root = state.install_root.clone();
-    let instance = match state.active_instance() {
-        Ok(instance) => instance,
-        Err(error) => {
-            mark_idle(&state);
-            return Err(format!("读取当前实例失败: {error:#}"));
-        }
-    };
     let instance_root = instance.game_root.clone();
     let java_path = detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
         .ok()
         .map(|runtime| runtime.path);
-    let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<PreparedGame> {
-        emit_stage(&app_for_task, "checking", "正在检查实例运行环境", "info");
-        let paths = GamePaths::new(install_root.clone());
-        let client = http::client()?;
-        let installed = prepare_instance_runtime(
-            &client,
-            &paths,
-            &instance,
-            java_path.as_deref(),
-            |stage, message| {
-                emit_stage(&app_for_task, stage, message, "info");
-            },
-        )?;
-        emit_stage(
-            &app_for_task,
-            "preparing",
-            "客户端依赖已准备完成",
-            "success",
-        );
-        Ok(PreparedGame {
-            installed: true,
-            version: installed.id,
-            data_root: instance_root.to_string_lossy().into_owned(),
-            install_root: install_root.to_string_lossy().into_owned(),
+    let context_for_task = context.clone();
+    let task_handle = task.handle();
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || -> (AppTask, anyhow::Result<PreparedGame>) {
+            let result = (|| -> anyhow::Result<PreparedGame> {
+                let cancel = context_for_task.cancel_token();
+                context_for_task.set_phase("downloading");
+                let paths = GamePaths::with_runtime_root(
+                    instance_root.clone(),
+                    instance.runtime_root.clone(),
+                );
+                let client = http::client()?;
+                let installed = prepare_instance_runtime(
+                    &client,
+                    &paths,
+                    &instance,
+                    java_path.as_deref(),
+                    |stage, message| {
+                        emit_task_stage(&app_for_task, &context_for_task, stage, message, "info");
+                    },
+                    &cancel,
+                )?;
+                context_for_task.set_phase("preparing");
+                emit_task_stage(
+                    &app_for_task,
+                    &context_for_task,
+                    "preparing",
+                    "客户端依赖已准备完成",
+                    "success",
+                );
+                Ok(PreparedGame {
+                    installed: true,
+                    version: installed.id,
+                    data_root: instance_root.to_string_lossy().into_owned(),
+                    install_root: install_root.to_string_lossy().into_owned(),
+                })
+            })();
+            (task, result)
         })
-    })
-    .await;
-    mark_idle(&state);
-    let result = joined.map_err(|error| format!("后台准备任务失败: {error}"))?;
-    result.map_err(|error| format!("{error:#}"))
+        .await;
+
+    match joined {
+        Ok((task, Ok(prepared))) => {
+            context.set_phase("completed");
+            emit_stage_with_task(&app, &task_id, "ready", "客户端依赖已准备完成", "success");
+            let snapshot = task.complete();
+            emit_task_snapshot(&app, &snapshot);
+            Ok(prepared)
+        }
+        Ok((task, Err(error))) => {
+            let (snapshot, message) = if launcher_core::is_cancelled_error(&error) {
+                let message = "客户端准备已取消".to_string();
+                (task.cancel(), message)
+            } else {
+                let message = format!("客户端准备失败: {error:#}");
+                (task.fail_from_error(&error), message)
+            };
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
+        }
+        Err(error) => {
+            let message = format!("后台准备任务异常退出: {error}");
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &task_handle.snapshot());
+            Err(message)
+        }
+    }
 }
 
 #[tauri::command]
@@ -723,33 +1105,55 @@ pub async fn launch_game(
 ) -> Result<LaunchStarted, String> {
     let request = normalize_launch_request(request)?;
     let state = state.inner().clone();
+    let busy = BusyGuard::acquire(&state)
+        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
     let instance = state
         .active_instance()
         .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
-    let launch_account = crate::server_accounts::resolve_launch_account(&state, &instance.server)
-        .map_err(|error| format!("读取当前实例服务器账户失败: {error:#}"))?;
-    let java = detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
-        .map_err(|error| format!("{error:#}"))?;
+    let launch_account = crate::server_accounts::resolve_launch_account(
+        &state,
+        &instance.server,
+        instance.account.as_deref(),
+    )
+    .map_err(|error| format!("读取当前实例服务器账户失败: {error:#}"))?;
+    let java = if let Some(path) = instance.java.path.as_deref() {
+        let runtime = inspect_java(std::path::Path::new(path))
+            .map_err(|error| format!("检查实例配置的 Java 失败（{path}）：{error:#}"))?;
+        if runtime.major < REQUIRED_JAVA_MAJOR {
+            return Err(format!(
+                "实例配置的 Java {} 版本过低，需要 Java {} 或更高版本",
+                runtime.version, REQUIRED_JAVA_MAJOR
+            ));
+        }
+        runtime
+    } else {
+        detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
+            .map_err(|error| format!("{error:#}"))?
+    };
     log::info!("launch requested with {}", java.path.display());
-
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待当前操作结束".to_string());
-    }
+    log::info!(
+        "instance isolation={:?}, manifest memory={} MiB, managed files revision={}",
+        instance.isolation,
+        instance.memory_mb,
+        instance.managed_files_version
+    );
 
     let app_for_task = app.clone();
-    let state_for_task = state.clone();
-    let install_root = state.install_root.clone();
+    let runtime_root = instance.runtime_root.clone();
     let instance_root = instance.game_root.clone();
+    let launch_state = state.clone();
+    let instance_id = instance.id.clone();
+    let instance_name = instance.name.clone();
     let auto_join = instance.auto_join;
     let java_path = java.path;
-    let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
+    let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<(u32, u64)> {
         emit_stage(
             &app_for_task,
             "checking",
             "正在检查客户端文件与 Java 运行时",
             "info",
         );
-        let paths = GamePaths::new(install_root);
+        let paths = GamePaths::with_runtime_root(instance_root.clone(), runtime_root);
         let client = http::client()?;
         let mut auth = if launch_account.is_none() && saved_profile()?.is_some() {
             emit_stage(&app_for_task, "checking", "正在刷新微软账号令牌", "info");
@@ -812,6 +1216,7 @@ pub async fn launch_game(
             "info",
         );
         launcher_core::configure_game_options(&instance_root, &game_options)?;
+        let cancel = CancelToken::new();
         let installed = prepare_instance_runtime(
             &client,
             &paths,
@@ -820,6 +1225,7 @@ pub async fn launch_game(
             |stage, message| {
                 emit_stage(&app_for_task, stage, message, "info");
             },
+            &cancel,
         )?;
         emit_stage(&app_for_task, "preparing", "正在生成启动参数", "info");
 
@@ -834,9 +1240,31 @@ pub async fn launch_game(
             server: if auto_join { request.server } else { None },
             auth,
             environment,
+            extra_jvm_args: instance.jvm_args.clone(),
+            extra_game_args: instance.game_args.clone(),
         };
+        emit_stage(
+            &app_for_task,
+            "launching",
+            "正在创建 Minecraft 进程",
+            "info",
+        );
         let mut child = launch(&installed, &paths, &config)?;
         let pid = child.id();
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or_default();
+        if let Err(error) = launch_state.set_active_launch(ActiveLaunch {
+            pid,
+            instance_id,
+            instance_name,
+            started_at,
+            process_created_at_100ns: None,
+        }) {
+            let _ = child.kill();
+            return Err(error.context("记录 Minecraft 启动状态失败"));
+        }
 
         emit_stage(
             &app_for_task,
@@ -846,11 +1274,13 @@ pub async fn launch_game(
         );
 
         std::thread::spawn(move || {
+            let _busy = busy;
             let result = child.wait();
-            mark_idle(&state_for_task);
 
             let payload = match result {
                 Ok(status) => ExitedPayload {
+                    pid,
+                    started_at,
                     code: status.code(),
                     success: status.success(),
                 },
@@ -862,6 +1292,8 @@ pub async fn launch_game(
                         "error",
                     );
                     ExitedPayload {
+                        pid,
+                        started_at,
                         code: None,
                         success: false,
                     }
@@ -869,26 +1301,25 @@ pub async fn launch_game(
             };
 
             let _ = app_for_task.emit("launcher://exited", payload);
+            if let Err(error) = launch_state.clear_active_launch(pid) {
+                log::error!("could not clear launch state for PID {pid}: {error:#}");
+            }
         });
 
-        Ok(pid)
+        Ok((pid, started_at))
     })
     .await;
 
     let result = match joined {
         Ok(result) => result,
         Err(error) => {
-            mark_idle(&state);
             return Err(format!("后台启动任务失败: {error}"));
         }
     };
 
     match result {
-        Ok(pid) => Ok(LaunchStarted { pid }),
-        Err(error) => {
-            mark_idle(&state);
-            Err(format!("{error:#}"))
-        }
+        Ok((pid, started_at)) => Ok(LaunchStarted { pid, started_at }),
+        Err(error) => Err(format!("{error:#}")),
     }
 }
 
@@ -899,8 +1330,43 @@ pub(crate) fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String
             stage: stage.to_string(),
             message: message.into(),
             level: level.to_string(),
+            task_id: None,
         },
     );
+}
+
+pub(crate) fn emit_stage_with_task(
+    app: &AppHandle,
+    task_id: &TaskId,
+    stage: &str,
+    message: impl Into<String>,
+    level: &str,
+) {
+    let _ = app.emit(
+        "launcher://stage",
+        StagePayload {
+            stage: stage.to_string(),
+            message: message.into(),
+            level: level.to_string(),
+            task_id: Some(task_id.to_string()),
+        },
+    );
+}
+
+pub(crate) fn emit_task_stage(
+    app: &AppHandle,
+    context: &launcher_core::TaskContext,
+    stage: &str,
+    message: impl Into<String>,
+    level: &str,
+) {
+    let task_id = context.id();
+    emit_stage_with_task(app, &task_id, stage, message, level);
+    emit_task_snapshot(app, &context.handle().snapshot());
+}
+
+pub(crate) fn emit_task_snapshot(app: &AppHandle, snapshot: &TaskSnapshot) {
+    let _ = app.emit("launcher://task", snapshot.clone());
 }
 
 fn emit_java_install(
@@ -909,6 +1375,7 @@ fn emit_java_install(
     message: &str,
     downloaded_bytes: Option<u64>,
     total_bytes: Option<u64>,
+    task_id: Option<&TaskId>,
 ) {
     let _ = app.emit(
         "launcher://java-install",
@@ -917,11 +1384,12 @@ fn emit_java_install(
             message: message.to_string(),
             downloaded_bytes,
             total_bytes,
+            task_id: task_id.map(ToString::to_string),
         },
     );
 }
 
-fn java_roots(state: &AppState) -> Vec<PathBuf> {
+pub(crate) fn java_roots(state: &AppState) -> Vec<PathBuf> {
     let mut roots = vec![state.java_root.join("runtime")];
 
     if cfg!(debug_assertions) {
@@ -934,21 +1402,28 @@ fn java_roots(state: &AppState) -> Vec<PathBuf> {
     roots
 }
 
-fn prepare_instance_runtime<F>(
+pub(crate) fn prepare_instance_runtime<F>(
     client: &reqwest::blocking::Client,
     paths: &GamePaths,
     instance: &crate::instances::ActiveInstance,
     java: Option<&std::path::Path>,
     mut emit: F,
+    cancel: &CancelToken,
 ) -> anyhow::Result<InstalledVersion>
 where
     F: FnMut(&str, String),
 {
+    recover_instance_before_launch(&instance.game_root)?;
+    if paths.runtime_root != instance.game_root {
+        launcher_core::transaction::FileTransaction::recover(&paths.runtime_root)
+            .context("恢复实例运行时中断事务失败")?;
+    }
     let minecraft_version = instance
         .minecraft_version
         .as_deref()
         .unwrap_or(GAME_VERSION);
     let loader = instance.loader.as_ref();
+    cancel.check()?;
 
     match loader.map(|loader| loader.kind) {
         None | Some(LoaderKind::Vanilla) => {
@@ -956,7 +1431,7 @@ where
                 "downloading",
                 format!("正在校验 Minecraft {minecraft_version} 版本、资源与运行库"),
             );
-            install_version(client, paths, minecraft_version)
+            install_version_with_control(client, paths, minecraft_version, cancel)
         }
         Some(kind) => {
             let loader = loader.expect("loader kind came from loader reference");
@@ -968,13 +1443,23 @@ where
                     loader.version
                 ),
             );
-            let result =
-                install_loader(client, paths, minecraft_version, loader, java, |progress| {
-                    emit(progress.stage, progress.message)
-                })?;
+            let result = install_loader_with_control(
+                client,
+                paths,
+                minecraft_version,
+                loader,
+                java,
+                |progress| emit(progress.stage, progress.message),
+                cancel,
+            )?;
             Ok(result.version)
         }
     }
+}
+
+fn recover_instance_before_launch(root: &std::path::Path) -> anyhow::Result<()> {
+    launcher_core::transaction::FileTransaction::recover(root).context("恢复实例中断事务失败")?;
+    Ok(())
 }
 
 fn loader_label(kind: LoaderKind) -> &'static str {
@@ -1035,7 +1520,10 @@ fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest,
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchRequest, normalize_launch_request};
+    use super::{
+        ExitedPayload, LaunchRequest, LaunchStarted, StagePayload, normalize_launch_request,
+        recover_instance_before_launch, validate_server_sync_write_target,
+    };
 
     fn request(username: &str) -> LaunchRequest {
         LaunchRequest {
@@ -1086,5 +1574,111 @@ mod tests {
         assert_eq!(normalized.language.as_deref(), Some("zh_cn"));
         assert_eq!(normalized.mouse_sensitivity, Some(0.5));
         assert_eq!(normalized.master_volume, Some(1.0));
+    }
+
+    #[test]
+    fn launch_events_serialize_their_start_time_for_correlation() {
+        let started = serde_json::to_value(LaunchStarted {
+            pid: 42,
+            started_at: 1_700_000_000_123,
+        })
+        .unwrap();
+        assert_eq!(started["pid"], 42);
+        assert_eq!(started["startedAt"], 1_700_000_000_123_u64);
+
+        let exited = serde_json::to_value(ExitedPayload {
+            pid: 42,
+            started_at: 1_700_000_000_123,
+            code: Some(0),
+            success: true,
+        })
+        .unwrap();
+        assert_eq!(exited["startedAt"], 1_700_000_000_123_u64);
+    }
+
+    #[test]
+    fn stage_payload_serializes_task_id_for_the_frontend() {
+        let payload = StagePayload {
+            stage: "downloading".to_string(),
+            message: "working".to_string(),
+            level: "info".to_string(),
+            task_id: Some("java-install-123".to_string()),
+        };
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(value["taskId"], "java-install-123");
+        assert!(value.get("task_id").is_none());
+    }
+
+    #[test]
+    fn a_poisoned_instance_transaction_blocks_launch_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-launch-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace = root.join(".mossbridge-tx").join("poisoned");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("journal.json"), b"{not-json").unwrap();
+
+        assert!(recover_instance_before_launch(&root).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn active_instance(
+        root: std::path::PathBuf,
+        isolation: launcher_core::IsolationMode,
+    ) -> crate::instances::ActiveInstance {
+        crate::instances::ActiveInstance {
+            id: "instance-test".to_string(),
+            name: "Test".to_string(),
+            server: "play.example.com:25565".to_string(),
+            auto_join: true,
+            runtime_root: root.join(".runtime"),
+            game_root: root,
+            minecraft_version: Some("1.21.1".to_string()),
+            loader: None,
+            account: None,
+            java: launcher_core::InstanceJavaConfig::default(),
+            memory_mb: 4096,
+            jvm_args: Vec::new(),
+            game_args: Vec::new(),
+            isolation,
+            managed_files_version: 0,
+        }
+    }
+
+    #[test]
+    fn shared_or_root_backed_instances_cannot_apply_server_sync() {
+        let install_root = std::path::PathBuf::from("C:\\Mossbridge\\minecraft");
+        let shared = active_instance(
+            install_root.join("instances\\shared"),
+            launcher_core::IsolationMode::Shared,
+        );
+        assert!(
+            validate_server_sync_write_target(&shared, &install_root)
+                .unwrap_err()
+                .contains("共享游戏根")
+        );
+
+        let root_backed =
+            active_instance(install_root.clone(), launcher_core::IsolationMode::Modded);
+        assert!(validate_server_sync_write_target(&root_backed, &install_root).is_err());
+    }
+
+    #[test]
+    fn modded_and_full_instances_can_apply_server_sync_to_their_own_root() {
+        let install_root = std::path::PathBuf::from("C:\\Mossbridge\\minecraft");
+        for isolation in [
+            launcher_core::IsolationMode::Modded,
+            launcher_core::IsolationMode::Full,
+        ] {
+            let instance = active_instance(install_root.join("instances\\isolated"), isolation);
+            assert!(validate_server_sync_write_target(&instance, &install_root).is_ok());
+        }
     }
 }

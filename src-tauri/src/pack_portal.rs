@@ -1,19 +1,22 @@
-use crate::commands::{PackInspection, emit_stage, inspect_pack_for_display, pack_install_blocker};
+use crate::AppState;
+use crate::commands::{
+    PackInspection, emit_stage_with_task, emit_task_snapshot, emit_task_stage,
+    inspect_pack_for_display, pack_install_blocker,
+};
 use crate::instances::{CreateInstanceRequest, InstanceView};
-use crate::{AppState, mark_idle, try_mark_busy};
+use crate::tasks::AppTask;
 use anyhow::{Context, Result, bail};
 use launcher_core::{
-    PackFormat, PackInstallOptions, configured_curseforge_api_key, install_pack_with_options,
+    CancelToken, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
+    PackFormat, PackInstallOptions, TaskErrorCode, configured_curseforge_api_key, download,
+    install_pack_with_options_controlled_with_commit, is_cancelled_error, safe_absolute_directory,
+    task_failure,
 };
 use mossbridge_protocol::{PackCatalog, validate_pack_catalog};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{AppHandle, State};
 use url::Url;
@@ -21,7 +24,6 @@ use url::Url;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(12);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_PACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-static DOWNLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +31,7 @@ pub struct ServerPackDownload {
     path: String,
     inspection: PackInspection,
     server: Option<String>,
+    owner_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -37,7 +40,11 @@ pub struct InstallPackInstanceRequest {
     name: String,
     #[serde(default)]
     server: Option<String>,
+    #[serde(default)]
+    auto_join: Option<bool>,
     pack_path: String,
+    #[serde(default)]
+    owner_id: Option<String>,
 }
 
 #[tauri::command]
@@ -53,14 +60,72 @@ pub async fn list_server_packs(
 
 #[tauri::command]
 pub async fn download_server_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
     base_url: String,
     access_key: String,
     pack_id: String,
 ) -> Result<ServerPackDownload, String> {
-    tauri::async_runtime::spawn_blocking(move || download_pack(&base_url, &access_key, &pack_id))
-        .await
-        .map_err(|error| format!("服务器整合包下载任务失败: {error}"))?
-        .map_err(|error| format!("{error:#}"))
+    let state = state.inner().clone();
+    let task = AppTask::begin(&state, "server-pack-download")?;
+    let task_id = task.id();
+    let context = task.context();
+    context.set_phase("downloading");
+    context.set_steps(0, 1);
+    emit_task_stage(
+        &app,
+        &context,
+        "downloading",
+        "正在从服务器 CLI 下载整合包",
+        "info",
+    );
+    let cancel = context.cancel_token();
+    let task_handle = task.handle();
+    let joined = tauri::async_runtime::spawn_blocking(
+        move || -> (AppTask, anyhow::Result<ServerPackDownload>) {
+            let result = download_pack(&base_url, &access_key, &pack_id, &cancel);
+            (task, result)
+        },
+    )
+    .await;
+
+    match joined {
+        Ok((task, Ok(download))) => {
+            emit_stage_with_task(&app, &task_id, "ready", "服务器整合包下载完成", "success");
+            let snapshot = task.complete();
+            emit_task_snapshot(&app, &snapshot);
+            Ok(download)
+        }
+        Ok((task, Err(error))) => {
+            let message = format!("服务器整合包下载失败: {error:#}");
+            let snapshot = if is_cancelled_error(&error) {
+                task.cancel()
+            } else {
+                task.fail_from_error(&error)
+            };
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
+        }
+        Err(error) => {
+            let message = format!("服务器整合包下载任务异常退出: {error}");
+            let snapshot = task_handle.snapshot();
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
+        }
+    }
+}
+
+fn resolve_pack_server(requested: Option<&str>, embedded: Option<&str>) -> String {
+    match requested {
+        Some(value) => value.trim().to_string(),
+        None => embedded.unwrap_or_default().trim().to_string(),
+    }
+}
+
+fn resolve_pack_auto_join(requested: Option<bool>, embedded_default: bool, server: &str) -> bool {
+    requested.unwrap_or(embedded_default) && !server.trim().is_empty()
 }
 
 #[tauri::command]
@@ -70,12 +135,6 @@ pub async fn install_pack_instance(
     request: InstallPackInstanceRequest,
 ) -> Result<InstanceView, String> {
     let name = request.name.trim();
-    let requested_server = request
-        .server
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_string();
     let pack_path = PathBuf::from(request.pack_path.trim());
     if name.is_empty() {
         return Err("实例名称为空".to_string());
@@ -96,14 +155,12 @@ pub async fn install_pack_instance(
     if let Some(reason) = pack_install_blocker(&descriptor) {
         return Err(reason);
     }
-    let server = if requested_server.is_empty() {
-        descriptor.server.clone()
-    } else {
-        Some(requested_server)
+    let server = resolve_pack_server(request.server.as_deref(), descriptor.server.as_deref());
+    if !server.trim().is_empty() {
+        launcher_core::parse_server_address(&server)
+            .map_err(|error| format!("服务器地址无效：{server}（{error}）"))?;
     }
-    .ok_or_else(|| "整合包没有携带服务器地址，请手动填写".to_string())?;
-    launcher_core::parse_server_address(&server)
-        .map_err(|error| format!("服务器地址无效：{server}（{error}）"))?;
+    let auto_join = resolve_pack_auto_join(request.auto_join, descriptor.auto_join, &server);
     let install_options = if descriptor.format == PackFormat::CurseForge {
         let api_key = configured_curseforge_api_key()
             .map_err(|error| format!("读取 CurseForge API key 失败: {error:#}"))?
@@ -112,123 +169,233 @@ pub async fn install_pack_instance(
             })?;
         PackInstallOptions {
             curseforge_api_key: Some(api_key),
+            owner_id: request.owner_id,
+            ..PackInstallOptions::default()
         }
     } else {
-        PackInstallOptions::default()
+        PackInstallOptions {
+            owner_id: request.owner_id,
+            ..PackInstallOptions::default()
+        }
     };
 
     let state = state.inner().clone();
-    if !try_mark_busy(&state) {
-        return Err("已有任务正在进行，请等待当前操作结束".to_string());
-    }
+    let task = AppTask::begin(&state, "pack-install")?;
+    let task_id = task.id();
+    let context = task.context();
+    context.set_phase("preparing");
+    emit_task_stage(
+        &app,
+        &context,
+        "preparing",
+        "正在准备整合包安装目录",
+        "info",
+    );
 
-    let previous_active = match state.list_instances() {
-        Ok(list) => list.active_id,
-        Err(error) => {
-            mark_idle(&state);
-            return Err(format!("读取当前实例失败: {error:#}"));
-        }
-    };
-    let created = match state.create_instance(&CreateInstanceRequest {
-        name: name.to_string(),
-        server: server.clone(),
-        auto_join: descriptor.auto_join,
-        minecraft_version: descriptor.game_version.clone(),
-        loader: descriptor.loader.clone(),
-    }) {
-        Ok(instance) => instance,
-        Err(error) => {
-            mark_idle(&state);
-            return Err(format!("创建实例失败: {error:#}"));
-        }
-    };
-    let game_root = PathBuf::from(&created.game_root);
+    let state_for_task = state.clone();
     let app_for_task = app.clone();
+    let context_for_task = context.clone();
     let pack_for_task = pack_path.clone();
     let pack_format = descriptor.format;
     let install_options_for_task = install_options.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
-        emit_stage(&app_for_task, "preparing", "正在准备整合包安装目录", "info");
-        fs::create_dir_all(&game_root)
-            .with_context(|| format!("创建实例目录 {}", game_root.display()))?;
-        if pack_format == PackFormat::CurseForge {
-            emit_stage(
-                &app_for_task,
-                "checking",
-                "正在通过 CurseForge API 解析文件清单",
-                "info",
-            );
-        }
-        let report = install_pack_with_options(
-            &pack_for_task,
-            &game_root,
-            &install_options_for_task,
-            |progress| {
-                emit_stage(
+    let request = CreateInstanceRequest {
+        name: name.to_string(),
+        server: server.clone(),
+        auto_join,
+        minecraft_version: descriptor.game_version.clone(),
+        loader: descriptor.loader.clone(),
+        account: None,
+        java: launcher_core::InstanceJavaConfig::default(),
+        memory_mb: None,
+        jvm_args: Vec::new(),
+        game_args: Vec::new(),
+        isolation: launcher_core::IsolationMode::Modded,
+    };
+    let task_handle = task.handle();
+    let result = tauri::async_runtime::spawn_blocking(
+        move || -> (AppTask, anyhow::Result<InstanceView>) {
+        let result = (|| -> anyhow::Result<InstanceView> {
+            let previous_active = state_for_task
+                .list_instances()
+                .context("读取当前实例失败")?
+                .active_id;
+            let created = state_for_task
+                .create_pending_pack_install(&request)
+                .context("创建实例失败")?;
+            let mut rollback = InstanceRollback {
+                state: state_for_task.clone(),
+                instance_id: created.id.clone(),
+                previous_active,
+                armed: true,
+            };
+            let game_root = PathBuf::from(&created.game_root);
+            let install_result = (|| -> anyhow::Result<()> {
+                emit_task_stage(
                     &app_for_task,
-                    "downloading",
-                    format!(
-                        "正在安装整合包 {}/{}：{}",
-                        progress.current, progress.total, progress.path
-                    ),
+                    &context_for_task,
+                    "preparing",
+                    "正在准备整合包安装目录",
                     "info",
                 );
-            },
-        )?;
-        emit_stage(
-            &app_for_task,
-            "preparing",
-            format!(
-                "整合包安装完成：{} 个文件，{} 个覆盖文件",
-                report.installed_files + report.skipped_files,
-                report.override_files
-            ),
-            "success",
-        );
-        log::info!(
-            "installed modpack {} into {}: installed={}, skipped={}, overrides={}, bytes={}",
-            pack_for_task.display(),
-            game_root.display(),
-            report.installed_files,
-            report.skipped_files,
-            report.override_files,
-            report.downloaded_bytes
-        );
-        Ok(())
-    })
+                safe_absolute_directory(&game_root)
+                    .with_context(|| format!("创建实例目录 {}", game_root.display()))?;
+                if pack_format == PackFormat::CurseForge {
+                    emit_task_stage(
+                        &app_for_task,
+                        &context_for_task,
+                        "checking",
+                        "正在通过 CurseForge API 解析文件清单",
+                        "info",
+                    );
+                }
+                let cancel = context_for_task.cancel_token();
+                let progress_context = context_for_task.clone();
+                let commit_state = state_for_task.clone();
+                let commit_instance_id = created.id.clone();
+                let report = install_pack_with_options_controlled_with_commit(
+                    &pack_for_task,
+                    &game_root,
+                    &install_options_for_task,
+                    &cancel,
+                    move |transaction| {
+                        commit_state.prepare_pack_install_commit(
+                            &commit_instance_id,
+                            transaction,
+                        )
+                    },
+                    |progress| {
+                        progress_context.set_phase("downloading");
+                        progress_context.set_steps(progress.current as u64, progress.total as u64);
+                        emit_task_stage(
+                            &app_for_task,
+                            &progress_context,
+                            "downloading",
+                            format!(
+                                "正在安装整合包 {}/{}：{}",
+                                progress.current, progress.total, progress.path
+                            ),
+                            "info",
+                        );
+                    },
+                )?;
+                context_for_task.set_phase("completed");
+                log::info!(
+                    "installed modpack {} into {}: installed={}, skipped={}, overrides={}, bytes={}",
+                    pack_for_task.display(),
+                    game_root.display(),
+                    report.installed_files,
+                    report.skipped_files,
+                    report.override_files,
+                    report.downloaded_bytes
+                );
+                Ok(())
+            })();
+            match install_result {
+                Ok(()) => {
+                    if let Err(error) = state_for_task.complete_pack_install(&created.id) {
+                        // The files were committed, but without a reliable
+                        // completion transition the instance could be seen as
+                        // pending and deleted on the next start. Fail closed by
+                        // dropping this brand-new instance and reporting an
+                        // error instead of returning a success that may vanish.
+                        let error = error.context("清除整合包安装标记失败");
+                        if let Err(rollback_error) = rollback.rollback() {
+                            return Err(
+                                error.context(format!("实例回滚失败: {rollback_error:#}"))
+                            );
+                        }
+                        return Err(error);
+                    }
+                    rollback.disarm();
+                    Ok(created)
+                }
+                Err(error) => {
+                    if let Err(rollback_error) = rollback.rollback() {
+                        return Err(error.context(format!(
+                            "实例回滚失败: {rollback_error:#}"
+                        )));
+                    }
+                    Err(error)
+                }
+            }
+        })();
+        (task, result)
+    },
+    )
     .await;
 
     match result {
-        Ok(Ok(())) => {
-            mark_idle(&state);
+        Ok((task, Ok(created))) => {
+            emit_stage_with_task(
+                &app,
+                &task_id,
+                "ready",
+                format!("实例「{}」已创建，整合包安装完成", created.name),
+                "success",
+            );
+            let snapshot = task.complete();
+            emit_task_snapshot(&app, &snapshot);
             Ok(created)
         }
-        Ok(Err(error)) => {
-            rollback_instance(&state, &created, &previous_active);
-            mark_idle(&state);
-            Err(format!("整合包安装失败: {error:#}"))
+        Ok((task, Err(error))) => {
+            let message = format!("整合包安装失败: {error:#}");
+            let snapshot = if is_cancelled_error(&error) {
+                task.cancel()
+            } else {
+                task.fail_from_error(&error)
+            };
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
         }
         Err(error) => {
-            rollback_instance(&state, &created, &previous_active);
-            mark_idle(&state);
-            Err(format!("整合包安装任务失败: {error}"))
+            let message = format!("整合包安装任务异常退出: {error}");
+            let snapshot = task_handle.snapshot();
+            emit_stage_with_task(&app, &task_id, "error", &message, "error");
+            emit_task_snapshot(&app, &snapshot);
+            Err(message)
         }
     }
 }
 
-fn rollback_instance(state: &AppState, created: &InstanceView, previous_active: &str) {
-    if let Err(error) = state.remove_instance(&created.id, previous_active) {
-        log::error!(
-            "could not roll back instance {} after pack install failure: {error:#}",
-            created.id
-        );
+struct InstanceRollback {
+    state: AppState,
+    instance_id: String,
+    previous_active: String,
+    armed: bool,
+}
+
+impl InstanceRollback {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.state
+            .remove_instance(&self.instance_id, &self.previous_active)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for InstanceRollback {
+    fn drop(&mut self) {
+        if let Err(error) = self.rollback() {
+            log::error!(
+                "could not roll back instance {} after pack install failure: {error:#}",
+                self.instance_id
+            );
+        }
     }
 }
 
 fn fetch_catalog(base_url: &str, access_key: &str) -> Result<PackCatalog> {
     let mut base = normalize_base_url(base_url)?;
     let catalog_url = base.join("v1/packs").context("构造整合包目录地址失败")?;
-    let client = portal_client(CATALOG_TIMEOUT)?;
+    let client = portal_client_with_policy(CATALOG_TIMEOUT, Policy::none())?;
     let response = send_authorized(&client, catalog_url.clone(), access_key)?;
     let final_url = response.url().clone();
     if final_url.origin() != catalog_url.origin() {
@@ -252,12 +419,20 @@ fn fetch_catalog(base_url: &str, access_key: &str) -> Result<PackCatalog> {
     Ok(catalog)
 }
 
-fn download_pack(base_url: &str, access_key: &str, pack_id: &str) -> Result<ServerPackDownload> {
+fn download_pack(
+    base_url: &str,
+    access_key: &str,
+    pack_id: &str,
+    cancel: &CancelToken,
+) -> Result<ServerPackDownload> {
+    cancel.check()?;
     let pack_id = pack_id.trim();
     if pack_id.is_empty() {
         bail!("整合包 ID 为空");
     }
+    let expected_origin = normalize_base_url(base_url)?.origin().ascii_serialization();
     let catalog = fetch_catalog(base_url, access_key)?;
+    cancel.check()?;
     let pack = catalog
         .packs
         .iter()
@@ -265,83 +440,37 @@ fn download_pack(base_url: &str, access_key: &str, pack_id: &str) -> Result<Serv
         .with_context(|| format!("服务器上没有找到整合包：{pack_id}"))?;
 
     let directory = std::env::temp_dir().join("Mossbridge").join("packs");
-    fs::create_dir_all(&directory)
+    safe_absolute_directory(&directory)
         .with_context(|| format!("创建整合包缓存目录 {}", directory.display()))?;
     let prefix = pack.sha256.get(..16).unwrap_or(&pack.sha256);
-    let destination = directory.join(format!("{prefix}-{}", pack.file_name));
-
-    if destination.is_file() && file_matches(&destination, pack.size, &pack.sha256).unwrap_or(false)
-    {
-        let inspection = inspect_pack_for_display(&destination)?;
-        let server = catalog.server.clone().or(inspection.server.clone());
-        return Ok(ServerPackDownload {
-            path: destination.to_string_lossy().into_owned(),
-            inspection,
-            server,
-        });
+    let relative = format!("{prefix}-{}", pack.file_name);
+    let download_url = Url::parse(&pack.download_url).context("整合包下载地址无效")?;
+    if download_url.origin().ascii_serialization() != expected_origin {
+        bail!("整合包下载地址与服务器 CLI 不在同一站点，已拒绝");
     }
 
     let client = portal_client(DOWNLOAD_TIMEOUT)?;
-    let download_url = Url::parse(&pack.download_url).context("整合包下载地址无效")?;
-    let response = send_authorized(&client, download_url.clone(), access_key)?;
-    if response.url().origin() != download_url.origin() {
-        bail!("整合包下载重定向到了其他站点，已拒绝");
+    let mut source = DownloadSource::new(download_url.as_str(), DownloadSourceKind::Server)
+        .with_origin(expected_origin);
+    if !access_key.trim().is_empty() {
+        source = source.with_header("Authorization", format!("Bearer {}", access_key.trim()));
     }
-    if let Some(length) = response.content_length()
-        && length != pack.size
-    {
-        bail!(
-            "整合包大小与目录声明不一致：目录 {} 字节，服务器 {length} 字节",
-            pack.size
-        );
-    }
-
-    let sequence = DOWNLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = destination.with_extension(format!("part-{}-{sequence}", std::process::id()));
-    let _ = fs::remove_file(&temp);
-    let mut response = response;
-    let mut file =
-        File::create(&temp).with_context(|| format!("创建临时整合包 {}", temp.display()))?;
-    let mut hasher = Sha256::new();
-    let mut written = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = response
-            .read(&mut buffer)
-            .context("读取服务器整合包数据失败")?;
-        if read == 0 {
-            break;
+    let item = DownloadItem::new(&directory, &relative, DownloadResourceKind::PackArchive)
+        .with_size(pack.size)
+        .with_sha256(pack.sha256.clone())
+        .with_timeout(DOWNLOAD_TIMEOUT)
+        .with_max_bytes(MAX_PACK_BYTES)
+        .with_overwrite(true)
+        .with_source(source);
+    let report = download::download(&client, &item, cancel, |_| {}).map_err(|error| {
+        if error.code() == TaskErrorCode::Cancelled {
+            task_failure(TaskErrorCode::Cancelled, "服务器整合包下载已取消")
+        } else {
+            anyhow::Error::new(error)
         }
-        written = written.checked_add(read as u64).context("整合包大小溢出")?;
-        if written > pack.size || written > MAX_PACK_BYTES {
-            let _ = fs::remove_file(&temp);
-            bail!("整合包超过目录声明大小或 8 GiB 上限");
-        }
-        hasher.update(&buffer[..read]);
-        file.write_all(&buffer[..read])
-            .context("写入临时整合包失败")?;
-    }
-    file.flush().context("刷新临时整合包失败")?;
-    drop(file);
-
-    if written != pack.size {
-        let _ = fs::remove_file(&temp);
-        bail!(
-            "整合包大小不匹配：目录 {} 字节，下载 {written} 字节",
-            pack.size
-        );
-    }
-    let digest = hex::encode(hasher.finalize());
-    if !digest.eq_ignore_ascii_case(&pack.sha256) {
-        let _ = fs::remove_file(&temp);
-        bail!("整合包 SHA-256 校验失败");
-    }
-    if destination.exists() {
-        fs::remove_file(&destination)
-            .with_context(|| format!("替换已缓存整合包 {}", destination.display()))?;
-    }
-    fs::rename(&temp, &destination)
-        .with_context(|| format!("保存整合包到 {}", destination.display()))?;
+    })?;
+    cancel.check()?;
+    let destination = PathBuf::from(report.path);
 
     let inspection = inspect_pack_for_display(&destination)?;
     let server = catalog.server.clone().or(inspection.server.clone());
@@ -349,7 +478,19 @@ fn download_pack(base_url: &str, access_key: &str, pack_id: &str) -> Result<Serv
         path: destination.to_string_lossy().into_owned(),
         inspection,
         server,
+        owner_id: Some(source_scoped_pack_owner_id(base_url, &pack.id)?),
     })
+}
+
+fn source_scoped_pack_owner_id(base_url: &str, pack_id: &str) -> Result<String> {
+    let scope = normalize_base_url(base_url)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    Ok(format!(
+        "pack:source:{scope}:{}",
+        pack_id.trim().to_ascii_lowercase()
+    ))
 }
 
 fn normalize_base_url(raw: &str) -> Result<Url> {
@@ -382,10 +523,14 @@ fn normalize_base_url(raw: &str) -> Result<Url> {
 }
 
 fn portal_client(timeout: Duration) -> Result<Client> {
+    portal_client_with_policy(timeout, launcher_core::http::safe_redirect_policy(3))
+}
+
+fn portal_client_with_policy(timeout: Duration, redirects: Policy) -> Result<Client> {
     let mut builder = Client::builder()
         .user_agent("Mossbridge/0.1")
         .timeout(timeout)
-        .redirect(Policy::limited(3));
+        .redirect(redirects);
     if let Ok(proxy) =
         std::env::var("MOSSBRIDGE_PROXY").or_else(|_| std::env::var("MC_LAUNCHER_PROXY"))
     {
@@ -395,38 +540,223 @@ fn portal_client(timeout: Duration) -> Result<Client> {
 }
 
 fn send_authorized(client: &Client, url: Url, access_key: &str) -> Result<Response> {
-    let mut request = client.get(url.clone());
-    if !access_key.trim().is_empty() {
-        request = request.bearer_auth(access_key.trim());
+    let expected_origin = url.origin().ascii_serialization();
+    let mut current = url;
+    for redirect_count in 0..=3_u8 {
+        let mut request = client.get(current.clone());
+        if !access_key.trim().is_empty() {
+            request = request.bearer_auth(access_key.trim());
+        }
+        let response = request
+            .send()
+            .with_context(|| format!("连接服务器 CLI 失败：{current}"))?;
+        if response.status().is_redirection() {
+            if redirect_count == 3 {
+                bail!("服务器 CLI 目录请求重定向次数过多");
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .context("服务器 CLI 返回了缺少 Location 的重定向")?
+                .to_str()
+                .context("服务器 CLI 重定向地址不是有效文本")?;
+            let next = current
+                .join(location)
+                .with_context(|| format!("服务器 CLI 重定向地址无效：{location}"))?;
+            validate_catalog_redirect(&expected_origin, &current, &next)?;
+            current = next;
+            continue;
+        }
+        if matches!(response.status().as_u16(), 401 | 403) {
+            bail!("鉴权失败，请检查服务器 CLI 访问密钥");
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("服务器 CLI 没有提供整合包目录");
+        }
+        if !response.status().is_success() {
+            bail!("服务器 CLI 返回 HTTP {}", response.status());
+        }
+        let final_origin = response.url().origin().ascii_serialization();
+        if !final_origin.eq_ignore_ascii_case(&expected_origin) {
+            bail!("服务器 CLI 返回了跨域地址，已拒绝");
+        }
+        return Ok(response);
     }
-    let response = request
-        .send()
-        .with_context(|| format!("连接服务器 CLI 失败：{url}"))?;
-    if matches!(response.status().as_u16(), 401 | 403) {
-        bail!("鉴权失败，请检查服务器 CLI 访问密钥");
-    }
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("服务器 CLI 没有提供整合包目录");
-    }
-    if !response.status().is_success() {
-        bail!("服务器 CLI 返回 HTTP {}", response.status());
-    }
-    Ok(response)
+    bail!("服务器 CLI 目录请求重定向次数过多")
 }
 
-fn file_matches(path: &Path, size: u64, sha256: &str) -> Result<bool> {
-    if fs::metadata(path)?.len() != size {
-        return Ok(false);
+fn validate_catalog_redirect(expected_origin: &str, current: &Url, next: &Url) -> Result<()> {
+    if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
+        bail!("服务器 CLI 重定向到了不支持的地址");
     }
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
+    if !next.username().is_empty()
+        || next
+            .as_str()
+            .split('/')
+            .nth(2)
+            .is_some_and(|authority| authority.contains('@'))
+    {
+        bail!("服务器 CLI 重定向地址包含账号或密钥");
+    }
+    if current.scheme() == "https" && next.scheme() != "https" {
+        bail!("服务器 CLI 重定向降低了 HTTPS 安全性");
+    }
+    let actual_origin = next.origin().ascii_serialization();
+    if !actual_origin.eq_ignore_ascii_case(expected_origin) {
+        bail!("服务器 CLI 重定向到了其他站点，已拒绝");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        resolve_pack_auto_join, resolve_pack_server, send_authorized, source_scoped_pack_owner_id,
+        validate_catalog_redirect,
+    };
+    use reqwest::redirect::Policy;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+    use url::Url;
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).expect("read request");
+            assert!(read > 0, "client closed the request early");
+            bytes.extend_from_slice(&buffer[..read]);
+            if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
         }
-        hasher.update(&buffer[..read]);
+        String::from_utf8(bytes).expect("request is valid UTF-8")
     }
-    Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(sha256))
+
+    #[test]
+    fn catalog_redirect_policy_rejects_cross_origin_and_insecure_targets() {
+        let current = Url::parse("https://portal.example/v1/packs").expect("current URL");
+        let same_origin = Url::parse("https://portal.example/final").expect("same origin URL");
+        assert!(
+            validate_catalog_redirect(
+                &current.origin().ascii_serialization(),
+                &current,
+                &same_origin
+            )
+            .is_ok()
+        );
+
+        let cross_origin = Url::parse("https://mirror.example/v1/packs").expect("cross origin URL");
+        assert!(
+            validate_catalog_redirect(
+                &current.origin().ascii_serialization(),
+                &current,
+                &cross_origin
+            )
+            .is_err()
+        );
+
+        let downgrade = Url::parse("http://portal.example/final").expect("downgrade URL");
+        assert!(
+            validate_catalog_redirect(
+                &current.origin().ascii_serialization(),
+                &current,
+                &downgrade
+            )
+            .is_err()
+        );
+
+        let credentials = Url::parse("https://user@portal.example/final").expect("credential URL");
+        assert!(
+            validate_catalog_redirect(
+                &current.origin().ascii_serialization(),
+                &current,
+                &credentials
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pack_owner_is_scoped_to_the_catalog_origin() {
+        let pack_id = format!("{:016x}", 42_u64);
+        let first = source_scoped_pack_owner_id("https://one.example", &pack_id).unwrap();
+        let second = source_scoped_pack_owner_id("https://two.example", &pack_id).unwrap();
+        let repeated = source_scoped_pack_owner_id("https://one.example/", &pack_id).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(first, repeated);
+    }
+
+    #[test]
+    fn authorized_catalog_redirects_keep_the_bearer_on_the_same_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let request = read_request(&mut stream);
+                let request_lower = request.to_ascii_lowercase();
+                let expected_path = if index == 0 { "/v1/packs" } else { "/final" };
+                assert!(
+                    request_lower.starts_with(&format!("get {expected_path} http/1.1")),
+                    "unexpected request: {request_lower}"
+                );
+                assert!(
+                    request_lower.contains("authorization: bearer test-key"),
+                    "authorization header was not forwarded: {request_lower}"
+                );
+                if index == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .expect("write redirect");
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .expect("write response");
+                }
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build client");
+        let url = Url::parse(&format!("http://{address}/v1/packs")).expect("catalog URL");
+        let response = send_authorized(&client, url, "test-key").expect("authorized redirect");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.join().expect("test server");
+    }
+
+    #[test]
+    fn embedded_pack_server_is_opt_in_and_auto_join_is_independent() {
+        assert_eq!(
+            resolve_pack_server(None, Some(" mc.example.com:25565 ")),
+            "mc.example.com:25565"
+        );
+        assert_eq!(
+            resolve_pack_server(Some("   "), Some("mc.example.com:25565")),
+            ""
+        );
+        assert_eq!(
+            resolve_pack_server(Some(" custom.example.com:25565 "), Some("mc.example.com")),
+            "custom.example.com:25565"
+        );
+
+        assert!(resolve_pack_auto_join(None, true, "mc.example.com"));
+        assert!(!resolve_pack_auto_join(None, false, "mc.example.com"));
+        assert!(!resolve_pack_auto_join(Some(true), true, ""));
+        assert!(resolve_pack_auto_join(Some(true), false, "mc.example.com"));
+        assert!(!resolve_pack_auto_join(Some(false), true, "mc.example.com"));
+    }
 }

@@ -97,6 +97,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
     checkUpdates,
     installUpdate,
     handleInstallJava,
+    handleUpdateInstanceServer,
     busy,
     phase,
     instanceBusy,
@@ -231,9 +232,27 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                     }
                   />
                 </Field>
+                {activeInstance && settings.server.trim() ? (
+                  <label className="checkbox">
+                    <input
+                      type="checkbox"
+                      checked={activeInstance.autoJoin}
+                      disabled={javaInstallLocked}
+                      onChange={(event) =>
+                        void handleUpdateInstanceServer(
+                          activeInstance.id,
+                          settings.server,
+                          event.target.checked,
+                        )
+                      }
+                    />
+                    <span>启动后自动加入服务器；关闭后仅保留服务器绑定</span>
+                  </label>
+                ) : null}
                 {activeInstance ? (
                   <Notice tone="info" title="仅影响当前实例">
-                    当前实例「{activeInstance.name}」的地址会在停止输入后自动保存。
+                    当前实例「{activeInstance.name}」的地址会在停止输入后自动保存；
+                    清空地址会同时关闭自动加入。
                   </Notice>
                 ) : null}
               </div>

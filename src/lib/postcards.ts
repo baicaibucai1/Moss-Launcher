@@ -13,6 +13,8 @@ export const scenes = [
 ] as const;
 
 export interface Postcard {
+  mode?: "server" | "custom" | "card";
+  html?: string;
   scene: (typeof scenes)[number]["id"];
   title: string;
   note: string;
@@ -61,7 +63,7 @@ export function usePostcard(id: string) {
     async function load() {
       const current = ++revision;
       const card = await cardStore(id).catch(() => undefined);
-      if (revision === current) setSaved({ id, card: card ?? preset(id) });
+      if (revision === current) setSaved({ id, card: card ?? { ...preset(id), mode: "server" } });
     }
     function refresh(event: Event) {
       if ((event as CustomEvent<string>).detail === id) void load();

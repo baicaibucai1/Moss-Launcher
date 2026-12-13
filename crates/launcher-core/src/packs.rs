@@ -1,5 +1,14 @@
 use crate::curseforge;
+use crate::download::{
+    self, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind, DownloadStatus,
+};
 use crate::http;
+use crate::ownership::UpdatePlan;
+use crate::ownership::{
+    DesiredManagedFile, ManagedFileStore, UpdateChange, UpdateOptions, build_update_plan,
+};
+use crate::paths;
+use crate::task::{CancelToken, TaskErrorCode, task_failure};
 use crate::transaction::FileTransaction;
 use anyhow::{Context, Result, bail};
 pub use mossbridge_protocol::{LoaderKind, LoaderRef};
@@ -9,11 +18,13 @@ use mossbridge_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -69,6 +80,7 @@ pub struct PackFile {
     pub path: String,
     pub side: FileSide,
     pub size: u64,
+    pub sha256: Option<String>,
     pub sha1: Option<String>,
     pub sha512: Option<String>,
     pub downloads: Vec<String>,
@@ -104,6 +116,8 @@ pub struct PackDescriptor {
     pub format: PackFormat,
     pub name: String,
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub game_version: Option<String>,
     pub loader: Option<LoaderRef>,
     pub server: Option<String>,
@@ -138,7 +152,7 @@ impl PackDescriptor {
     pub fn hashed_file_count(&self) -> usize {
         self.files
             .iter()
-            .filter(|file| file.sha1.is_some() || file.sha512.is_some())
+            .filter(|file| file.sha256.is_some() || file.sha1.is_some() || file.sha512.is_some())
             .count()
     }
 
@@ -157,6 +171,144 @@ impl PackDescriptor {
     }
 }
 
+fn normalized_owner_component(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+    {
+        return trimmed.to_ascii_lowercase();
+    }
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+fn stable_pack_owner_id(
+    descriptor: &PackDescriptor,
+    pack_path: &Path,
+    requested_owner: Option<&str>,
+) -> Result<String> {
+    if let Some(requested) = requested_owner
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let requested = requested
+            .strip_prefix("pack:source:")
+            .or_else(|| requested.strip_prefix("pack:"))
+            .unwrap_or(requested);
+        return Ok(format!(
+            "pack:source:{}",
+            normalized_owner_component(requested)
+        ));
+    }
+
+    match descriptor.format {
+        PackFormat::Modrinth => {
+            if let Some(project_id) = descriptor
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Ok(format!(
+                    "pack:modrinth:{}",
+                    normalized_owner_component(project_id)
+                ));
+            }
+        }
+        PackFormat::CurseForge => {
+            if let Some(project_id) = descriptor
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                return Ok(format!(
+                    "pack:curseforge:{}",
+                    normalized_owner_component(project_id)
+                ));
+            }
+            let mut packages = descriptor
+                .packages
+                .iter()
+                .map(|package| package.project_id)
+                .collect::<Vec<_>>();
+            packages.sort_unstable();
+            packages.dedup();
+            if packages.is_empty() {
+                return Ok(format!(
+                    "pack:zip:{}",
+                    normalized_pack_content_sha256(pack_path)?
+                ));
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(b"mossbridge-curseforge-owner-v2\0");
+            for project_id in packages {
+                hasher.update(project_id.to_le_bytes());
+            }
+            return Ok(format!(
+                "pack:curseforge:{}",
+                hex::encode(hasher.finalize())
+            ));
+        }
+        PackFormat::CompleteZip | PackFormat::MultiMc => {}
+    }
+
+    Ok(format!(
+        "pack:zip:{}",
+        normalized_pack_content_sha256(pack_path)?
+    ))
+}
+
+/// Hashes the logical ZIP content rather than the archive container. Two ZIPs
+/// with identical entries but different compression/order therefore map to the
+/// same conservative content-scoped owner.
+fn normalized_pack_content_sha256(pack_path: &Path) -> Result<String> {
+    let file =
+        File::open(pack_path).with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        bail!("整合包条目数量超过上限，无法计算内容身份");
+    }
+
+    let mut names = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .with_context(|| format!("读取整合包条目 {index} 失败"))?;
+        names.push(entry.name().to_string());
+    }
+    names.sort();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"mossbridge-pack-content-v1\0");
+    for name in names {
+        let mut entry = archive
+            .by_name(&name)
+            .with_context(|| format!("读取整合包条目 {name} 失败"))?;
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        if entry.is_dir() {
+            hasher.update([1_u8]);
+            continue;
+        }
+        hasher.update([0_u8]);
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = entry
+                .read(&mut buffer)
+                .with_context(|| format!("读取整合包条目内容 {name} 失败"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackInstallReport {
@@ -164,11 +316,31 @@ pub struct PackInstallReport {
     pub skipped_files: usize,
     pub downloaded_bytes: u64,
     pub override_files: usize,
+    pub deleted_files: usize,
+    pub protected_files: usize,
+    pub conflict_files: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PackInstallOptions {
     pub curseforge_api_key: Option<String>,
+    /// Stable publisher/catalog identity supplied by the caller. Display names
+    /// must never be used as ownership keys.
+    pub owner_id: Option<String>,
+    pub protect_user_data: bool,
+    pub protected_prefixes: Vec<String>,
+}
+
+impl Default for PackInstallOptions {
+    fn default() -> Self {
+        let options = UpdateOptions::default();
+        Self {
+            curseforge_api_key: None,
+            owner_id: None,
+            protect_user_data: options.protect_user_data,
+            protected_prefixes: options.protected_prefixes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,9 +388,10 @@ struct InstallableOverride {
 struct InstallFile {
     relative_path: String,
     size: u64,
+    sha256: Option<String>,
     sha1: Option<String>,
     sha512: Option<String>,
-    download_url: String,
+    download_urls: Vec<String>,
     curseforge_protected: bool,
 }
 
@@ -229,6 +402,8 @@ struct ModrinthIndex {
     game: String,
     version_id: String,
     name: String,
+    #[serde(default, alias = "project_id")]
+    project_id: Option<String>,
     #[serde(default)]
     files: Vec<ModrinthFile>,
     #[serde(default)]
@@ -266,6 +441,8 @@ struct ManifestLocation {
 struct CurseForgeManifest {
     manifest_type: String,
     manifest_version: u32,
+    #[serde(default, alias = "project_id")]
+    project_id: Option<String>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -501,6 +678,12 @@ fn parse_modrinth_pack(
     if version.is_empty() {
         bail!("Modrinth 清单缺少整合包版本号");
     }
+    let project_id = index
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
 
     let mut warnings = Vec::new();
     let mut missing = Vec::new();
@@ -537,16 +720,18 @@ fn parse_modrinth_pack(
     if !warnings.is_empty() {
         confidence -= 0.02;
     }
+    let auto_join = auto_join.unwrap_or(server.is_some());
 
     Ok(PackDescriptor {
         format: PackFormat::Modrinth,
         name: name.to_string(),
         version: version.to_string(),
+        project_id,
         game_version,
         loader,
         server,
         server_name,
-        auto_join: auto_join.unwrap_or(true),
+        auto_join,
         files,
         overrides,
         packages: Vec::new(),
@@ -624,6 +809,12 @@ fn parse_curseforge_pack(
             manifest.manifest_version
         );
     }
+    let project_id = manifest
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
 
     let minecraft_version = manifest.minecraft.version.trim();
     if minecraft_version.is_empty() {
@@ -777,16 +968,18 @@ fn parse_curseforge_pack(
     if !warnings.is_empty() {
         confidence -= 0.03;
     }
+    let auto_join = auto_join.unwrap_or(server.is_some());
 
     Ok(PackDescriptor {
         format: PackFormat::CurseForge,
         name,
         version,
+        project_id,
         game_version: Some(minecraft_version),
         loader,
         server,
         server_name,
-        auto_join: auto_join.unwrap_or(true),
+        auto_join,
         files: Vec::new(),
         overrides,
         packages,
@@ -928,16 +1121,18 @@ fn parse_multimc_pack(
     if !warnings.is_empty() {
         confidence -= 0.03;
     }
+    let auto_join = auto_join.unwrap_or(server.is_some());
 
     Ok(PackDescriptor {
         format: PackFormat::MultiMc,
         name,
         version: "未标注".to_string(),
+        project_id: None,
         game_version: Some(game_version),
         loader,
         server,
         server_name,
-        auto_join: auto_join.unwrap_or(true),
+        auto_join,
         files: Vec::new(),
         overrides: Vec::new(),
         packages: Vec::new(),
@@ -1034,16 +1229,18 @@ fn parse_complete_zip(
     if !warnings.is_empty() {
         confidence -= 0.03;
     }
+    let auto_join = auto_join.unwrap_or(server.is_some());
 
     Ok(PackDescriptor {
         format: PackFormat::CompleteZip,
         name: archive_name(path, &layout.root),
         version: "未标注".to_string(),
+        project_id: None,
         game_version,
         loader,
         server,
         server_name,
-        auto_join: auto_join.unwrap_or(true),
+        auto_join,
         files: Vec::new(),
         overrides: Vec::new(),
         packages: Vec::new(),
@@ -1432,10 +1629,14 @@ fn strip_layout_root<'a>(name: &'a str, root: &str) -> Option<&'a str> {
     if root.is_empty() {
         return Some(name);
     }
-    if name.len() <= root.len() || !name[..root.len()].eq_ignore_ascii_case(root) {
+    if name.len() <= root.len() {
         return None;
     }
-    name[root.len()..].strip_prefix('/')
+    let prefix = name.get(..root.len())?;
+    if !prefix.eq_ignore_ascii_case(root) {
+        return None;
+    }
+    name.get(root.len()..)?.strip_prefix('/')
 }
 
 fn summarize_content(entries: &[ArchiveEntry], root: &str) -> (Vec<PackContent>, usize, u64) {
@@ -2055,9 +2256,10 @@ fn parse_pack_files(
             http_files += 1;
         }
 
+        let sha256 = parse_hash(&file.hashes, "sha256", 64)?;
         let sha1 = parse_hash(&file.hashes, "sha1", 40)?;
         let sha512 = parse_hash(&file.hashes, "sha512", 128)?;
-        if sha1.is_none() && sha512.is_none() {
+        if sha256.is_none() && sha1.is_none() && sha512.is_none() {
             missing_hash_files += 1;
         }
         total_download_bytes = total_download_bytes
@@ -2076,6 +2278,7 @@ fn parse_pack_files(
             path: file.path,
             side,
             size: file.file_size,
+            sha256,
             sha1,
             sha512,
             downloads,
@@ -2089,7 +2292,7 @@ fn parse_pack_files(
     }
     if missing_hash_files > 0 {
         warnings.push(format!(
-            "{missing_hash_files} 个文件缺少 SHA-1/SHA-512 校验值"
+            "{missing_hash_files} 个文件缺少 SHA-256/SHA-1/SHA-512 校验值"
         ));
     }
     if unknown_env_files > 0 {
@@ -2221,7 +2424,7 @@ fn collect_overrides_in(
         if relative.is_empty() {
             continue;
         }
-        if relative.to_ascii_lowercase().starts_with(".mossbridge/") {
+        if paths::is_reserved_instance_path(relative) {
             continue;
         }
 
@@ -2237,10 +2440,14 @@ fn collect_overrides_in(
 }
 
 fn strip_case_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    if value.len() < prefix.len() || !value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if value.len() < prefix.len() {
         return None;
     }
-    Some(&value[prefix.len()..])
+    let candidate = value.get(..prefix.len())?;
+    if !candidate.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    value.get(prefix.len()..)
 }
 
 pub fn install_pack<F>(pack_path: &Path, game_root: &Path, progress: F) -> Result<PackInstallReport>
@@ -2259,11 +2466,53 @@ pub fn install_pack_with_options<F>(
     pack_path: &Path,
     game_root: &Path,
     options: &PackInstallOptions,
-    mut progress: F,
+    progress: F,
 ) -> Result<PackInstallReport>
 where
     F: FnMut(PackInstallProgress<'_>),
 {
+    install_pack_with_options_controlled(
+        pack_path,
+        game_root,
+        options,
+        &CancelToken::new(),
+        progress,
+    )
+}
+
+pub fn install_pack_with_options_controlled<F>(
+    pack_path: &Path,
+    game_root: &Path,
+    options: &PackInstallOptions,
+    cancel: &CancelToken,
+    progress: F,
+) -> Result<PackInstallReport>
+where
+    F: FnMut(PackInstallProgress<'_>),
+{
+    install_pack_with_options_controlled_with_commit(
+        pack_path,
+        game_root,
+        options,
+        cancel,
+        |_| Ok(()),
+        progress,
+    )
+}
+
+pub fn install_pack_with_options_controlled_with_commit<F, C>(
+    pack_path: &Path,
+    game_root: &Path,
+    options: &PackInstallOptions,
+    cancel: &CancelToken,
+    mut before_commit: C,
+    mut progress: F,
+) -> Result<PackInstallReport>
+where
+    F: FnMut(PackInstallProgress<'_>),
+    C: FnMut(&mut FileTransaction) -> Result<()>,
+{
+    cancel.check()?;
     let descriptor = inspect_pack(pack_path)?;
     if descriptor.game_version.is_none() {
         bail!("整合包未声明 Minecraft 版本，无法安全安装");
@@ -2283,7 +2532,7 @@ where
         }
         PackFormat::Modrinth | PackFormat::CurseForge => {}
     }
-    fs::create_dir_all(game_root)
+    crate::paths::safe_absolute_directory(game_root)
         .with_context(|| format!("创建游戏目录 {} 失败", game_root.display()))?;
     let game_root = dunce::canonicalize(game_root)
         .with_context(|| format!("解析游戏目录 {} 失败", game_root.display()))?;
@@ -2291,8 +2540,25 @@ where
     if recovered > 0 {
         eprintln!("已恢复 {recovered} 个中断的整合包安装事务");
     }
+    let managed_load =
+        ManagedFileStore::load_or_recover(&game_root).context("读取受管理文件记录失败")?;
+    if let Some(warning) = managed_load.warning.as_deref() {
+        eprintln!("{warning}");
+    }
+    let managed_store = managed_load.store;
+    let pack_owner = stable_pack_owner_id(&descriptor, pack_path, options.owner_id.as_deref())?;
+    let pack_source = format!(
+        "{} {}",
+        descriptor.format.label(),
+        descriptor.version.trim()
+    );
+    let update_options = UpdateOptions {
+        protect_user_data: options.protect_user_data,
+        protected_prefixes: options.protected_prefixes.clone(),
+        allow_unowned_overwrite: false,
+    };
 
-    let client = http::client()?;
+    let client = http::client_with_timeout(Duration::from_secs(30 * 60))?;
     let files;
     let overrides;
     let curseforge_api_key: Option<String>;
@@ -2300,24 +2566,22 @@ where
         PackFormat::Modrinth => {
             curseforge_api_key = None;
             overrides = scan_modrinth_overrides(pack_path)?;
-            files =
-                descriptor
-                    .files
-                    .iter()
-                    .filter(|file| matches!(file.side, FileSide::Client | FileSide::Both))
-                    .map(|file| {
-                        Ok(InstallFile {
-                            relative_path: file.path.clone(),
-                            size: file.size,
-                            sha1: file.sha1.clone(),
-                            sha512: file.sha512.clone(),
-                            download_url: file.downloads.first().cloned().with_context(|| {
-                                format!("整合包文件 {} 没有下载地址", file.path)
-                            })?,
-                            curseforge_protected: false,
-                        })
+            files = descriptor
+                .files
+                .iter()
+                .filter(|file| matches!(file.side, FileSide::Client | FileSide::Both))
+                .map(|file| {
+                    Ok(InstallFile {
+                        relative_path: file.path.clone(),
+                        size: file.size,
+                        sha256: file.sha256.clone(),
+                        sha1: file.sha1.clone(),
+                        sha512: file.sha512.clone(),
+                        download_urls: file.downloads.clone(),
+                        curseforge_protected: false,
                     })
-                    .collect::<Result<Vec<_>>>()?;
+                })
+                .collect::<Result<Vec<_>>>()?;
         }
         PackFormat::CurseForge => {
             let api_key = match options.curseforge_api_key.as_deref() {
@@ -2340,9 +2604,10 @@ where
                 .map(|file| InstallFile {
                     relative_path: file.relative_path,
                     size: file.size,
+                    sha256: None,
                     sha1: Some(file.sha1),
                     sha512: None,
-                    download_url: file.download_url,
+                    download_urls: vec![file.download_url],
                     curseforge_protected: file.requires_api_key,
                 })
                 .collect::<Vec<_>>();
@@ -2354,6 +2619,20 @@ where
                 bail!("完整实例 ZIP 中没有可导入的客户端文件");
             }
             validate_install_paths(&[], &embedded)?;
+            let desired = embedded
+                .iter()
+                .map(|item| {
+                    DesiredManagedFile::new(&item.relative_path, &pack_source, &pack_owner, None)
+                })
+                .collect::<Vec<_>>();
+            let plan = build_update_plan(
+                &game_root,
+                &managed_store,
+                &desired,
+                &update_options,
+                &pack_owner,
+                cancel,
+            )?;
             let mut transaction = FileTransaction::new(&game_root, "complete-zip")?;
             let archive_file = File::open(pack_path)
                 .with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
@@ -2362,11 +2641,18 @@ where
             let total = embedded.len();
             let mut report = PackInstallReport::default();
             for (index, item) in embedded.iter().enumerate() {
+                cancel.check()?;
                 progress(PackInstallProgress {
                     current: index + 1,
                     total,
                     path: &item.relative_path,
                 });
+                if !plan.should_write(&item.relative_path) {
+                    report.skipped_files += 1;
+                    record_plan_skip(&mut report, plan.entries_for(&item.relative_path));
+                    continue;
+                }
+                plan.validate_write(&item.relative_path, &game_root, cancel)?;
                 let entry = archive
                     .by_name(&item.archive_name)
                     .with_context(|| format!("读取完整实例条目 {} 失败", item.archive_name))?;
@@ -2375,6 +2661,13 @@ where
                 write_override_atomic(entry, &destination, item.size)?;
                 report.override_files += 1;
             }
+            report.deleted_files =
+                remove_deleted_files(&game_root, &plan, &mut transaction, cancel)?;
+            cancel.check()?;
+            let mut next_store =
+                plan.finalize_store(&game_root, &managed_store, &pack_owner, cancel)?;
+            next_store.persist_in_transaction(&game_root, &mut transaction)?;
+            before_commit(&mut transaction)?;
             transaction.commit()?;
             return Ok(report);
         }
@@ -2382,66 +2675,64 @@ where
     }
 
     validate_install_paths(&files, &overrides)?;
+    let mut desired = files
+        .iter()
+        .map(|file| {
+            let hash = file.sha256.as_ref().and_then(|hash| {
+                if crate::ownership::is_sha256(hash) {
+                    Some(hash.clone())
+                } else {
+                    None
+                }
+            });
+            DesiredManagedFile::new(&file.relative_path, &pack_source, &pack_owner, hash)
+        })
+        .collect::<Vec<_>>();
+    desired.extend(overrides.iter().map(|entry| {
+        DesiredManagedFile::new(&entry.relative_path, &pack_source, &pack_owner, None)
+    }));
+    let plan = build_update_plan(
+        &game_root,
+        &managed_store,
+        &desired,
+        &update_options,
+        &pack_owner,
+        cancel,
+    )?;
     let mut transaction = FileTransaction::new(&game_root, "pack-install")?;
     let total = files.len() + overrides.len();
     let mut report = PackInstallReport::default();
     let mut current = 0_usize;
 
     for file in &files {
+        cancel.check()?;
         current += 1;
         progress(PackInstallProgress {
             current,
             total,
             path: &file.relative_path,
         });
-        let destination = safe_destination(&game_root, &file.relative_path)?;
-        if existing_file_matches(&destination, file)? {
+        if !plan.should_write(&file.relative_path) {
             report.skipped_files += 1;
+            record_plan_skip(&mut report, plan.entries_for(&file.relative_path));
             continue;
         }
+        plan.validate_write(&file.relative_path, &game_root, cancel)?;
+        let destination = safe_destination(&game_root, &file.relative_path)?;
         transaction.prepare_path(&destination)?;
-        let changed = if let Some(sha512) = file.sha512.as_deref() {
-            http::download_if_needed_sha512(
-                &client,
-                &file.download_url,
-                &destination,
-                Some(sha512),
-                Some(file.size),
-            )?
-        } else if let Some(sha1) = file.sha1.as_deref() {
-            if file.curseforge_protected {
-                let api_key = curseforge_api_key
-                    .as_deref()
-                    .context("CurseForge 下载凭据已丢失")?;
-                http::download_if_needed_sha1_with_header(
-                    &client,
-                    &file.download_url,
-                    &destination,
-                    "x-api-key",
-                    api_key,
-                    Some(sha1),
-                    Some(file.size),
-                )?
-            } else {
-                http::download_if_needed(
-                    &client,
-                    &file.download_url,
-                    &destination,
-                    Some(sha1),
-                    Some(file.size),
-                )?
-            }
-        } else {
-            bail!(
-                "整合包文件 {} 缺少 SHA-1/SHA-512 校验值",
-                file.relative_path
-            );
-        };
-        if changed {
+        cancel.check()?;
+        let download_report = download_pack_file(
+            &client,
+            &game_root,
+            file,
+            curseforge_api_key.as_deref(),
+            cancel,
+        )?;
+        if download_report.status == DownloadStatus::Downloaded {
             report.installed_files += 1;
             report.downloaded_bytes = report
                 .downloaded_bytes
-                .checked_add(file.size)
+                .checked_add(download_report.bytes)
                 .context("整合包下载大小溢出")?;
         } else {
             report.skipped_files += 1;
@@ -2454,12 +2745,19 @@ where
         let mut archive = ZipArchive::new(file)
             .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
         for override_entry in &overrides {
+            cancel.check()?;
             current += 1;
             progress(PackInstallProgress {
                 current,
                 total,
                 path: &override_entry.relative_path,
             });
+            if !plan.should_write(&override_entry.relative_path) {
+                report.skipped_files += 1;
+                record_plan_skip(&mut report, plan.entries_for(&override_entry.relative_path));
+                continue;
+            }
+            plan.validate_write(&override_entry.relative_path, &game_root, cancel)?;
             let entry = archive
                 .by_name(&override_entry.archive_name)
                 .with_context(|| {
@@ -2472,6 +2770,11 @@ where
         }
     }
 
+    report.deleted_files = remove_deleted_files(&game_root, &plan, &mut transaction, cancel)?;
+    cancel.check()?;
+    let mut next_store = plan.finalize_store(&game_root, &managed_store, &pack_owner, cancel)?;
+    next_store.persist_in_transaction(&game_root, &mut transaction)?;
+    before_commit(&mut transaction)?;
     transaction.commit()?;
     Ok(report)
 }
@@ -2484,9 +2787,12 @@ fn validate_install_paths(
     let mut paths = HashSet::new();
 
     for file in client_files {
-        if file.sha1.is_none() && file.sha512.is_none() {
+        if file.download_urls.is_empty() {
+            bail!("整合包文件 {} 没有下载地址", file.relative_path);
+        }
+        if file.sha256.is_none() && file.sha1.is_none() && file.sha512.is_none() {
             bail!(
-                "整合包文件 {} 缺少 SHA-1/SHA-512 校验值",
+                "整合包文件 {} 缺少 SHA-256/SHA-1/SHA-512 校验值",
                 file.relative_path
             );
         }
@@ -2504,6 +2810,7 @@ fn validate_install_paths(
             bail!("整合包客户端文件总大小超过安装上限");
         }
         validate_relative_path(&file.relative_path, "整合包文件路径", false)?;
+        paths::ensure_managed_path_allowed(&file.relative_path, "整合包文件")?;
         if !paths.insert(file.relative_path.to_lowercase()) {
             bail!("整合包文件路径重复：{}", file.relative_path);
         }
@@ -2524,6 +2831,7 @@ fn validate_install_paths(
             bail!("整合包安装总大小超过上限");
         }
         validate_relative_path(&entry.relative_path, "overrides 路径", false)?;
+        paths::ensure_managed_path_allowed(&entry.relative_path, "overrides 文件")?;
         if !paths.insert(entry.relative_path.to_lowercase()) {
             bail!("整合包安装路径重复：{}", entry.relative_path);
         }
@@ -2538,6 +2846,43 @@ fn validate_install_paths(
     }
 
     Ok(())
+}
+
+fn record_plan_skip(
+    report: &mut PackInstallReport,
+    entry: Option<&crate::ownership::UpdatePlanEntry>,
+) {
+    match entry.map(|entry| entry.change) {
+        Some(UpdateChange::UserModified | UpdateChange::Extra) => report.protected_files += 1,
+        Some(UpdateChange::Conflict) => report.conflict_files += 1,
+        _ => {}
+    }
+}
+
+fn remove_deleted_files(
+    game_root: &Path,
+    plan: &UpdatePlan,
+    transaction: &mut FileTransaction,
+    cancel: &CancelToken,
+) -> Result<usize> {
+    let mut deleted = 0;
+    for entry in plan.deletions() {
+        plan.validate_deletion(entry, game_root, cancel)?;
+        let destination = safe_destination(game_root, &entry.relative_path)?;
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.is_file() && !crate::paths::is_link_or_reparse(&metadata) => {
+                transaction.prepare_path(&destination)?;
+                deleted += 1;
+            }
+            Ok(_) => bail!("受管理文件不是普通文件：{}", destination.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect managed file {}", destination.display()));
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 fn scan_modrinth_overrides(pack_path: &Path) -> Result<Vec<InstallableOverride>> {
@@ -2592,7 +2937,7 @@ fn scan_override_directories(
             if relative.is_empty() {
                 continue;
             }
-            if relative.to_ascii_lowercase().starts_with(".mossbridge/") {
+            if paths::is_reserved_instance_path(relative) {
                 continue;
             }
 
@@ -2637,7 +2982,10 @@ fn scan_complete_zip_install_entries(pack_path: &Path) -> Result<Vec<Installable
         let Some(relative) = strip_layout_root(&entry.name, &layout.root) else {
             continue;
         };
-        if relative.is_empty() || should_skip_complete_zip_path(relative) {
+        if relative.is_empty()
+            || paths::is_reserved_instance_path(relative)
+            || should_skip_complete_zip_path(relative)
+        {
             continue;
         }
         validate_relative_path(relative, "完整实例 ZIP 文件路径", false)?;
@@ -2686,35 +3034,111 @@ fn should_skip_complete_zip_path(relative: &str) -> bool {
     )
 }
 
-fn existing_file_matches(path: &Path, file: &InstallFile) -> Result<bool> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| format!("读取现有文件 {} 失败", path.display()));
+fn download_pack_file(
+    client: &reqwest::blocking::Client,
+    game_root: &Path,
+    file: &InstallFile,
+    curseforge_api_key: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<download::DownloadReport> {
+    let mut item = DownloadItem::new(
+        game_root,
+        &file.relative_path,
+        DownloadResourceKind::PackFile,
+    )
+    .with_size(file.size)
+    .with_timeout(Duration::from_secs(30 * 60))
+    .with_retries(1)
+    .with_max_bytes(file.size)
+    .with_overwrite(false);
+    if let Some(sha256) = file.sha256.as_deref() {
+        item = item.with_sha256(sha256);
+    }
+    if let Some(sha512) = file.sha512.as_deref() {
+        item = item.with_sha512(sha512);
+    }
+    if let Some(sha1) = file.sha1.as_deref() {
+        item = item.with_sha1(sha1);
+    }
+
+    for (index, url) in file.download_urls.iter().enumerate() {
+        let parsed =
+            reqwest::Url::parse(url).with_context(|| format!("整合包下载地址无效：{url}"))?;
+        let mut source = DownloadSource::new(
+            url.as_str(),
+            if index == 0 {
+                DownloadSourceKind::Official
+            } else {
+                DownloadSourceKind::Mirror
+            },
+        );
+        if file.curseforge_protected {
+            if parsed.scheme() != "https" {
+                bail!("CurseForge 受保护文件必须使用 HTTPS：{url}");
+            }
+            let api_key = curseforge_api_key.context("CurseForge 下载凭据已丢失")?;
+            source = source
+                .with_header("x-api-key", api_key)
+                .with_origin(parsed.origin().ascii_serialization());
         }
-    };
-    if !metadata.is_file() || metadata.len() != file.size {
-        return Ok(false);
+        item = item.with_source(source);
     }
-    if let Some(expected) = file.sha512.as_deref() {
-        return http::sha512_file(path).map(|actual| actual.eq_ignore_ascii_case(expected));
-    }
-    if let Some(expected) = file.sha1.as_deref() {
-        return http::sha1_file(path).map(|actual| actual.eq_ignore_ascii_case(expected));
-    }
-    Ok(false)
+
+    download::download(client, &item, cancel, |_| {}).map_err(|error| {
+        if error.code() == TaskErrorCode::Cancelled {
+            task_failure(TaskErrorCode::Cancelled, "整合包安装已取消")
+        } else {
+            anyhow::Error::new(error)
+        }
+    })
 }
 
 pub fn export_instance_mrpack<F>(
     game_root: &Path,
     destination: &Path,
     options: &PackExportOptions,
-    mut progress: F,
+    progress: F,
 ) -> Result<PackExportReport>
 where
     F: FnMut(PackInstallProgress<'_>),
 {
+    export_instance_mrpack_with_control(
+        game_root,
+        destination,
+        options,
+        progress,
+        &CancelToken::new(),
+    )
+}
+
+fn export_backup_path(destination: &Path) -> PathBuf {
+    let mut name = destination
+        .file_name()
+        .map(|value| value.to_os_string())
+        .unwrap_or_default();
+    name.push(".previous");
+    destination.with_file_name(name)
+}
+
+fn recover_interrupted_export(destination: &Path, backup: &Path) -> Result<()> {
+    if !destination.exists() && backup.exists() {
+        fs::rename(backup, destination)
+            .with_context(|| format!("恢复上次中断的整合包导出 {}", backup.display()))?;
+    }
+    Ok(())
+}
+
+pub fn export_instance_mrpack_with_control<F>(
+    game_root: &Path,
+    destination: &Path,
+    options: &PackExportOptions,
+    mut progress: F,
+    cancel: &CancelToken,
+) -> Result<PackExportReport>
+where
+    F: FnMut(PackInstallProgress<'_>),
+{
+    cancel.check()?;
     let name = options.name.trim();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
         bail!("整合包名称无效");
@@ -2724,6 +3148,11 @@ where
         bail!("整合包版本无效");
     }
     validate_relative_path(&options.game_version, "Minecraft 版本", false)?;
+    if let Some(loader) = &options.loader
+        && loader.kind != LoaderKind::Vanilla
+    {
+        validate_relative_path(loader.version.trim(), "加载器版本", false)?;
+    }
 
     let root = dunce::canonicalize(game_root)
         .with_context(|| format!("解析实例目录 {} 失败", game_root.display()))?;
@@ -2750,6 +3179,8 @@ where
     if destination_absolute.starts_with(&root) {
         bail!("不能把整合包导出到实例目录内部");
     }
+    let export_backup = export_backup_path(&destination_absolute);
+    recover_interrupted_export(&destination_absolute, &export_backup)?;
 
     let files = collect_export_files(&root, options.include_user_files)?;
     if files.len() > MAX_PACK_FILES {
@@ -2777,7 +3208,10 @@ where
             LoaderKind::NeoForge => Some("neoforge"),
         };
         if let Some(key) = key {
-            dependencies.insert(key.to_string(), Value::String(loader.version.clone()));
+            dependencies.insert(
+                key.to_string(),
+                Value::String(loader.version.trim().to_string()),
+            );
         }
     }
     let manifest = serde_json::json!({
@@ -2840,6 +3274,7 @@ where
         }
 
         for (index, entry) in files.iter().enumerate() {
+            cancel.check()?;
             progress(PackInstallProgress {
                 current: index + 1,
                 total: files.len(),
@@ -2862,16 +3297,25 @@ where
             }
         }
 
+        cancel.check()?;
         let file = writer.finish().context("完成整合包导出失败")?;
         file.sync_all().context("同步导出整合包失败")?;
         if temporary.exists() {
             if destination_absolute.exists() {
-                fs::remove_file(&destination_absolute).with_context(|| {
-                    format!("替换整合包 {} 失败", destination_absolute.display())
+                let _ = fs::remove_file(&export_backup);
+                fs::rename(&destination_absolute, &export_backup).with_context(|| {
+                    format!("备份旧整合包 {} 失败", destination_absolute.display())
                 })?;
             }
-            fs::rename(&temporary, &destination_absolute)
-                .with_context(|| format!("保存整合包到 {} 失败", destination_absolute.display()))?;
+            if let Err(error) = fs::rename(&temporary, &destination_absolute) {
+                if export_backup.exists() {
+                    let _ = fs::rename(&export_backup, &destination_absolute);
+                }
+                return Err(error).with_context(|| {
+                    format!("保存整合包到 {} 失败", destination_absolute.display())
+                });
+            }
+            let _ = fs::remove_file(&export_backup);
         }
 
         Ok(PackExportReport {
@@ -2907,7 +3351,7 @@ fn collect_export_files(root: &Path, include_user_files: bool) -> Result<Vec<Exp
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)
                 .with_context(|| format!("读取导出条目 {} 失败", path.display()))?;
-            if metadata.file_type().is_symlink() {
+            if paths::is_link_or_reparse(&metadata) {
                 continue;
             }
             let relative = path
@@ -2998,59 +3442,7 @@ fn unix_nanos() -> u128 {
 }
 
 fn safe_destination(root: &Path, relative: &str) -> Result<PathBuf> {
-    let mut segments = Vec::new();
-    for component in Path::new(relative).components() {
-        let std::path::Component::Normal(segment) = component else {
-            bail!("安装路径不是安全的相对路径：{relative}");
-        };
-        segments.push(segment.to_os_string());
-    }
-    if segments.is_empty() {
-        bail!("安装路径为空");
-    }
-
-    let mut destination = root.to_path_buf();
-    for (index, segment) in segments.iter().enumerate() {
-        destination.push(segment);
-        if index + 1 == segments.len() {
-            break;
-        }
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    bail!("安装路径包含符号链接：{}", destination.display());
-                }
-                if !metadata.is_dir() {
-                    bail!("安装路径中的父级不是目录：{}", destination.display());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&destination)
-                    .with_context(|| format!("创建安装目录 {} 失败", destination.display()))?;
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("检查安装路径 {} 失败", destination.display()));
-            }
-        }
-    }
-
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!("安装目标是符号链接：{}", destination.display());
-        }
-        Ok(metadata) if metadata.is_dir() => {
-            bail!("安装目标是目录：{}", destination.display());
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("检查安装目标 {} 失败", destination.display()));
-        }
-    }
-
-    Ok(destination)
+    paths::safe_destination(root, relative)
 }
 
 static OVERRIDE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -3088,6 +3480,7 @@ fn write_override_atomic<R: Read>(entry: R, destination: &Path, expected_size: u
             );
         }
         output.flush()?;
+        output.sync_all()?;
         if destination.exists() {
             fs::remove_file(destination)
                 .with_context(|| format!("替换 overrides 文件 {} 失败", destination.display()))?;
@@ -3111,12 +3504,23 @@ fn write_override_atomic<R: Read>(entry: R, destination: &Path, expected_size: u
 #[cfg(test)]
 mod tests {
     use super::{
-        FileSide, LoaderKind, PackFormat, inspect_pack, install_pack, validate_relative_path,
+        FileSide, InstallFile, LoaderKind, PackFormat, PackPackage, download_pack_file,
+        export_backup_path, inspect_pack, install_pack, install_pack_with_options_controlled,
+        install_pack_with_options_controlled_with_commit, normalized_pack_content_sha256,
+        recover_interrupted_export, stable_pack_owner_id, strip_case_prefix, strip_layout_root,
+        validate_relative_path,
     };
+    use crate::download::DownloadStatus;
+    use crate::http;
+    use crate::ownership::ManagedFileStore;
+    use crate::task::CancelToken;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::fs::{self, File};
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
@@ -3141,6 +3545,21 @@ mod tests {
             "mossbridge-game-{label}-{}-{unique}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn layout_prefix_stripping_does_not_split_utf8_boundaries() {
+        assert_eq!(
+            strip_layout_root("a/mods/example.jar", "a"),
+            Some("mods/example.jar")
+        );
+        assert_eq!(strip_layout_root("界/x", "a"), None);
+        assert_eq!(strip_layout_root("界界界界/x", "overrides"), None);
+        assert_eq!(
+            strip_case_prefix("overrides/mods/example.jar", "overrides/"),
+            Some("mods/example.jar")
+        );
+        assert_eq!(strip_case_prefix("界界界界/x", "overrides/"), None);
     }
 
     fn write_pack(path: &Path, manifest: &Value, extra_files: &[(&str, &[u8])]) {
@@ -3357,6 +3776,34 @@ mod tests {
         );
 
         fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn auto_join_defaults_to_the_presence_of_an_embedded_server() {
+        let with_server = temporary_pack("auto-join-server");
+        write_pack(
+            &with_server,
+            &minimal_manifest(),
+            &[(
+                "overrides/.mossbridge/server.json",
+                br#"{"schemaVersion":1,"server":"mc.example.com:35383"}"#,
+            )],
+        );
+        let descriptor = inspect_pack(&with_server).expect("recognize pack with server");
+        assert!(descriptor.server.is_some());
+        assert!(descriptor.auto_join);
+        fs::remove_file(with_server).expect("remove test pack");
+
+        let without_server = temporary_pack("auto-join-none");
+        write_pack(
+            &without_server,
+            &minimal_manifest(),
+            &[("overrides/config/example.toml", b"enabled = true")],
+        );
+        let descriptor = inspect_pack(&without_server).expect("recognize pack without server");
+        assert!(descriptor.server.is_none());
+        assert!(!descriptor.auto_join);
+        fs::remove_file(without_server).expect("remove test pack");
     }
 
     #[test]
@@ -3803,6 +4250,56 @@ mod tests {
     }
 
     #[test]
+    fn commit_hook_runs_before_commit_and_rolls_back_with_the_install() {
+        let path = temporary_pack("install-commit-hook");
+        let game_root = temporary_game_root("install-commit-hook");
+        let profile = serde_json::to_string(&json!({
+            "id": "1.21.1-neoforge-21.1.268",
+            "inheritsFrom": "1.21.1",
+            "type": "release",
+            "libraries": [{"name": "net.neoforged:neoforge:21.1.268"}]
+        }))
+        .expect("serialize profile");
+        write_archive(
+            &path,
+            &[
+                (
+                    "Pack/.minecraft/versions/1.21.1-neoforge-21.1.268/1.21.1-neoforge-21.1.268.json",
+                    profile.as_bytes(),
+                ),
+                ("Pack/.minecraft/config/example.toml", b"new = true"),
+            ],
+        );
+        fs::create_dir_all(game_root.join("config")).expect("create config");
+        fs::write(game_root.join("config/example.toml"), b"old = true").expect("write old config");
+
+        let error = install_pack_with_options_controlled_with_commit(
+            &path,
+            &game_root,
+            &super::PackInstallOptions::default(),
+            &CancelToken::new(),
+            |transaction| {
+                let marker = game_root.join("commit-marker");
+                transaction.prepare_path(&marker)?;
+                fs::write(&marker, b"ready")?;
+                anyhow::bail!("abort before commit")
+            },
+            |_| {},
+        )
+        .expect_err("hook failure must abort the install");
+
+        assert!(format!("{error:#}").contains("abort before commit"));
+        assert_eq!(
+            fs::read(game_root.join("config/example.toml")).expect("read restored config"),
+            b"old = true"
+        );
+        assert!(!game_root.join("commit-marker").exists());
+
+        fs::remove_file(path).expect("remove test pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
     fn exports_instance_as_a_reimportable_mrpack() {
         let game_root = temporary_game_root("export");
         fs::create_dir_all(game_root.join("mods")).expect("create mods");
@@ -3850,11 +4347,118 @@ mod tests {
         assert!(imported_root.join("config/example.toml").is_file());
         assert!(!imported_root.join("saves").exists());
         assert!(!imported_root.join("options.txt").exists());
-        assert!(!imported_root.join(".mossbridge").exists());
+        assert!(
+            imported_root
+                .join(crate::ownership::MANAGED_FILES_RELATIVE_PATH)
+                .is_file()
+        );
 
         fs::remove_file(destination).expect("remove exported pack");
         fs::remove_dir_all(game_root).expect("remove export source");
         fs::remove_dir_all(imported_root).expect("remove imported root");
+    }
+
+    #[test]
+    fn recovers_an_export_interrupted_during_backup_replacement() {
+        let destination = temporary_pack("export-recovery");
+        let backup = export_backup_path(&destination);
+        fs::write(&backup, b"previous export").expect("write previous export");
+
+        recover_interrupted_export(&destination, &backup).expect("recover export");
+
+        assert_eq!(
+            fs::read(&destination).expect("read recovered export"),
+            b"previous export"
+        );
+        assert!(!backup.exists());
+        let _ = fs::remove_file(destination);
+    }
+
+    #[test]
+    fn cancelled_export_leaves_no_partial_archive() {
+        let game_root = temporary_game_root("export-cancel");
+        fs::create_dir_all(game_root.join("mods")).expect("create mods");
+        fs::write(game_root.join("mods/example.jar"), b"mod").expect("write mod");
+        let destination = temporary_pack("export-cancel-output");
+        let options = super::PackExportOptions {
+            name: "Cancelled Pack".to_string(),
+            version: "test-1".to_string(),
+            game_version: "1.21.1".to_string(),
+            loader: None,
+            server: None,
+            server_name: None,
+            auto_join: true,
+            include_user_files: false,
+        };
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let error = super::export_instance_mrpack_with_control(
+            &game_root,
+            &destination,
+            &options,
+            |_| {},
+            &cancel,
+        )
+        .expect_err("pre-cancelled export must stop");
+
+        assert!(crate::task::is_cancelled_error(&error));
+        assert!(!destination.exists());
+        fs::remove_dir_all(game_root).expect("remove export source");
+    }
+
+    #[test]
+    fn export_rejects_an_empty_loader_version() {
+        let game_root = temporary_game_root("export-empty-loader");
+        fs::create_dir_all(&game_root).expect("create game root");
+        let destination = temporary_pack("export-empty-loader-output");
+        let options = super::PackExportOptions {
+            name: "Invalid Loader".to_string(),
+            version: "test-1".to_string(),
+            game_version: "1.21.1".to_string(),
+            loader: Some(super::LoaderRef {
+                kind: LoaderKind::NeoForge,
+                version: "   ".to_string(),
+            }),
+            server: None,
+            server_name: None,
+            auto_join: true,
+            include_user_files: false,
+        };
+
+        let error = super::export_instance_mrpack_with_control(
+            &game_root,
+            &destination,
+            &options,
+            |_| {},
+            &CancelToken::new(),
+        )
+        .expect_err("empty loader versions must be rejected");
+
+        assert!(format!("{error:#}").contains("加载器版本"));
+        assert!(!destination.exists());
+        fs::remove_dir_all(game_root).expect("remove export source");
+    }
+
+    #[test]
+    fn cancelled_install_stops_before_reading_the_pack() {
+        let game_root = temporary_game_root("install-cancel");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let error = super::install_pack_with_options_controlled(
+            Path::new("missing-pack-for-cancellation.mrpack"),
+            &game_root,
+            &super::PackInstallOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect_err("pre-cancelled install must stop");
+
+        assert!(crate::task::is_cancelled_error(&error));
+        if game_root.exists() {
+            fs::remove_dir_all(game_root).expect("remove game root");
+        }
     }
 
     #[test]
@@ -3876,11 +4480,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_remote_paths_that_collide_with_launcher_state() {
+        let file = InstallFile {
+            relative_path: "versions/1.21.1/1.21.1.json".to_string(),
+            size: 1,
+            sha256: Some("a".repeat(64)),
+            sha1: None,
+            sha512: None,
+            download_urls: vec!["https://example.invalid/version.json".to_string()],
+            curseforge_protected: false,
+        };
+        let error = super::validate_install_paths(&[file], &[])
+            .expect_err("launcher-managed paths must be rejected");
+        assert!(format!("{error:#}").contains("保留路径"));
+
+        let override_entry = super::InstallableOverride {
+            archive_name: "overrides/.mossbridge-tx/crashed/journal.json".to_string(),
+            relative_path: ".mossbridge-tx/crashed/journal.json".to_string(),
+            size: 1,
+        };
+        let error = super::validate_install_paths(&[], &[override_entry])
+            .expect_err("transaction state must be rejected");
+        assert!(format!("{error:#}").contains("保留路径"));
+    }
+
+    #[test]
     fn saturates_total_download_size_instead_of_panicking() {
         let descriptor = super::PackDescriptor {
             format: PackFormat::Modrinth,
             name: "Overflow".to_string(),
             version: "1.0.0".to_string(),
+            project_id: None,
             game_version: None,
             loader: None,
             server: None,
@@ -3891,6 +4521,7 @@ mod tests {
                     path: "mods/one.jar".to_string(),
                     side: FileSide::Both,
                     size: u64::MAX,
+                    sha256: None,
                     sha1: None,
                     sha512: None,
                     downloads: vec!["https://example.com/one.jar".to_string()],
@@ -3899,6 +4530,7 @@ mod tests {
                     path: "mods/two.jar".to_string(),
                     side: FileSide::Both,
                     size: 1,
+                    sha256: None,
                     sha1: None,
                     sha512: None,
                     downloads: vec!["https://example.com/two.jar".to_string()],
@@ -3947,6 +4579,343 @@ mod tests {
             "enabled = true"
         );
         assert!(game_root.join("resourcepacks/client.zip").is_file());
+
+        fs::remove_file(pack).expect("remove test pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn pack_updates_preserve_user_files_and_delete_only_unchanged_managed_files() {
+        let first_pack = temporary_pack("install-ownership-v1");
+        let second_pack = temporary_pack("install-ownership-v2");
+        let third_pack = temporary_pack("install-ownership-v3");
+        let game_root = temporary_game_root("install-ownership");
+
+        let mut first_manifest = install_manifest();
+        first_manifest["versionId"] = json!("1.0.0");
+        write_pack(
+            &first_pack,
+            &first_manifest,
+            &[
+                ("overrides/mods/managed.jar", b"managed v1"),
+                ("overrides/config/settings.toml", b"default = true"),
+            ],
+        );
+        let options = super::PackInstallOptions {
+            owner_id: Some("integration-pack".to_string()),
+            ..super::PackInstallOptions::default()
+        };
+        install_pack_with_options_controlled(
+            &first_pack,
+            &game_root,
+            &options,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect("install first pack");
+
+        fs::write(game_root.join("mods/managed.jar"), b"user modified")
+            .expect("modify managed file");
+        fs::write(game_root.join("config/settings.toml"), b"user = true")
+            .expect("modify user config");
+        fs::create_dir_all(game_root.join("shaderpacks")).expect("create unknown directory");
+        fs::write(game_root.join("shaderpacks/extra.zip"), b"unknown").expect("write unknown file");
+
+        let mut second_manifest = install_manifest();
+        second_manifest["versionId"] = json!("1.0.1");
+        write_pack(
+            &second_pack,
+            &second_manifest,
+            &[
+                ("overrides/mods/managed.jar", b"managed v2"),
+                ("overrides/mods/new.jar", b"new managed"),
+                ("overrides/config/settings.toml", b"default = false"),
+            ],
+        );
+        let report = install_pack_with_options_controlled(
+            &second_pack,
+            &game_root,
+            &options,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect("update pack");
+
+        assert_eq!(report.deleted_files, 0);
+        assert_eq!(report.conflict_files, 0);
+        assert_eq!(report.protected_files, 2);
+        assert_eq!(
+            fs::read(game_root.join("mods/managed.jar")).expect("read preserved mod"),
+            b"user modified"
+        );
+        assert_eq!(
+            fs::read(game_root.join("config/settings.toml")).expect("read preserved config"),
+            b"user = true"
+        );
+        assert_eq!(
+            fs::read(game_root.join("mods/new.jar")).expect("read new managed mod"),
+            b"new managed"
+        );
+        assert!(
+            game_root.join("shaderpacks/extra.zip").is_file(),
+            "unknown extra files must be preserved"
+        );
+
+        let mut third_manifest = install_manifest();
+        third_manifest["versionId"] = json!("1.0.2");
+        write_pack(&third_pack, &third_manifest, &[]);
+        let report = install_pack_with_options_controlled(
+            &third_pack,
+            &game_root,
+            &options,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect("remove managed file");
+
+        assert_eq!(report.deleted_files, 1);
+        assert!(!game_root.join("mods/new.jar").exists());
+        assert!(game_root.join("mods/managed.jar").is_file());
+        assert!(game_root.join("config/settings.toml").is_file());
+        assert!(game_root.join("shaderpacks/extra.zip").is_file());
+
+        fs::remove_file(first_pack).expect("remove first pack");
+        fs::remove_file(second_pack).expect("remove second pack");
+        fs::remove_file(third_pack).expect("remove third pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn stable_pack_owner_uses_modrinth_project_id_not_display_name() {
+        let first_pack = temporary_pack("owner-project-a");
+        let second_pack = temporary_pack("owner-project-b");
+        let mut first_manifest = install_manifest();
+        first_manifest["name"] = json!("Same Display Name");
+        first_manifest["projectId"] = json!("project-alpha");
+        first_manifest["versionId"] = json!("1.0.0");
+        write_pack(&first_pack, &first_manifest, &[]);
+
+        let mut second_manifest = first_manifest.clone();
+        second_manifest["projectId"] = json!("project-beta");
+        second_manifest["versionId"] = json!("2.0.0");
+        write_pack(&second_pack, &second_manifest, &[]);
+
+        let first = inspect_pack(&first_pack).expect("inspect first pack");
+        let second = inspect_pack(&second_pack).expect("inspect second pack");
+        let first_owner = stable_pack_owner_id(&first, &first_pack, None).expect("first owner");
+        let second_owner = stable_pack_owner_id(&second, &second_pack, None).expect("second owner");
+
+        assert_eq!(first_owner, "pack:modrinth:project-alpha");
+        assert_eq!(second_owner, "pack:modrinth:project-beta");
+        assert_ne!(first_owner, second_owner);
+
+        fs::remove_file(first_pack).expect("remove first pack");
+        fs::remove_file(second_pack).expect("remove second pack");
+    }
+
+    #[test]
+    fn same_display_name_with_different_projects_does_not_take_over_files() {
+        let first_pack = temporary_pack("owner-install-project-a");
+        let second_pack = temporary_pack("owner-install-project-b");
+        let game_root = temporary_game_root("owner-install-projects");
+        let mut first_manifest = install_manifest();
+        first_manifest["name"] = json!("Same Display Name");
+        first_manifest["projectId"] = json!("project-alpha");
+        first_manifest["versionId"] = json!("1.0.0");
+        write_pack(
+            &first_pack,
+            &first_manifest,
+            &[("overrides/mods/shared.jar", b"alpha")],
+        );
+
+        let mut second_manifest = first_manifest.clone();
+        second_manifest["projectId"] = json!("project-beta");
+        second_manifest["versionId"] = json!("2.0.0");
+        write_pack(
+            &second_pack,
+            &second_manifest,
+            &[("overrides/mods/shared.jar", b"beta")],
+        );
+
+        install_pack_with_options_controlled(
+            &first_pack,
+            &game_root,
+            &super::PackInstallOptions::default(),
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect("install first project");
+        let report = install_pack_with_options_controlled(
+            &second_pack,
+            &game_root,
+            &super::PackInstallOptions::default(),
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect("install second project");
+
+        assert_eq!(report.conflict_files, 1);
+        assert_eq!(
+            fs::read(game_root.join("mods/shared.jar")).expect("read preserved file"),
+            b"alpha"
+        );
+        let store = ManagedFileStore::load(&game_root).expect("load ownership");
+        assert_eq!(store.files.len(), 1);
+        assert_eq!(store.files[0].owner, "pack:modrinth:project-alpha");
+
+        fs::remove_file(first_pack).expect("remove first pack");
+        fs::remove_file(second_pack).expect("remove second pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn caller_owner_is_stable_across_pack_versions() {
+        let first_pack = temporary_pack("owner-caller-v1");
+        let second_pack = temporary_pack("owner-caller-v2");
+        let mut first_manifest = install_manifest();
+        first_manifest["name"] = json!("Same Display Name");
+        first_manifest["versionId"] = json!("1.0.0");
+        write_pack(&first_pack, &first_manifest, &[]);
+        let mut second_manifest = first_manifest.clone();
+        second_manifest["versionId"] = json!("1.0.1");
+        write_pack(&second_pack, &second_manifest, &[]);
+
+        let first = inspect_pack(&first_pack).expect("inspect first pack");
+        let second = inspect_pack(&second_pack).expect("inspect second pack");
+        let first_owner =
+            stable_pack_owner_id(&first, &first_pack, Some("server:pack-42")).expect("first owner");
+        let second_owner = stable_pack_owner_id(&second, &second_pack, Some("server:pack-42"))
+            .expect("second owner");
+
+        assert_eq!(first_owner, "pack:source:server:pack-42");
+        assert_eq!(first_owner, second_owner);
+
+        fs::remove_file(first_pack).expect("remove first pack");
+        fs::remove_file(second_pack).expect("remove second pack");
+    }
+
+    #[test]
+    fn curseforge_owner_is_stable_when_file_ids_change() {
+        let mut descriptor = super::PackDescriptor {
+            format: PackFormat::CurseForge,
+            name: "Same Display Name".to_string(),
+            version: "1.0.0".to_string(),
+            project_id: None,
+            game_version: Some("1.21.1".to_string()),
+            loader: None,
+            server: None,
+            server_name: None,
+            auto_join: true,
+            files: Vec::new(),
+            overrides: Vec::new(),
+            packages: vec![PackPackage {
+                project_id: 4242,
+                file_id: 100,
+                required: true,
+            }],
+            content: Vec::new(),
+            embedded_file_count: 0,
+            embedded_bytes: 0,
+            confidence: 1.0,
+            evidence: Vec::new(),
+            missing: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let first =
+            stable_pack_owner_id(&descriptor, Path::new("unused"), None).expect("first owner");
+        descriptor.version = "1.0.1".to_string();
+        descriptor.packages[0].file_id = 200;
+        let second =
+            stable_pack_owner_id(&descriptor, Path::new("unused"), None).expect("second owner");
+
+        assert_eq!(first, second);
+        assert!(first.starts_with("pack:curseforge:"));
+        assert!(!first.contains("same display name"));
+    }
+
+    #[test]
+    fn curseforge_owner_distinguishes_same_name_project_sets() {
+        let mut descriptor = super::PackDescriptor {
+            format: PackFormat::CurseForge,
+            name: "Same Display Name".to_string(),
+            version: "1.0.0".to_string(),
+            project_id: None,
+            game_version: Some("1.21.1".to_string()),
+            loader: None,
+            server: None,
+            server_name: None,
+            auto_join: true,
+            files: Vec::new(),
+            overrides: Vec::new(),
+            packages: vec![PackPackage {
+                project_id: 4242,
+                file_id: 100,
+                required: true,
+            }],
+            content: Vec::new(),
+            embedded_file_count: 0,
+            embedded_bytes: 0,
+            confidence: 1.0,
+            evidence: Vec::new(),
+            missing: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let first =
+            stable_pack_owner_id(&descriptor, Path::new("unused"), None).expect("first owner");
+        descriptor.packages[0].project_id = 9999;
+        let second =
+            stable_pack_owner_id(&descriptor, Path::new("unused"), None).expect("second owner");
+
+        assert_ne!(first, second);
+        assert!(first.starts_with("pack:curseforge:"));
+        assert!(second.starts_with("pack:curseforge:"));
+    }
+
+    #[test]
+    fn complete_zip_owner_uses_normalized_content_digest() {
+        let pack = temporary_pack("owner-complete-zip");
+        write_archive(
+            &pack,
+            &[
+                ("Pack/.minecraft/mods/example.jar", b"mod"),
+                ("Pack/.minecraft/config/example.toml", b"config = true"),
+            ],
+        );
+        let descriptor = inspect_pack(&pack).expect("inspect complete zip");
+        let owner = stable_pack_owner_id(&descriptor, &pack, None).expect("owner");
+        let digest = normalized_pack_content_sha256(&pack).expect("digest");
+
+        assert_eq!(owner, format!("pack:zip:{digest}"));
+        assert!(!owner.contains(descriptor.name.trim()));
+
+        fs::remove_file(pack).expect("remove pack");
+    }
+
+    #[test]
+    fn legacy_pack_install_preserves_unowned_files_without_ownership_records() {
+        let pack = temporary_pack("install-legacy-unowned");
+        let game_root = temporary_game_root("install-legacy-unowned");
+        fs::create_dir_all(game_root.join("mods")).expect("create mods");
+        fs::write(game_root.join("mods/managed.jar"), b"legacy unowned")
+            .expect("write legacy file");
+        write_pack(
+            &pack,
+            &install_manifest(),
+            &[("overrides/mods/managed.jar", b"pack content")],
+        );
+
+        let report = install_pack(&pack, &game_root, |_| {}).expect("install pack");
+
+        assert_eq!(report.conflict_files, 1);
+        assert_eq!(
+            fs::read(game_root.join("mods/managed.jar")).expect("read legacy file"),
+            b"legacy unowned"
+        );
+        let store = ManagedFileStore::load(&game_root).expect("load ownership store");
+        assert!(
+            store.files.is_empty(),
+            "unowned legacy files must not be adopted automatically"
+        );
 
         fs::remove_file(pack).expect("remove test pack");
         fs::remove_dir_all(game_root).expect("remove game root");
@@ -4030,7 +4999,7 @@ mod tests {
 
         let error = install_pack(&pack, &game_root, |_| {}).expect_err("reject unhashed file");
 
-        assert!(format!("{error:#}").contains("缺少 SHA-1/SHA-512"));
+        assert!(format!("{error:#}").contains("缺少 SHA-256/SHA-1/SHA-512"));
 
         fs::remove_file(pack).expect("remove test pack");
         if game_root.exists() {
@@ -4071,5 +5040,84 @@ mod tests {
 
         fs::remove_file(pack).expect("remove test pack");
         fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn pack_downloads_fall_back_to_the_next_candidate_source() {
+        let payload = b"fallback payload";
+        let server = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = server.local_addr().expect("test server address");
+        let handle = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = server.accept().expect("accept test request");
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request);
+                let (status, body) = if index == 0 {
+                    ("404 Not Found", b"missing".as_slice())
+                } else {
+                    ("200 OK", payload.as_slice())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+
+        let game_root = temporary_game_root("candidate-fallback");
+        fs::create_dir_all(&game_root).unwrap();
+        let base = format!("http://{address}");
+        let file = InstallFile {
+            relative_path: "mods/example.jar".to_string(),
+            size: payload.len() as u64,
+            sha256: Some(hex::encode(Sha256::digest(payload))),
+            sha1: None,
+            sha512: None,
+            download_urls: vec![format!("{base}/missing.jar"), format!("{base}/example.jar")],
+            curseforge_protected: false,
+        };
+        let report = download_pack_file(
+            &http::client().unwrap(),
+            &game_root,
+            &file,
+            None,
+            &CancelToken::new(),
+        )
+        .expect("fallback download should succeed");
+
+        assert_eq!(report.status, DownloadStatus::Downloaded);
+        assert_eq!(report.attempts.len(), 2);
+        assert_eq!(
+            fs::read(game_root.join("mods/example.jar")).unwrap(),
+            payload
+        );
+        handle.join().unwrap();
+        fs::remove_dir_all(game_root).unwrap();
+    }
+
+    #[test]
+    fn curseforge_protected_downloads_require_https_before_network_access() {
+        let root = temporary_game_root("curseforge-https");
+        fs::create_dir_all(&root).expect("create game root");
+        let file = InstallFile {
+            relative_path: "mods/example.jar".to_string(),
+            size: 4,
+            sha1: Some("a".repeat(40)),
+            sha256: None,
+            sha512: None,
+            download_urls: vec!["http://edge.forgecdn.net/files/1/2/example.jar".to_string()],
+            curseforge_protected: true,
+        };
+        let client = http::client().expect("build client");
+        let cancel = CancelToken::new();
+
+        let error = download_pack_file(&client, &root, &file, Some("test-api-key"), &cancel)
+            .expect_err("protected HTTP downloads must be rejected");
+        assert!(format!("{error:#}").contains("HTTPS"));
+        assert!(!root.join("mods/example.jar").exists());
+
+        fs::remove_dir_all(root).expect("remove game root");
     }
 }

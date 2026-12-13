@@ -1,8 +1,15 @@
-import { useState } from "react";
-import type { GameInstance } from "../api";
+import { useEffect, useState } from "react";
+import {
+  choosePackDestination,
+  exportInstancePack,
+  listInstanceModCounts,
+} from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { LOADER_LABELS } from "../lib/format";
 import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
+import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
+import { InstanceModsDialog } from "../components/InstanceModsDialog";
+import { savePostcard } from "../lib/postcards";
 import {
   ChevronRightIcon,
   FolderIcon,
@@ -13,11 +20,13 @@ import {
 } from "../components/Icons";
 import {
   EmptyState,
+  Modal,
   Notice,
   PageHeader,
   SectionCard,
   StatusBadge,
 } from "../components/Primitives";
+import type { GameInstance } from "../api";
 import type { PageId } from "../types";
 
 export function InstancesPage({
@@ -33,13 +42,103 @@ export function InstancesPage({
     instanceError,
     clearInstanceError,
     handleSwitchInstance,
+    handleRenameInstance,
+    handleCopyInstance,
+    handleDeleteInstance,
+    handleInstallInstance,
     tauriRuntime,
   } = controller;
 
   const [pendingId, setPendingId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [modsTarget, setModsTarget] = useState<GameInstance | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [exportingId, setExportingId] = useState<string | null>(null);
+  const [modCounts, setModCounts] = useState<Record<string, number>>({});
   const [coverTarget, setCoverTarget] = useState<GameInstance | null>(null);
+  const [manageTarget, setManageTarget] = useState<GameInstance | null>(null);
+  const [manageKind, setManageKind] = useState<
+    "rename" | "copy" | "delete" | null
+  >(null);
+  const [manageName, setManageName] = useState("");
+  const [manageBusy, setManageBusy] = useState(false);
   const instances = instanceList?.instances ?? [];
+  const recoveryIssues = instanceList?.recoveryIssues ?? [];
+  const recoveryById = new Map(
+    recoveryIssues.map((issue) => [issue.id, issue]),
+  );
   const locked = controller.derived.instanceActionsLocked;
+
+  useEffect(() => {
+    if (!tauriRuntime) {
+      return;
+    }
+    let cancelled = false;
+    listInstanceModCounts()
+      .then((counts) => {
+        if (!cancelled) {
+          setModCounts(
+            Object.fromEntries(
+              counts.map((entry) => [entry.instanceId, entry.count]),
+            ),
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [instanceList?.instances.length, modsTarget, tauriRuntime]);
+
+  const openManage = (
+    kind: "rename" | "copy" | "delete",
+    instance: GameInstance,
+  ) => {
+    setManageTarget(instance);
+    setManageKind(kind);
+    setManageName(
+      kind === "copy" ? `${instance.name} 副本` : instance.name,
+    );
+    clearInstanceError();
+  };
+
+  const closeManage = () => {
+    if (manageBusy) {
+      return;
+    }
+    setManageKind(null);
+    setManageTarget(null);
+    setManageName("");
+  };
+
+  const submitManage = async () => {
+    if (!manageTarget || !manageKind || manageBusy) {
+      return;
+    }
+    const name = manageName.trim();
+    if (manageKind !== "delete" && !name) {
+      return;
+    }
+    setManageBusy(true);
+    try {
+      const ok =
+        manageKind === "rename"
+          ? await handleRenameInstance(manageTarget.id, name)
+          : manageKind === "copy"
+            ? await handleCopyInstance(manageTarget.id, name)
+            : await handleDeleteInstance(manageTarget.id);
+      if (ok) {
+        if (manageKind === "delete") {
+          void savePostcard(manageTarget.id, null).catch(() => controller.setError("实例已删除，但本地封面未清理。"));
+        }
+        setManageKind(null);
+        setManageTarget(null);
+        setManageName("");
+      }
+    } finally {
+      setManageBusy(false);
+    }
+  };
 
   const handleSwitch = async (id: string) => {
     if (id === activeInstance?.id || pendingId) {
@@ -54,17 +153,51 @@ export function InstancesPage({
     }
   };
 
+  const handleExport = async (instance: GameInstance) => {
+    if (!tauriRuntime || locked || exportingId) {
+      return;
+    }
+    setLocalError(null);
+    try {
+      const safeName =
+        instance.name
+          .replace(/[\\/:*?"<>|]/g, "-")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80) || "Mossbridge 实例";
+      const destination = await choosePackDestination(`${safeName}.mrpack`);
+      if (!destination) {
+        return;
+      }
+      setExportingId(instance.id);
+      const report = await exportInstancePack({
+        destination,
+        includeUserFiles: false,
+        instanceId: instance.id,
+      });
+      controller.setError(
+        `已导出「${instance.name}」：${report.fileCount} 个文件（${report.bytes} 字节）`,
+      );
+    } catch (reason) {
+      setLocalError(
+        reason instanceof Error ? reason.message : String(reason),
+      );
+    } finally {
+      setExportingId(null);
+    }
+  };
+
   return (
     <div className="page page-instances">
       <PageHeader
         kicker="INSTANCES"
-        title="实例库"
-        description="选择实例切换服务器，或单独设置它的封面和寄语。"
+        title="实例列表"
+        description="管理所有本地游戏环境。整合包、服务器和普通游戏安装都从同一个创建入口开始。"
         actions={
           <button
             className="button button-primary"
             type="button"
-            onClick={() => onNavigate("packs")}
+            onClick={() => setCreateOpen(true)}
           >
             <PlusIcon />
             创建实例
@@ -74,7 +207,7 @@ export function InstancesPage({
 
       {!tauriRuntime ? (
         <Notice tone="info" title="浏览器预览模式">
-          可以切换示例实例和编辑封面。创建实例或启动游戏请使用桌面应用。
+          可以切换示例实例和编辑首页。创建实例或启动游戏请使用桌面应用。
         </Notice>
       ) : null}
 
@@ -103,6 +236,30 @@ export function InstancesPage({
         </Notice>
       ) : null}
 
+      {localError ? (
+        <Notice tone="danger" title="操作失败" role="alert">
+          {localError}
+        </Notice>
+      ) : null}
+
+      {recoveryIssues.length > 0 ? (
+        <Notice
+          tone="danger"
+          title={`发现 ${recoveryIssues.length} 个实例恢复问题`}
+          role="alert"
+        >
+          <ul className="recovery-issue-list">
+            {recoveryIssues.map((issue) => (
+              <li key={`${issue.id}:${issue.directory}`}>
+                <strong>{issue.id}</strong>
+                <code title={issue.directory}>{issue.directory}</code>
+                <span>{issue.message}</span>
+              </li>
+            ))}
+          </ul>
+        </Notice>
+      ) : null}
+
       <SectionCard
         title="已有实例"
         description={
@@ -115,15 +272,15 @@ export function InstancesPage({
         {instances.length === 0 ? (
           <EmptyState
             title="还没有实例"
-            description="从整合包创建第一个实例，或在整合包页导入服务器目录。"
+            description="从 Minecraft 官方版本下载游戏，或导入本地整合包、从服务器 CLI 获取实例。"
             icon={<PackageIcon />}
             action={
               <button
                 className="button button-secondary"
                 type="button"
-                onClick={() => onNavigate("packs")}
+                onClick={() => setCreateOpen(true)}
               >
-                前往整合包
+                新建实例
               </button>
             }
           />
@@ -132,47 +289,141 @@ export function InstancesPage({
             {instances.map((instance) => {
               const isActive = instance.id === instanceList?.activeId;
               const isPending = pendingId === instance.id;
+              const recoveryIssue = recoveryById.get(instance.id);
               return (
-                <li key={instance.id} className="instance-row-wrap">
-                  <button
-                    className={`instance-row${isActive ? " is-active" : ""}`}
-                    type="button"
-                    disabled={locked || (pendingId !== null && !isPending)}
-                    title={instance.gameRoot}
-                    aria-current={isActive ? "true" : undefined}
-                    onClick={() => void handleSwitch(instance.id)}
-                  >
-                    <InstanceThumbnail id={instance.id} />
-                    <span className="instance-row-copy">
-                      <strong>{instance.name}</strong>
-                      <span className="instance-row-meta">
-                        <ServerIcon />
-                        {instance.server}
+                <li key={instance.id}>
+                  <div className="instance-row-wrap">
+                    <button
+                      className={`instance-row${isActive ? " is-active" : ""}`}
+                      type="button"
+                      disabled={locked || (pendingId !== null && !isPending)}
+                      title={instance.gameRoot}
+                      aria-current={isActive ? "true" : undefined}
+                      onClick={() => void handleSwitch(instance.id)}
+                    >
+                      <InstanceThumbnail id={instance.id} />
+                      <span className="instance-row-copy">
+                        <strong>{instance.name}</strong>
+                        <span className="instance-row-meta">
+                          {instance.server ? (
+                            <>
+                              <ServerIcon />
+                              {instance.server}
+                            </>
+                          ) : (
+                            <>单机实例 · 启动到主界面</>
+                          )}
+                        </span>
+                        <span className="instance-row-meta">
+                          <FolderIcon />
+                          {instance.minecraftVersion ?? "未声明版本"}
+                          {instance.loader
+                            ? ` · ${LOADER_LABELS[instance.loader.kind]} ${instance.loader.version}`
+                            : " · Vanilla"}
+                          {` · ${isolationLabel(instance.isolation)}`}
+                          {` · ${modCounts[instance.id] ?? 0} 个模组`}
+                          {instance.autoJoin ? " · 自动进入" : " · 启动到主界面"}
+                        </span>
+                        {instance.manifestError ? (
+                          <span
+                            className="instance-row-warning"
+                            title={instance.manifestError}
+                          >
+                            实例清单存在诊断信息
+                          </span>
+                        ) : null}
+                        {recoveryIssue ? (
+                          <span
+                            className="instance-row-warning"
+                            title={recoveryIssue.message}
+                          >
+                            需修复：{recoveryIssue.message}
+                          </span>
+                        ) : null}
                       </span>
-                      <span className="instance-row-meta">
-                        <FolderIcon />
-                        {instance.minecraftVersion ?? "未声明版本"}
-                        {instance.loader
-                          ? ` · ${LOADER_LABELS[instance.loader.kind]} ${instance.loader.version}`
-                          : " · Vanilla"}
-                        {instance.autoJoin ? " · 自动进入" : " · 启动到主界面"}
+                      <span className="instance-row-statuses">
+                        {instance.manifestError ? (
+                          <StatusBadge tone="warning" label="清单诊断" />
+                        ) : null}
+                        {recoveryIssue ? (
+                          <StatusBadge tone="danger" label="需修复" />
+                        ) : null}
+                        {isActive ? (
+                          <StatusBadge tone="success" label="当前" />
+                        ) : isPending ? (
+                          <StatusBadge tone="info" label="切换中" pulse />
+                        ) : (
+                          <span className="instance-row-action">
+                            切换
+                            <ChevronRightIcon />
+                          </span>
+                        )}
                       </span>
-                    </span>
-                    {isActive ? (
-                      <StatusBadge tone="success" label="当前" />
-                    ) : isPending ? (
-                      <StatusBadge tone="info" label="切换中" pulse />
-                    ) : (
-                      <span className="instance-row-action">
-                        切换
-                        <ChevronRightIcon />
-                      </span>
-                    )}
-                  </button>
-                  <div className="instance-row-tools">
-                    <button type="button" className="text-button" onClick={() => setCoverTarget(instance)}>
-                      编辑封面
                     </button>
+                    <div className="instance-row-tools">
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={!tauriRuntime}
+                        onClick={() => setModsTarget(instance)}
+                      >
+                        模组
+                      </button>
+                      <button
+                        type="button"
+                        className="text-button"
+                        disabled={locked || !tauriRuntime}
+                        onClick={() => void handleInstallInstance(instance.id)}
+                      >
+                        安装 / 修复
+                      </button>
+                      <button type="button" className="text-button" onClick={() => setCoverTarget(instance)}>
+                        编辑首页
+                      </button>
+                      <button
+                        className="text-button"
+                        type="button"
+                        disabled={locked || !tauriRuntime}
+                        onClick={() => openManage("rename", instance)}
+                      >
+                        重命名
+                      </button>
+                      <button
+                        className="text-button"
+                        type="button"
+                        disabled={
+                          locked ||
+                          !tauriRuntime ||
+                          instance.id === "default"
+                        }
+                        title={
+                          instance.id === "default"
+                            ? "默认实例共享安装根目录，不能直接复制"
+                            : undefined
+                        }
+                        onClick={() => openManage("copy", instance)}
+                      >
+                        复制
+                      </button>
+                      <button
+                        className="text-button text-button-danger"
+                        type="button"
+                        disabled={
+                          locked || !tauriRuntime || instance.id === "default"
+                        }
+                        onClick={() => openManage("delete", instance)}
+                      >
+                        删除
+                      </button>
+                      <button
+                        className="text-button"
+                        type="button"
+                        disabled={locked || !tauriRuntime || exportingId !== null}
+                        onClick={() => void handleExport(instance)}
+                      >
+                        {exportingId === instance.id ? "导出中…" : "导出"}
+                      </button>
+                    </div>
                   </div>
                 </li>
               );
@@ -182,6 +433,18 @@ export function InstancesPage({
       </SectionCard>
 
       {coverTarget && <PostcardEditor instance={coverTarget} onClose={() => setCoverTarget(null)} />}
+
+      <CreateInstanceDialog
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        controller={controller}
+      />
+
+      <InstanceModsDialog
+        instance={modsTarget}
+        open={modsTarget !== null}
+        onClose={() => setModsTarget(null)}
+      />
 
       {activeInstance ? (
         <SectionCard
@@ -225,10 +488,134 @@ export function InstancesPage({
               <dt>实例目录</dt>
               <dd title={activeInstance.gameRoot}>{activeInstance.gameRoot}</dd>
             </div>
+            <div className="key-value-row">
+              <dt>隔离模式</dt>
+              <dd>
+                {isolationLabel(activeInstance.isolation)}
+                {activeInstance.isolation === "full"
+                  ? ` · 运行时 ${activeInstance.runtimeRoot}`
+                  : activeInstance.isolation === "shared"
+                    ? ` · 游戏根与运行时共享 ${activeInstance.runtimeRoot}`
+                    : " · 共享 versions/libraries/assets"}
+              </dd>
+            </div>
+            {activeInstance.manifestError ? (
+              <div className="key-value-row">
+                <dt>实例清单诊断</dt>
+                <dd className="key-value-warning">
+                  {activeInstance.manifestError}
+                </dd>
+              </div>
+            ) : null}
+            {recoveryById.get(activeInstance.id) ? (
+              <div className="key-value-row">
+                <dt>恢复问题</dt>
+                <dd className="key-value-warning">
+                  {recoveryById.get(activeInstance.id)?.message}
+                </dd>
+              </div>
+            ) : null}
           </dl>
         </SectionCard>
       ) : null}
 
+      <Modal
+        open={manageKind !== null && manageTarget !== null}
+        onClose={closeManage}
+        title={
+          manageKind === "rename"
+            ? "重命名实例"
+            : manageKind === "copy"
+              ? "复制实例"
+              : "删除实例"
+        }
+        description={manageTarget?.name}
+        size="small"
+        closeLabel="取消"
+        closeDisabled={manageBusy}
+        footer={
+          <>
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={manageBusy}
+              onClick={closeManage}
+            >
+              取消
+            </button>
+            <button
+              className={
+                manageKind === "delete"
+                  ? "button button-danger"
+                  : "button button-primary"
+              }
+              type="button"
+              disabled={
+                manageBusy ||
+                (manageKind !== "delete" && !manageName.trim())
+              }
+              onClick={() => void submitManage()}
+            >
+              {manageBusy
+                ? "处理中…"
+                : manageKind === "delete"
+                  ? "确认删除"
+                  : manageKind === "copy"
+                    ? "创建副本"
+                    : "保存名称"}
+            </button>
+          </>
+        }
+      >
+        {manageTarget ? (
+          <div className="form-stack">
+            {manageKind !== "delete" ? (
+              <label className="field">
+                <span className="field-label">
+                  {manageKind === "copy" ? "新实例名称" : "实例名称"}
+                </span>
+                <input
+                  type="text"
+                  value={manageName}
+                  maxLength={40}
+                  disabled={manageBusy}
+                  onChange={(event) => setManageName(event.target.value)}
+                />
+              </label>
+            ) : (
+              <Notice tone="danger" title="此操作会删除实例目录">
+                仅会删除该实例自己的目录；共享游戏根或实例根之外的路径不会被删除。
+              </Notice>
+            )}
+            <dl className="key-value-list">
+              <div className="key-value-row">
+                <dt>游戏根</dt>
+                <dd title={manageTarget.gameRoot}>{manageTarget.gameRoot}</dd>
+              </div>
+              <div className="key-value-row">
+                <dt>运行时根</dt>
+                <dd title={manageTarget.runtimeRoot}>
+                  {manageTarget.runtimeRoot}
+                </dd>
+              </div>
+              <div className="key-value-row">
+                <dt>隔离模式</dt>
+                <dd>{isolationLabel(manageTarget.isolation)}</dd>
+              </div>
+            </dl>
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
+}
+
+function isolationLabel(mode: GameInstance["isolation"]): string {
+  if (mode === "shared") {
+    return "共享游戏根";
+  }
+  if (mode === "full") {
+    return "完全隔离运行时";
+  }
+  return "模组隔离";
 }

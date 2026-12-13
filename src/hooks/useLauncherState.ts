@@ -4,25 +4,36 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import {
   applyServerSync,
+  cancelTask,
   checkServerSync,
+  copyInstance,
+  createGameInstance,
   createInstance,
+  deleteInstance,
   getAccountStatus,
   getInstances,
+  getLaunchStatus,
   getLauncherStatus,
   getServerStatus,
   getSystemMemory,
   installJava,
+  installInstance,
   installPackInstance,
   isTauriRuntime,
   launchGame,
+  listTasks,
   listServerAccounts,
+  renameInstance,
   signInMicrosoft,
   signOutMicrosoft,
   subscribeToLauncherEvents,
   switchInstance,
   updateInstanceServer,
   type AccountStatus,
+  type ActiveLaunch,
+  type CreateInstanceRequest,
   type DeviceCodePrompt,
+  type ExitedPayload,
   type GameInstance,
   type InstallPackInstanceRequest,
   type InstanceList,
@@ -34,6 +45,7 @@ import {
   type StageLevel,
   type StagePayload,
   type SystemMemory,
+  type TaskSnapshot,
 } from "../api";
 import {
   DEFAULT_SERVER_ADDRESS,
@@ -47,6 +59,7 @@ import {
   persistSettings,
   resolveMemoryMb,
 } from "../lib/settings";
+import { isTerminalTask, sortTasks } from "../lib/tasks";
 import type {
   ActivityEntry,
   BusyState,
@@ -59,17 +72,51 @@ import type {
 } from "../types";
 
 export const STAGE_LABELS: Record<StageKind, string> = {
+  metadata: "获取运行时信息",
   checking: "环境检查",
   downloading: "下载依赖",
   installing: "安装加载器",
   preparing: "准备客户端",
+  ready: "任务完成",
   launching: "启动进程",
   running: "游戏运行",
   exited: "进程退出",
   error: "发生错误",
 };
 
+function launchKey(pid: number, startedAt: number): string {
+  return `${pid}:${startedAt}`;
+}
+
+function rememberExitedLaunch(
+  exited: Set<string>,
+  pid: number,
+  startedAt: number,
+) {
+  exited.add(launchKey(pid, startedAt));
+  while (exited.size > 32) {
+    const oldest = exited.values().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    exited.delete(oldest);
+  }
+}
+
+function matchesLaunch(
+  payload: ExitedPayload | undefined,
+  pid: number,
+  startedAt: number,
+): payload is ExitedPayload {
+  return (
+    payload !== undefined &&
+    payload.pid === pid &&
+    payload.startedAt === startedAt
+  );
+}
+
 const MAX_ACTIVITY_ENTRIES = 60;
+const MAX_TASK_HISTORY = 256;
 
 function withActiveInstance(
   list: InstanceList,
@@ -96,7 +143,7 @@ function phaseFromStage(stage: StageKind): GamePhase | null {
   if (stage === "running") {
     return "running";
   }
-  if (stage === "exited" || stage === "error") {
+  if (stage === "ready" || stage === "exited" || stage === "error") {
     return "idle";
   }
   if (
@@ -109,6 +156,27 @@ function phaseFromStage(stage: StageKind): GamePhase | null {
   }
   if (stage === "launching") {
     return "launching";
+  }
+  return null;
+}
+
+function taskBusyState(kind: string): BusyState {
+  if (kind === "java-install") {
+    return "installingJava";
+  }
+  if (kind === "server-sync") {
+    return "syncing";
+  }
+  if (kind === "pack-install") {
+    return "preparing";
+  }
+  if (
+    kind === "prepare-game" ||
+    kind === "loader-install" ||
+    kind === "pack-export" ||
+    kind === "server-pack-download"
+  ) {
+    return "preparing";
   }
   return null;
 }
@@ -135,6 +203,10 @@ export interface LauncherController {
   activities: ActivityEntry[];
   clearActivities: () => void;
   busy: BusyState;
+  activeTask: TaskSnapshot | null;
+  tasks: TaskSnapshot[];
+  activeTaskCount: number;
+  cancelActiveTask: () => Promise<void>;
   phase: GamePhase;
   error: string | null;
   clearError: () => void;
@@ -164,6 +236,18 @@ export interface LauncherController {
   handleMicrosoftSignOut: () => Promise<void>;
   handleSwitchInstance: (id: string) => Promise<boolean>;
   handleCreateInstance: (name: string, server: string) => Promise<boolean>;
+  handleCreateGameInstance: (
+    request: CreateInstanceRequest,
+  ) => Promise<GameInstance | null>;
+  handleInstallInstance: (id: string) => Promise<boolean>;
+  handleUpdateInstanceServer: (
+    id: string,
+    server: string,
+    autoJoin?: boolean,
+  ) => Promise<boolean>;
+  handleRenameInstance: (id: string, name: string) => Promise<boolean>;
+  handleCopyInstance: (id: string, name: string) => Promise<boolean>;
+  handleDeleteInstance: (id: string) => Promise<boolean>;
   handleInstallPackInstance: (
     request: InstallPackInstanceRequest,
     loaderKind: LoaderKind | null,
@@ -201,9 +285,16 @@ export function useLauncherState(): LauncherController {
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [busy, setBusy] = useState<BusyState>(null);
+  const [activeTask, setActiveTask] = useState<TaskSnapshot | null>(null);
+  const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
   const [phase, setPhase] = useState<GamePhase>("idle");
   const [error, setError] = useState<string | null>(null);
   const [pid, setPid] = useState<number | null>(null);
+  const activePidRef = useRef<number | null>(null);
+  const activeStartedAtRef = useRef<number | null>(null);
+  const launchInFlightRef = useRef(false);
+  const pendingExitedRef = useRef<ExitedPayload | undefined>(undefined);
+  const exitedLaunchesRef = useRef<Set<string>>(new Set());
   const [serverStatus, setServerStatus] = useState<ServerStatusState>({
     phase: "idle",
     data: null,
@@ -230,14 +321,17 @@ export function useLauncherState(): LauncherController {
   const initialSettings = useRef(loadSettings());
   const serverRequestId = useRef(0);
   const syncRequestId = useRef(0);
+  const statusAddress = useRef("");
+  const syncAddress = useRef("");
   const instanceOperationActive = useRef(false);
   const javaInstallActive = useRef(false);
+  const activeTaskIdRef = useRef<string | null>(null);
+  const terminalTaskIdsRef = useRef<Set<string>>(new Set());
 
   const accountProfile = accountStatus.profile;
   const microsoftConfigured =
     accountStatus.configured || Boolean(settings.oauthClientId.trim());
-  const activeServerAddress =
-    settings.server.trim() || DEFAULT_SERVER_ADDRESS;
+  const activeServerAddress = settings.server.trim();
   const [debouncedServerAddress, setDebouncedServerAddress] = useState(
     activeServerAddress,
   );
@@ -246,13 +340,17 @@ export function useLauncherState(): LauncherController {
     instanceList?.instances.find(
       (instance) => instance.id === instanceList.activeId,
     ) ?? null;
-  const activeInstanceServer = activeInstance?.server.trim().toLowerCase();
+  const matchingAccounts = activeServerAddress
+    ? serverAccounts.accounts.filter(
+        (account) =>
+          account.server?.trim().toLowerCase() ===
+          activeServerAddress.toLowerCase(),
+      )
+    : [];
   const serverAccount =
-    serverAccounts.accounts.find((account) =>
-      activeInstanceServer
-        ? account.server?.trim().toLowerCase() === activeInstanceServer
-        : account.cliUrl === serverAccounts.activeCliUrl,
-    ) ?? null;
+    serverAccounts.accounts.find((account) => account.cliUrl === activeInstance?.account?.replace(/\/+$/, "")) ??
+    matchingAccounts.find((account) => account.cliUrl === serverAccounts.activeCliUrl) ??
+    matchingAccounts[0] ?? null;
 
   const pushActivity = useCallback(
     (stage: StageKind, message: string, level: StageLevel = "info") => {
@@ -283,6 +381,151 @@ export function useLauncherState(): LauncherController {
       current ? { ...current, curseforgeKeyConfigured: configured } : current,
     );
   }, []);
+
+  const upsertTasks = useCallback((incoming: TaskSnapshot[]) => {
+    if (incoming.length === 0) {
+      return;
+    }
+    for (const snapshot of incoming) {
+      if (isTerminalTask(snapshot)) {
+        terminalTaskIdsRef.current.add(snapshot.id);
+      }
+    }
+    setTasks((current) => {
+      const byId = new Map(current.map((task) => [task.id, task]));
+      for (const snapshot of incoming) {
+        const existing = byId.get(snapshot.id);
+        if (existing && isTerminalTask(existing) && !isTerminalTask(snapshot)) {
+          continue;
+        }
+        byId.set(snapshot.id, snapshot);
+      }
+      return sortTasks([...byId.values()]).slice(0, MAX_TASK_HISTORY);
+    });
+  }, []);
+
+  const applyTaskSnapshot = useCallback(
+    (snapshot: TaskSnapshot) => {
+      if (
+        !isTerminalTask(snapshot) &&
+        terminalTaskIdsRef.current.has(snapshot.id)
+      ) {
+        return;
+      }
+      upsertTasks([snapshot]);
+
+      const taskBusy = taskBusyState(snapshot.kind);
+      if (!isTerminalTask(snapshot)) {
+        activeTaskIdRef.current = snapshot.id;
+        setActiveTask(snapshot);
+        if (taskBusy) {
+          setBusy((current) => current ?? taskBusy);
+          setPhase((current) => (current === "idle" ? "checking" : current));
+        }
+        return;
+      }
+
+      if (activeTaskIdRef.current !== snapshot.id) {
+        return;
+      }
+      activeTaskIdRef.current = null;
+      setActiveTask(null);
+      if (taskBusy) {
+        setBusy((current) => (current === taskBusy ? null : current));
+        setPhase((current) => (current === "checking" ? "idle" : current));
+      }
+      if (snapshot.status === "failed" && snapshot.error) {
+        setError(snapshot.error.message);
+      }
+    },
+    [upsertTasks],
+  );
+
+  const applyTaskList = useCallback(
+    (snapshots: TaskSnapshot[]) => {
+      upsertTasks(snapshots);
+      const active = snapshots.find((task) => !isTerminalTask(task));
+      const currentId = activeTaskIdRef.current;
+      const current = currentId
+        ? snapshots.find((task) => task.id === currentId)
+        : undefined;
+      const selected = active ?? current;
+      if (selected) {
+        applyTaskSnapshot(selected);
+      }
+    },
+    [applyTaskSnapshot, upsertTasks],
+  );
+
+  const applyExited = useCallback(
+    (payload: ExitedPayload) => {
+      rememberExitedLaunch(
+        exitedLaunchesRef.current,
+        payload.pid,
+        payload.startedAt,
+      );
+      activePidRef.current = null;
+      activeStartedAtRef.current = null;
+      setPhase("idle");
+      setBusy(null);
+      setPid(null);
+      pushActivity(
+        "exited",
+        payload.success
+          ? "Minecraft 已正常退出"
+          : `Minecraft 异常退出，代码 ${payload.code ?? "未知"}`,
+        payload.success ? "success" : "warning",
+      );
+    },
+    [pushActivity],
+  );
+
+  const applyLaunchStatus = useCallback(
+    (launch: ActiveLaunch | null) => {
+      if (launch) {
+        if (
+          exitedLaunchesRef.current.has(
+            launchKey(launch.pid, launch.startedAt),
+          )
+        ) {
+          return;
+        }
+        activePidRef.current = launch.pid;
+        activeStartedAtRef.current = launch.startedAt;
+        setPid(launch.pid);
+        setPhase("running");
+        return;
+      }
+
+      const hadActiveLaunch = activePidRef.current !== null;
+      activePidRef.current = null;
+      activeStartedAtRef.current = null;
+      if (!hadActiveLaunch) {
+        return;
+      }
+      setPid(null);
+      setBusy((current) => (current === "launching" ? null : current));
+      setPhase((current) =>
+        current === "running" || current === "launching" || current === "checking"
+          ? "idle"
+          : current,
+      );
+      pushActivity("exited", "Minecraft 进程已结束", "warning");
+    },
+    [pushActivity],
+  );
+
+  const cancelActiveTask = useCallback(async () => {
+    const taskId = activeTaskIdRef.current;
+    if (!taskId) {
+      return;
+    }
+    try {
+      applyTaskSnapshot(await cancelTask(taskId));
+    } catch (reason) {
+      setError(errorMessage(reason));
+    }
+  }, [applyTaskSnapshot]);
 
   // --- updater -------------------------------------------------------------
   const checkUpdates = useCallback(
@@ -333,6 +576,10 @@ export function useLauncherState(): LauncherController {
     if (!updateInfo || updateStatus === "installing") {
       return;
     }
+    if (busy || instanceBusy || phase !== "idle") {
+      setUpdateMessage("请先等待当前任务结束或退出游戏，再安装更新。");
+      return;
+    }
     setUpdateStatus("installing");
     setUpdateMessage("正在下载并安装更新，完成后启动器会自动重启…");
     pushActivity("downloading", `正在安装 Mossbridge ${updateInfo.version}`);
@@ -344,7 +591,14 @@ export function useLauncherState(): LauncherController {
       setUpdateMessage(errorMessage(reason));
       pushActivity("error", errorMessage(reason), "error");
     }
-  }, [pushActivity, updateInfo, updateStatus]);
+  }, [
+    busy,
+    instanceBusy,
+    phase,
+    pushActivity,
+    updateInfo,
+    updateStatus,
+  ]);
 
   useEffect(() => {
     if (!tauriRuntime) {
@@ -469,7 +723,7 @@ export function useLauncherState(): LauncherController {
           savedServer !== active.server
         ) {
           try {
-            const migrated = await updateInstanceServer(savedServer);
+            const migrated = await updateInstanceServer(active.id, savedServer);
             if (cancelled) {
               return;
             }
@@ -505,18 +759,24 @@ export function useLauncherState(): LauncherController {
   }, []);
 
   useEffect(() => {
-    if (!tauriRuntime || !activeInstance || instanceBusy) {
+    if (
+      !tauriRuntime ||
+      !activeInstance ||
+      instanceBusy ||
+      busy ||
+      phase !== "idle"
+    ) {
       return;
     }
 
     const server = settings.server.trim();
-    if (!server || server === activeInstance.server) {
+    if (server === activeInstance.server) {
       return;
     }
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      updateInstanceServer(server)
+      updateInstanceServer(activeInstance.id, server)
         .then((updated) => {
           if (cancelled) {
             return;
@@ -543,7 +803,14 @@ export function useLauncherState(): LauncherController {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeInstance, instanceBusy, settings.server, tauriRuntime]);
+  }, [
+    activeInstance,
+    busy,
+    instanceBusy,
+    phase,
+    settings.server,
+    tauriRuntime,
+  ]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -565,17 +832,31 @@ export function useLauncherState(): LauncherController {
         return;
       }
 
+      const address = addressOverride?.trim() || debouncedServerAddress;
+      if (!address) {
+        serverRequestId.current += 1;
+        setServerStatus({
+          phase: "idle",
+          data: null,
+          error: null,
+          checkedAt: null,
+        });
+        return;
+      }
+
       const requestId = ++serverRequestId.current;
+      const sameServer = statusAddress.current === address;
+      statusAddress.current = address;
       setServerStatus((current) => ({
         ...current,
+        data: sameServer ? current.data : null,
+        checkedAt: sameServer ? current.checkedAt : null,
         phase: "loading",
         error: null,
       }));
 
       try {
-        const data = await getServerStatus(
-          addressOverride?.trim() || debouncedServerAddress,
-        );
+        const data = await getServerStatus(address);
         if (requestId !== serverRequestId.current) {
           return;
         }
@@ -619,17 +900,25 @@ export function useLauncherState(): LauncherController {
         return;
       }
 
+      const address = addressOverride?.trim() || debouncedServerAddress;
+      if (!address) {
+        syncRequestId.current += 1;
+        setServerSync({ phase: "unsupported", data: null, error: null });
+        return;
+      }
+
       const requestId = ++syncRequestId.current;
+      const sameServer = syncAddress.current === address;
+      syncAddress.current = address;
       setServerSync((current) => ({
         ...current,
+        data: sameServer ? current.data : null,
         phase: "probing",
         error: null,
       }));
 
       try {
-        const data = await checkServerSync(
-          addressOverride?.trim() || debouncedServerAddress,
-        );
+        const data = await checkServerSync(address);
         if (requestId !== syncRequestId.current) {
           return;
         }
@@ -679,6 +968,14 @@ export function useLauncherState(): LauncherController {
 
     subscribeToLauncherEvents({
       onStage: (payload: StagePayload) => {
+        if (
+          payload.taskId &&
+          (terminalTaskIdsRef.current.has(payload.taskId) ||
+            (activeTaskIdRef.current !== null &&
+              activeTaskIdRef.current !== payload.taskId))
+        ) {
+          return;
+        }
         pushActivity(payload.stage, payload.message, payload.level);
         const nextPhase = instanceOperationActive.current
           ? null
@@ -690,17 +987,24 @@ export function useLauncherState(): LauncherController {
           setError(payload.message);
         }
       },
+      onTask: (payload: TaskSnapshot) => {
+        applyTaskSnapshot(payload);
+      },
       onExited: (payload) => {
-        setPhase("idle");
-        setBusy(null);
-        setPid(null);
-        pushActivity(
-          "exited",
-          payload.success
-            ? "Minecraft 已正常退出"
-            : `Minecraft 异常退出，代码 ${payload.code ?? "未知"}`,
-          payload.success ? "success" : "warning",
-        );
+        const activePid = activePidRef.current;
+        if (activePid !== null) {
+          if (
+            payload.pid !== activePid ||
+            payload.startedAt !== activeStartedAtRef.current
+          ) {
+            return;
+          }
+          applyExited(payload);
+          return;
+        }
+        if (launchInFlightRef.current) {
+          pendingExitedRef.current = payload;
+        }
       },
       onJavaInstall: (payload) => {
         setJavaInstallProgress(payload);
@@ -730,6 +1034,15 @@ export function useLauncherState(): LauncherController {
           cleanup();
         } else {
           unsubscribe = cleanup;
+          void Promise.all([listTasks(), getLaunchStatus()])
+            .then(([tasks, launch]) => {
+              if (disposed) {
+                return;
+              }
+              applyTaskList(tasks);
+              applyLaunchStatus(launch);
+            })
+            .catch(() => undefined);
         }
       })
       .catch((reason) => {
@@ -742,7 +1055,51 @@ export function useLauncherState(): LauncherController {
       disposed = true;
       unsubscribe?.();
     };
-  }, [pushActivity]);
+  }, [
+    applyExited,
+    applyLaunchStatus,
+    applyTaskList,
+    applyTaskSnapshot,
+    pushActivity,
+  ]);
+
+  useEffect(() => {
+    if (!tauriRuntime) {
+      return;
+    }
+
+    let disposed = false;
+    let timer: number | undefined;
+    const reconcile = async () => {
+      if (disposed) {
+        return;
+      }
+      try {
+        const [tasks, launch] = await Promise.all([
+          listTasks(),
+          getLaunchStatus(),
+        ]);
+        if (disposed) {
+          return;
+        }
+        applyTaskList(tasks);
+        applyLaunchStatus(launch);
+      } catch {
+        // The event stream remains the primary path; retry on the next tick.
+      }
+      if (!disposed) {
+        timer = window.setTimeout(reconcile, 2_000);
+      }
+    };
+    timer = window.setTimeout(reconcile, 2_000);
+
+    return () => {
+      disposed = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [applyLaunchStatus, applyTaskList, tauriRuntime]);
 
   // --- instance operations -------------------------------------------------
   const adoptInstance = useCallback(
@@ -759,6 +1116,11 @@ export function useLauncherState(): LauncherController {
       });
       setServerSync({ phase: "probing", data: null, error: null });
       setActivities([]);
+      activePidRef.current = null;
+      activeStartedAtRef.current = null;
+      launchInFlightRef.current = false;
+      pendingExitedRef.current = undefined;
+      exitedLaunchesRef.current.clear();
       setPid(null);
       setPhase("idle");
       setError(null);
@@ -799,7 +1161,24 @@ export function useLauncherState(): LauncherController {
         await adoptInstance(next);
         return true;
       } catch (reason) {
-        setInstanceError(errorMessage(reason));
+        const message = errorMessage(reason);
+        try {
+          const list = await getInstances();
+          setInstanceList(list);
+          const active =
+            list.instances.find((instance) => instance.id === list.activeId) ??
+            null;
+          if (active) {
+            setSettings((current) => ({ ...current, server: active.server }));
+            setDebouncedServerAddress(active.server);
+          }
+        } catch (reconcileError) {
+          setInstanceError(
+            `${message}；实例列表刷新失败：${errorMessage(reconcileError)}`,
+          );
+          return false;
+        }
+        setInstanceError(message);
         return false;
       } finally {
         instanceOperationActive.current = false;
@@ -831,7 +1210,11 @@ export function useLauncherState(): LauncherController {
       instanceOperationActive.current = true;
       setInstanceError(null);
       try {
-        const next = await createInstance({ name, server });
+        const next = await createInstance({
+          name,
+          server,
+          autoJoin: Boolean(server.trim()),
+        });
         setInstanceList((current) =>
           current ? withActiveInstance(current, next) : current,
         );
@@ -839,7 +1222,24 @@ export function useLauncherState(): LauncherController {
         pushActivity("preparing", `已创建实例「${next.name}」`, "success");
         return true;
       } catch (reason) {
-        setInstanceError(errorMessage(reason));
+        const message = errorMessage(reason);
+        try {
+          const list = await getInstances();
+          setInstanceList(list);
+          const active =
+            list.instances.find((instance) => instance.id === list.activeId) ??
+            null;
+          if (active) {
+            setSettings((current) => ({ ...current, server: active.server }));
+            setDebouncedServerAddress(active.server);
+          }
+        } catch (reconcileError) {
+          setInstanceError(
+            `${message}；实例列表刷新失败：${errorMessage(reconcileError)}`,
+          );
+          return false;
+        }
+        setInstanceError(message);
         return false;
       } finally {
         instanceOperationActive.current = false;
@@ -848,6 +1248,309 @@ export function useLauncherState(): LauncherController {
       }
     },
     [adoptInstance, busy, instanceBusy, phase, pushActivity, tauriRuntime],
+  );
+
+  const handleCreateGameInstance = useCallback(
+    async (
+      request: CreateInstanceRequest,
+    ): Promise<GameInstance | null> => {
+      if (!tauriRuntime || instanceBusy) {
+        return null;
+      }
+      if (busy || phase !== "idle") {
+        setInstanceError("游戏运行或任务进行中时不能创建实例");
+        return null;
+      }
+
+      setInstanceBusy(true);
+      instanceOperationActive.current = true;
+      setInstanceError(null);
+      pushActivity(
+        "preparing",
+        `正在创建实例「${request.name}」并安装游戏文件`,
+      );
+      try {
+        const next = await createGameInstance(request, true);
+        setInstanceList((current) =>
+          current ? withActiveInstance(current, next) : current,
+        );
+        await adoptInstance(next);
+        pushActivity(
+          "preparing",
+          `实例「${next.name}」已创建并完成游戏文件安装`,
+          "success",
+        );
+        return next;
+      } catch (reason) {
+        const message = errorMessage(reason);
+        try {
+          const list = await getInstances();
+          setInstanceList(list);
+          const active =
+            list.instances.find(
+              (instance) => instance.id === list.activeId,
+            ) ?? null;
+          if (active) {
+            setSettings((current) => ({
+              ...current,
+              server: active.server,
+            }));
+            setDebouncedServerAddress(active.server);
+          }
+        } catch (reconcileError) {
+          setInstanceError(
+            `${message}；实例列表刷新失败：${errorMessage(reconcileError)}`,
+          );
+          return null;
+        }
+        setInstanceError(message);
+        return null;
+      } finally {
+        instanceOperationActive.current = false;
+        setBusy((current) => (current === "preparing" ? null : current));
+        setPhase("idle");
+        setInstanceBusy(false);
+      }
+    },
+    [adoptInstance, busy, instanceBusy, phase, pushActivity, tauriRuntime],
+  );
+
+  const handleInstallInstance = useCallback(
+    async (id: string): Promise<boolean> => {
+      if (!tauriRuntime || instanceBusy) {
+        return false;
+      }
+      if (busy || phase !== "idle") {
+        setInstanceError("游戏运行或任务进行中时不能安装实例");
+        return false;
+      }
+
+      setInstanceBusy(true);
+      instanceOperationActive.current = true;
+      setInstanceError(null);
+      try {
+        const next = await installInstance(id);
+        setInstanceList((current) =>
+          current
+            ? {
+                ...current,
+                instances: current.instances.map((instance) =>
+                  instance.id === next.id
+                    ? { ...instance, ...next }
+                    : instance,
+                ),
+              }
+            : current,
+        );
+        if (activeInstance?.id === next.id) {
+          await adoptInstance(next);
+        }
+        pushActivity(
+          "preparing",
+          `实例「${next.name}」的游戏文件已准备完成`,
+          "success",
+        );
+        return true;
+      } catch (reason) {
+        setInstanceError(errorMessage(reason));
+        return false;
+      } finally {
+        instanceOperationActive.current = false;
+        setBusy((current) => (current === "preparing" ? null : current));
+        setPhase("idle");
+        setInstanceBusy(false);
+      }
+    },
+    [
+      activeInstance?.id,
+      adoptInstance,
+      busy,
+      instanceBusy,
+      phase,
+      pushActivity,
+      tauriRuntime,
+    ],
+  );
+
+  const handleUpdateInstanceServer = useCallback(
+    async (
+      id: string,
+      server: string,
+      autoJoin?: boolean,
+    ): Promise<boolean> => {
+      if (!tauriRuntime || instanceBusy) {
+        return false;
+      }
+      if (busy || phase !== "idle") {
+        setInstanceError("游戏运行或任务进行中时不能修改实例服务器设置");
+        return false;
+      }
+      setInstanceBusy(true);
+      instanceOperationActive.current = true;
+      setInstanceError(null);
+      try {
+        const updated = await updateInstanceServer(id, server, autoJoin);
+        setInstanceList((current) =>
+          current
+            ? {
+                ...current,
+                instances: current.instances.map((instance) =>
+                  instance.id === updated.id ? updated : instance,
+                ),
+              }
+            : current,
+        );
+        if (activeInstance?.id === updated.id) {
+          await adoptInstance(updated);
+        }
+        return true;
+      } catch (reason) {
+        setInstanceError(errorMessage(reason));
+        return false;
+      } finally {
+        instanceOperationActive.current = false;
+        setBusy((current) => (current === "preparing" ? null : current));
+        setPhase("idle");
+        setInstanceBusy(false);
+      }
+    },
+    [
+      activeInstance?.id,
+      adoptInstance,
+      busy,
+      instanceBusy,
+      phase,
+      tauriRuntime,
+    ],
+  );
+
+  const handleRenameInstance = useCallback(
+    async (id: string, name: string): Promise<boolean> => {
+      if (!tauriRuntime || instanceBusy) {
+        return false;
+      }
+      if (busy || phase !== "idle") {
+        setInstanceError("游戏运行或任务进行中时不能重命名实例");
+        return false;
+      }
+
+      setInstanceBusy(true);
+      instanceOperationActive.current = true;
+      setInstanceError(null);
+      try {
+        const next = await renameInstance(id, name);
+        setInstanceList((current) => {
+          if (!current) {
+            return current;
+          }
+          return {
+            ...current,
+            instances: current.instances.map((instance) =>
+              instance.id === next.id ? { ...instance, ...next } : instance,
+            ),
+          };
+        });
+        try {
+          setStatus(await getLauncherStatus());
+        } catch {
+          // The rename already committed; a stale status must not turn it
+          // into a reported failure.
+        }
+        pushActivity("preparing", `已重命名实例「${next.name}」`, "success");
+        return true;
+      } catch (reason) {
+        setInstanceError(errorMessage(reason));
+        return false;
+      } finally {
+        instanceOperationActive.current = false;
+        setInstanceBusy(false);
+      }
+    },
+    [busy, instanceBusy, phase, pushActivity, tauriRuntime],
+  );
+
+  const handleCopyInstance = useCallback(
+    async (id: string, name: string): Promise<boolean> => {
+      if (!tauriRuntime || instanceBusy) {
+        return false;
+      }
+      if (busy || phase !== "idle") {
+        setInstanceError("游戏运行或任务进行中时不能复制实例");
+        return false;
+      }
+
+      setInstanceBusy(true);
+      instanceOperationActive.current = true;
+      setInstanceError(null);
+      try {
+        const next = await copyInstance(id, name);
+        setInstanceList((current) => {
+          if (!current) {
+            return current;
+          }
+          return {
+            ...current,
+            instances: [...current.instances, { ...next, active: false }],
+          };
+        });
+        pushActivity("preparing", `已复制实例「${next.name}」`, "success");
+        return true;
+      } catch (reason) {
+        setInstanceError(errorMessage(reason));
+        return false;
+      } finally {
+        instanceOperationActive.current = false;
+        setInstanceBusy(false);
+      }
+    },
+    [busy, instanceBusy, phase, pushActivity, tauriRuntime],
+  );
+
+  const handleDeleteInstance = useCallback(
+    async (id: string): Promise<boolean> => {
+      if (!tauriRuntime || instanceBusy) {
+        return false;
+      }
+      if (busy || phase !== "idle") {
+        setInstanceError("游戏运行或任务进行中时不能删除实例");
+        return false;
+      }
+
+      setInstanceBusy(true);
+      instanceOperationActive.current = true;
+      setInstanceError(null);
+      const wasActive = activeInstance?.id === id;
+      try {
+        await deleteInstance(id);
+        const list = await getInstances();
+        setInstanceList(list);
+        if (wasActive) {
+          const next =
+            list.instances.find((instance) => instance.id === list.activeId) ??
+            null;
+          if (next) {
+            await adoptInstance(next);
+          }
+        }
+        pushActivity("preparing", "已删除实例", "success");
+        return true;
+      } catch (reason) {
+        setInstanceError(errorMessage(reason));
+        return false;
+      } finally {
+        instanceOperationActive.current = false;
+        setInstanceBusy(false);
+      }
+    },
+    [
+      activeInstance?.id,
+      adoptInstance,
+      busy,
+      instanceBusy,
+      phase,
+      pushActivity,
+      tauriRuntime,
+    ],
   );
 
   const handleInstallPackInstance = useCallback(
@@ -885,10 +1588,28 @@ export function useLauncherState(): LauncherController {
         );
         return true;
       } catch (reason) {
-        setInstanceError(errorMessage(reason));
+        const message = errorMessage(reason);
+        try {
+          const list = await getInstances();
+          setInstanceList(list);
+          const active =
+            list.instances.find((instance) => instance.id === list.activeId) ??
+            null;
+          if (active) {
+            setSettings((current) => ({ ...current, server: active.server }));
+            setDebouncedServerAddress(active.server);
+          }
+        } catch (reconcileError) {
+          setInstanceError(
+            `${message}；实例列表刷新失败：${errorMessage(reconcileError)}`,
+          );
+          return false;
+        }
+        setInstanceError(message);
         return false;
       } finally {
         instanceOperationActive.current = false;
+        setBusy((current) => (current === "preparing" ? null : current));
         setPhase("idle");
         setInstanceBusy(false);
       }
@@ -924,6 +1645,8 @@ export function useLauncherState(): LauncherController {
     setBusy("launching");
     setPhase("checking");
     setError(null);
+    launchInFlightRef.current = true;
+    pendingExitedRef.current = undefined;
     pushActivity(
       "checking",
       `正在为 ${username} 准备游戏环境`,
@@ -945,14 +1668,29 @@ export function useLauncherState(): LauncherController {
         masterVolume: settings.masterVolume,
         clientId: settings.oauthClientId.trim() || null,
       });
+      launchInFlightRef.current = false;
+      const pendingExited: ExitedPayload | undefined =
+        pendingExitedRef.current;
+      pendingExitedRef.current = undefined;
+      if (exitedLaunchesRef.current.has(launchKey(result.pid, result.startedAt))) {
+        return;
+      }
+      if (matchesLaunch(pendingExited, result.pid, result.startedAt)) {
+        applyExited(pendingExited);
+        return;
+      }
+      activePidRef.current = result.pid;
+      activeStartedAtRef.current = result.startedAt;
       setPid(result.pid);
-      setPhase("launching");
+      setPhase((current) => (current === "checking" ? "launching" : current));
       pushActivity(
         "launching",
         `Minecraft 进程已创建，PID ${result.pid}`,
         "success",
       );
     } catch (reason) {
+      launchInFlightRef.current = false;
+      pendingExitedRef.current = undefined;
       const message = errorMessage(reason);
       setError(message);
       setPhase("idle");
@@ -963,6 +1701,7 @@ export function useLauncherState(): LauncherController {
   }, [
     accountProfile?.name,
     activeServerAddress,
+    applyExited,
     busy,
     instanceBusy,
     phase,
@@ -979,6 +1718,10 @@ export function useLauncherState(): LauncherController {
     if (!tauriRuntime || busy || instanceBusy || phase !== "idle") {
       return;
     }
+    if (!activeServerAddress) {
+      setError("当前实例未绑定服务器，无需同步客户端文件");
+      return;
+    }
 
     setBusy("syncing");
     setError(null);
@@ -986,10 +1729,23 @@ export function useLauncherState(): LauncherController {
 
     try {
       const result = await applyServerSync(debouncedServerAddress);
+      const details = [
+        `已更新 ${result.updatedFiles} 个文件（${formatBytes(result.downloadedBytes)}）`,
+        `未改动 ${result.skippedFiles} 个`,
+      ];
+      if (result.deletedFiles > 0) {
+        details.push(`删除 ${result.deletedFiles} 个旧文件`);
+      }
+      if (result.protectedFiles > 0) {
+        details.push(`保护 ${result.protectedFiles} 个用户修改文件`);
+      }
+      if (result.conflictFiles > 0) {
+        details.push(`${result.conflictFiles} 个冲突未覆盖`);
+      }
       pushActivity(
         "preparing",
-        `已更新 ${result.updatedFiles} 个文件（${formatBytes(result.downloadedBytes)}），跳过 ${result.skippedFiles} 个一致文件`,
-        "success",
+        details.join("，"),
+        result.conflictFiles > 0 ? "warning" : "success",
       );
       await refreshServerSync();
     } catch (reason) {
@@ -997,10 +1753,12 @@ export function useLauncherState(): LauncherController {
       setError(message);
       pushActivity("error", message, "error");
     } finally {
+      setPhase("idle");
       setBusy(null);
     }
   }, [
     busy,
+    activeServerAddress,
     debouncedServerAddress,
     instanceBusy,
     phase,
@@ -1156,12 +1914,16 @@ export function useLauncherState(): LauncherController {
   const javaAvailable = Boolean(status?.javaPath);
   const isRunning = phase === "running";
   const instanceActionsLocked =
-    instanceBusy || busy !== null || phase !== "idle" || serverAddressPending;
+    instanceBusy ||
+    busy !== null ||
+    phase !== "idle" ||
+    serverAddressPending;
   const syncBlocked =
-    serverAddressPending ||
-    serverSync.phase === "probing" ||
-    serverSync.phase === "update" ||
-    serverSync.phase === "error";
+    activeServerAddress.length > 0 &&
+    (serverAddressPending ||
+      serverSync.phase === "probing" ||
+      serverSync.phase === "update" ||
+      serverSync.phase === "error");
   const launchDisabled =
     !tauriRuntime ||
     !status ||
@@ -1171,6 +1933,9 @@ export function useLauncherState(): LauncherController {
     phase !== "idle" ||
     syncBlocked ||
     (!serverAccount && !accountProfile && !settings.username.trim());
+  const activeTaskCount = tasks.filter(
+    (task) => !isTerminalTask(task),
+  ).length;
 
   return {
     tauriRuntime,
@@ -1194,6 +1959,10 @@ export function useLauncherState(): LauncherController {
     activities,
     clearActivities,
     busy,
+    activeTask,
+    tasks,
+    activeTaskCount,
+    cancelActiveTask,
     phase,
     error,
     clearError,
@@ -1223,6 +1992,12 @@ export function useLauncherState(): LauncherController {
     handleMicrosoftSignOut,
     handleSwitchInstance,
     handleCreateInstance,
+    handleCreateGameInstance,
+    handleInstallInstance,
+    handleUpdateInstanceServer,
+    handleRenameInstance,
+    handleCopyInstance,
+    handleDeleteInstance,
     handleInstallPackInstance,
     setCurseForgeConfigured,
     derived: {

@@ -1,4 +1,5 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use mossbridge_protocol::v2::validate_server_id;
 use mossbridge_protocol::{AccountMode, LoaderKind};
 use std::path::PathBuf;
 
@@ -34,6 +35,7 @@ pub struct PackOptions {
 #[derive(Clone, Debug)]
 pub struct ServeOptions {
     pub root: PathBuf,
+    pub server_id: Option<String>,
     pub bind: String,
     pub port: u16,
     pub packs_dir: Option<PathBuf>,
@@ -207,6 +209,7 @@ fn parse_inspect(arguments: &[String]) -> Result<Command> {
 
 fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut root = None;
+    let mut server_id = None;
     let mut bind = "0.0.0.0".to_string();
     let mut port = 35384_u16;
     let mut packs_dir = None;
@@ -218,6 +221,14 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         match arguments[index].as_str() {
             "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
             "--bind" => bind = value(arguments, &mut index, "--bind")?,
+            "--server-id" => {
+                if server_id.is_some() {
+                    bail!("--server-id may only be specified once");
+                }
+                let id = value(arguments, &mut index, "--server-id")?;
+                validate_server_id(&id).context("invalid --server-id")?;
+                server_id = Some(id);
+            }
             "--packs-dir" => {
                 packs_dir = Some(PathBuf::from(value(arguments, &mut index, "--packs-dir")?))
             }
@@ -259,6 +270,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     }
     Ok(ServeOptions {
         root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
+        server_id,
         bind,
         port,
         packs_dir,
@@ -313,7 +325,7 @@ Usage:
   mossbridge-server build --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server pack --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server inspect --root <publish-dir> [--json]
-  mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>] [--accounts-dir <dir>] [--account-mode offline|managed|mixed]
+  mossbridge-server serve --root <publish-dir> [--server-id <uuid>] [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>] [--accounts-dir <dir>] [--account-mode offline|managed|mixed]
 
 Build options:
   --name <name>                 Server display name
@@ -333,6 +345,7 @@ Pack options:
   --exclude <glob>              Exclude additional files; repeatable
 
 Serve options:
+  --server-id <uuid>            Enable public GET /v2/server with a stable, nonzero lowercase UUID
   --packs-dir <dir>             Publish top-level .mrpack files as an authenticated catalog
   --access-key <key>            Bearer token for the pack catalog and account enrollment; or MOSSBRIDGE_ACCESS_KEY
   --accounts-dir <dir>          Account data directory outside the publish root, default .mossbridge-accounts
@@ -387,9 +400,38 @@ mod tests {
             panic!("expected serve command");
         };
         assert_eq!(options.root, PathBuf::from("public"));
+        assert!(options.server_id.is_none());
         assert_eq!(options.accounts_dir, PathBuf::from("state"));
         assert_eq!(options.account_mode, AccountMode::Managed);
         assert_eq!(options.access_key.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn accepts_one_explicit_discovery_id_only() {
+        let id = "7ce348fb-b8b9-4253-9e37-7a54f52f9130";
+        let args = ["serve", "--root", "public", "--server-id", id];
+        let Command::Serve(options) = parse(args.map(str::to_string)).unwrap() else {
+            panic!("expected serve command");
+        };
+        assert_eq!(options.server_id.as_deref(), Some(id));
+        for invalid in [
+            "",
+            "play.example.com",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            assert!(
+                parse(["serve", "--root", "public", "--server-id", invalid].map(str::to_string))
+                    .is_err()
+            );
+        }
+        assert!(
+            parse(
+                args.into_iter()
+                    .chain(["--server-id", id])
+                    .map(str::to_string)
+            )
+            .is_err()
+        );
     }
 
     #[test]

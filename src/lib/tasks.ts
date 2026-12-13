@@ -1,0 +1,178 @@
+import type {
+  TaskErrorCode,
+  TaskSnapshot,
+  TaskStatus,
+} from "../api";
+import { formatBytes } from "./format";
+
+export type TaskTone = "neutral" | "info" | "success" | "warning" | "danger";
+
+export const TASK_TITLES: Record<string, string> = {
+  "java-install": "安装 Java 21",
+  "server-sync": "更新客户端文件",
+  "pack-install": "安装整合包",
+  "pack-export": "导出整合包",
+  "loader-install": "安装加载器",
+  "prepare-game": "准备客户端",
+  "server-pack-download": "下载服务器整合包",
+};
+
+const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
+  pending: "等待开始",
+  running: "进行中",
+  cancelling: "正在取消",
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+const TASK_PHASE_LABELS: Record<string, string> = {
+  pending: "等待开始",
+  metadata: "读取运行时信息",
+  checking: "检查环境",
+  detect: "检测服务器文件",
+  planning: "生成安装计划",
+  downloading: "下载文件",
+  verifying: "校验文件",
+  preparing: "准备客户端",
+  applying: "应用文件变更",
+  committing: "提交安装结果",
+  installing: "安装加载器",
+  launching: "启动游戏",
+  running: "任务运行中",
+  completed: "任务完成",
+  cancelling: "正在取消",
+  cancelled: "任务已取消",
+  failed: "任务失败",
+};
+
+const TASK_ERROR_LABELS: Record<TaskErrorCode, string> = {
+  cancelled: "已取消",
+  interrupted: "意外中断",
+  invalid_plan: "安装计划无效",
+  dependency_failed: "依赖步骤失败",
+  network: "网络错误",
+  timeout: "连接超时",
+  hash_mismatch: "文件校验失败",
+  size_mismatch: "文件大小不匹配",
+  io: "读写失败",
+  security: "安全检查失败",
+  authentication: "身份验证失败",
+  not_found: "资源不存在",
+  unsupported: "暂不支持",
+  other: "其他错误",
+};
+
+export function isTerminalTask(task: TaskSnapshot): boolean {
+  return (
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled"
+  );
+}
+
+export function sortTasks(tasks: TaskSnapshot[]): TaskSnapshot[] {
+  return [...tasks].sort((left, right) => right.startedAtMs - left.startedAtMs);
+}
+
+export function taskTitle(kind: string): string {
+  return TASK_TITLES[kind] ?? kind;
+}
+
+export function taskStatusLabel(status: TaskStatus): string {
+  return TASK_STATUS_LABELS[status];
+}
+
+export function taskStatusTone(status: TaskStatus): TaskTone {
+  switch (status) {
+    case "completed":
+      return "success";
+    case "failed":
+      return "danger";
+    case "cancelled":
+      return "neutral";
+    case "cancelling":
+      return "warning";
+    case "running":
+      return "info";
+    case "pending":
+      return "neutral";
+  }
+}
+
+export function taskPhaseLabel(phase: string): string {
+  return TASK_PHASE_LABELS[phase.trim().toLowerCase()] ?? phase;
+}
+
+export function taskErrorCodeLabel(code: TaskErrorCode): string {
+  return TASK_ERROR_LABELS[code];
+}
+
+export function taskProgress(task: TaskSnapshot): {
+  value: number | null;
+  detail: string | null;
+} {
+  if (task.totalBytes > 0) {
+    return {
+      value: Math.min(100, (task.completedBytes / task.totalBytes) * 100),
+      detail: `${formatBytes(task.completedBytes)} / ${formatBytes(task.totalBytes)}`,
+    };
+  }
+  if (task.totalSteps > 0) {
+    return {
+      value: Math.min(100, (task.completedSteps / task.totalSteps) * 100),
+      detail: `${task.completedSteps} / ${task.totalSteps} 步`,
+    };
+  }
+  return {
+    value: task.status === "completed" ? 100 : null,
+    detail: null,
+  };
+}
+
+export function formatTaskTime(timestampMs: number): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(timestampMs));
+}
+
+export function formatTaskDuration(
+  task: TaskSnapshot,
+  nowMs = Date.now(),
+): string {
+  const finishedAt = task.finishedAtMs ?? nowMs;
+  const totalSeconds = Math.max(
+    0,
+    Math.round((finishedAt - task.startedAtMs) / 1_000),
+  );
+  if (totalSeconds < 60) {
+    return `${totalSeconds} 秒`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) {
+    return `${minutes} 分 ${seconds.toString().padStart(2, "0")} 秒`;
+  }
+  const hours = Math.floor(minutes / 60);
+  return `${hours} 小时 ${(minutes % 60).toString().padStart(2, "0")} 分`;
+}
+
+export function taskStatusDetail(task: TaskSnapshot): string {
+  if (task.status === "failed" && task.error) {
+    return task.error.message;
+  }
+  if (task.status === "cancelled") {
+    return "任务已由用户取消，未完成的文件不会提交。";
+  }
+  if (task.status === "completed") {
+    return "任务已完成，结果已经写入当前实例。";
+  }
+  if (task.status === "cancelling") {
+    return "正在停止任务并回滚未完成的变更。";
+  }
+  return taskPhaseLabel(task.phase);
+}

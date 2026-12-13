@@ -3,6 +3,7 @@ name = "mossbridge-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Mossbridge Minecraft client update and server account service"
 
 [[bin]]
@@ -16,6 +17,7 @@ flate2.workspace = true
 getrandom = "0.3"
 hex.workspace = true
 mossbridge-protocol = { path = "../../crates/mossbridge-protocol" }
+mossbridge-server-core = { path = "../../crates/server-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

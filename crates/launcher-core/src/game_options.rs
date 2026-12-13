@@ -47,7 +47,7 @@ pub fn normalize_game_language(value: &str) -> Result<String> {
 
 pub fn configure_game_options(game_dir: &Path, options: &GameOptions) -> Result<()> {
     let options = options.clone().normalized()?;
-    fs::create_dir_all(game_dir)
+    crate::paths::safe_absolute_directory(game_dir)
         .with_context(|| format!("创建游戏目录 {} 失败", game_dir.display()))?;
     let options_path = game_dir.join(OPTIONS_FILE);
     let metadata = match fs::symlink_metadata(&options_path) {
@@ -60,7 +60,7 @@ pub fn configure_game_options(game_dir: &Path, options: &GameOptions) -> Result<
     };
     if metadata
         .as_ref()
-        .is_some_and(|value| value.file_type().is_symlink())
+        .is_some_and(crate::paths::is_link_or_reparse)
     {
         bail!("游戏设置不能是符号链接：{}", options_path.display());
     }

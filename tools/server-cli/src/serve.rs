@@ -1,12 +1,14 @@
 use crate::accounts::{AccountError, Accounts};
 use crate::args::ServeOptions;
 use anyhow::{Context, Result};
+use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse, ServerDescriptor};
 use mossbridge_protocol::{
     AccountMode, EnrollAccountRequest, MAX_PACK_BYTES, MAX_PACK_CATALOG_ENTRIES, MAX_SKIN_BYTES,
     PACK_CATALOG_SCHEMA_VERSION, PackCatalog, PackCatalogEntry, RebindAccountRequest,
     RenameAccountRequest, ServerManifest, VerifySessionRequest, validate_pack_catalog,
     validate_skin_model,
 };
+use mossbridge_server_core::discovery;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -33,6 +35,7 @@ static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone)]
 struct ServeState {
     root: PathBuf,
+    discovery: Option<Arc<ServerDescriptor>>,
     catalog: Arc<PackCatalog>,
     pack_paths: Arc<HashMap<String, PathBuf>>,
     pack_root: Option<PathBuf>,
@@ -51,6 +54,7 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
         .with_context(|| format!("manifest not found in {}", root.display()))?;
     let manifest: ServerManifest =
         serde_json::from_str(&manifest_text).context("parse publish manifest")?;
+    let descriptor = load_discovery(options.server_id.as_deref(), &manifest)?;
     let listener = TcpListener::bind((options.bind.as_str(), options.port))
         .with_context(|| format!("bind {}:{}", options.bind, options.port))?;
     let address = listener.local_addr().context("read server address")?;
@@ -61,6 +65,7 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
         manifest.server.clone(),
         &options.accounts_dir,
         options.account_mode,
+        descriptor,
     )?;
     println!(
         "serving {} {} on http://{address}",
@@ -68,6 +73,9 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
     );
     println!("revision: {}", manifest.revision);
     println!("root: {}", state.root.display());
+    if let Some(descriptor) = &state.discovery {
+        println!("discovery: {DISCOVERY_PATH} ({})", descriptor.server_id);
+    }
     println!("packs: {}", state.catalog.packs.len());
     println!(
         "pack auth: {}",
@@ -88,6 +96,22 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
     serve_listener(listener, state, stop)
 }
 
+fn load_discovery(
+    server_id: Option<&str>,
+    manifest: &ServerManifest,
+) -> Result<Option<ServerDescriptor>> {
+    let Some(server_id) = server_id else {
+        return Ok(None);
+    };
+    let address = manifest
+        .server
+        .as_deref()
+        .context("--server-id requires a game server address in manifest.json")?;
+    let descriptor = discovery::descriptor(server_id, &manifest.name, address)
+        .context("invalid public server descriptor")?;
+    Ok(Some(descriptor))
+}
+
 fn load_state(
     root: PathBuf,
     packs_dir: Option<&Path>,
@@ -95,6 +119,7 @@ fn load_state(
     server: Option<String>,
     accounts_dir: &Path,
     account_mode: AccountMode,
+    discovery: Option<ServerDescriptor>,
 ) -> Result<ServeState> {
     let root = fs::canonicalize(&root)
         .with_context(|| format!("resolve publish directory {}", root.display()))?;
@@ -122,6 +147,7 @@ fn load_state(
     .context("initialize server accounts")?;
     Ok(ServeState {
         root,
+        discovery: discovery.map(Arc::new),
         catalog: Arc::new(catalog),
         pack_paths: Arc::new(pack_paths),
         pack_root: packs_dir,
@@ -380,6 +406,42 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let method = request.method.as_str();
     let path = request.path.as_str();
+
+    if path == DISCOVERY_PATH {
+        let Some(descriptor) = state.discovery.as_deref() else {
+            return send_json(
+                stream,
+                404,
+                &ErrorResponse::new("not_found", "not found"),
+                "no-store",
+                include_body,
+            );
+        };
+        if !request.is_read() {
+            let body = serde_json::to_vec(&ErrorResponse::new(
+                "method_not_allowed",
+                "method not allowed",
+            ))?;
+            return send_response_extra(
+                stream,
+                405,
+                reason(405),
+                "application/json; charset=utf-8",
+                &body,
+                "no-store",
+                &[("Allow".into(), "GET, HEAD".into())],
+                include_body,
+            );
+        }
+        return send_json(stream, 200, descriptor, "no-store", include_body);
+    }
+
+    if path == mossbridge_protocol::HOME_PATH {
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        return send_home(stream, &state.root, include_body);
+    }
 
     if path == "/healthz" {
         if !request.is_read() {
@@ -913,6 +975,36 @@ fn send_json<T: Serialize>(
     )
 }
 
+fn send_home(stream: &mut TcpStream, root: &Path, include_body: bool) -> Result<()> {
+    let path = root.join("home.html");
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return send_error(stream, 404, "not found", include_body);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(mossbridge_protocol::MAX_HOME_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > mossbridge_protocol::MAX_HOME_BYTES {
+        return send_error(stream, 413, "homepage too large", include_body);
+    }
+    if !std::str::from_utf8(&bytes).is_ok_and(|text| !text.trim().is_empty()) {
+        return send_error(stream, 415, "expected UTF-8 HTML", include_body);
+    }
+    send_response_extra(
+        stream,
+        200,
+        "OK",
+        "text/html; charset=utf-8",
+        &bytes,
+        "no-store",
+        &[(
+            "Content-Security-Policy".into(),
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'".into(),
+        )],
+        include_body,
+    )
+}
+
 fn send_error(
     stream: &mut TcpStream,
     status: u16,
@@ -1084,7 +1176,8 @@ fn hex_digit(value: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServeState, load_state, percent_decode, serve_listener};
+    use super::{ServeState, load_discovery, load_state, percent_decode, serve_listener};
+    use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse, parse_descriptor};
     use mossbridge_protocol::{AccountMode, AccountServerConfig, EnrollAccountResponse};
     use serde_json::json;
     use std::fs;
@@ -1170,6 +1263,84 @@ mod tests {
     }
 
     #[test]
+    fn discovery_requires_explicit_valid_identity_and_game_address() {
+        let id = "7ce348fb-b8b9-4253-9e37-7a54f52f9130";
+        let mut manifest: super::ServerManifest = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "name": "Test",
+            "packVersion": "1.0.0",
+            "revision": "b".repeat(64),
+            "files": []
+        }))
+        .unwrap();
+        assert!(load_discovery(None, &manifest).unwrap().is_none());
+        assert!(load_discovery(Some(id), &manifest).is_err());
+        manifest.server = Some("play.example.com:25565".into());
+        assert!(load_discovery(Some("play.example.com"), &manifest).is_err());
+        manifest.server = Some("https://not-a-game-address".into());
+        assert!(load_discovery(Some(id), &manifest).is_err());
+    }
+
+    #[test]
+    fn serves_only_public_discovery_metadata_even_with_managed_v1_accounts() {
+        let temporary = TemporaryDirectory::new("discovery");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let manifest: super::ServerManifest =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let id = "7ce348fb-b8b9-4253-9e37-7a54f52f9130";
+        let descriptor = load_discovery(Some(id), &manifest).unwrap();
+        let state = load_state(
+            root,
+            None,
+            Some("private-v1-access-key".into()),
+            manifest.server,
+            &temporary.path().join("state"),
+            AccountMode::Managed,
+            descriptor,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let public = request(address, DISCOVERY_PATH);
+        assert_eq!(public.status, 200);
+        assert_eq!(public.header("cache-control"), Some("no-store"));
+        assert_eq!(
+            public.header("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+        let parsed = parse_descriptor(&public.body).unwrap();
+        assert_eq!(parsed.server_id, id);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&public.body).unwrap(),
+            json!({
+                "protocolVersion": 2,
+                "serverId": id,
+                "name": "Test",
+                "gameAddress": "play.example.com:25565",
+                "capabilities": []
+            })
+        );
+        let head = request_empty(address, "HEAD", DISCOVERY_PATH, "");
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+        assert_eq!(
+            head.header("content-length"),
+            Some(public.body.len().to_string().as_str())
+        );
+        assert_eq!(head.header("cache-control"), Some("no-store"));
+        for method in ["POST", "PATCH", "PUT", "DELETE"] {
+            let response = request_empty(address, method, DISCOVERY_PATH, "");
+            assert_eq!(response.status, 405);
+            assert_eq!(response.header("allow"), Some("GET, HEAD"));
+            let error: ErrorResponse = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(error.error.code, "method_not_allowed");
+        }
+        assert_eq!(request(address, "/v1/packs").status, 401);
+        assert_eq!(request(address, "/v1/accounts/config").status, 200);
+        stop_server(stop, handle);
+    }
+
+    #[test]
     fn serves_manifest_and_content_with_cache_headers() {
         let temporary = TemporaryDirectory::new("http");
         let root = temporary.path().join("public");
@@ -1208,12 +1379,25 @@ mod tests {
             None,
             &temporary.path().join("state"),
             AccountMode::Offline,
+            None,
         )
         .unwrap();
         let (address, stop, handle) = start_server(state);
 
         let health = request(address, "/healthz");
         assert_eq!(health.status, 200);
+
+        let unavailable = request(address, DISCOVERY_PATH);
+        assert_eq!(unavailable.status, 404);
+        let error: ErrorResponse = serde_json::from_slice(&unavailable.body).unwrap();
+        assert_eq!(error.error.code, "not_found");
+        let head = request_empty(address, "HEAD", DISCOVERY_PATH, "");
+        assert_eq!(head.status, 404);
+        assert!(head.body.is_empty());
+        assert_eq!(
+            head.header("content-length"),
+            unavailable.header("content-length")
+        );
 
         let manifest = request(address, "/manifest.json");
         assert_eq!(manifest.status, 200);
@@ -1259,6 +1443,7 @@ mod tests {
             Some("play.example.com:25565".to_string()),
             &temporary.path().join("state"),
             AccountMode::Offline,
+            None,
         )
         .unwrap();
         let (address, stop, handle) = start_server(state);
@@ -1310,6 +1495,34 @@ mod tests {
     }
 
     #[test]
+    fn homepage_is_optional_bounded_and_reloadable() {
+        let temporary = TemporaryDirectory::new("home");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root.clone(),
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let home = root.join("home.html");
+        let fetch = || request(address, "/v1/home");
+        assert_eq!(fetch().status, 404);
+        fs::write(&home, "<h1>松林</h1>").unwrap();
+        assert_eq!(fetch().body, "<h1>松林</h1>".as_bytes());
+        fs::write(&home, [255]).unwrap();
+        assert_eq!(fetch().status, 415);
+        fs::write(&home, vec![0; mossbridge_protocol::MAX_HOME_BYTES + 1]).unwrap();
+        assert_eq!(fetch().status, 413);
+        stop_server(stop, handle);
+    }
+
+    #[test]
     fn serves_an_empty_pack_catalog_when_directory_is_not_configured() {
         let temporary = TemporaryDirectory::new("empty-packs");
         let root = temporary.path().join("public");
@@ -1322,6 +1535,7 @@ mod tests {
             None,
             &temporary.path().join("state"),
             AccountMode::Offline,
+            None,
         )
         .unwrap();
         let (address, stop, handle) = start_server(state);
@@ -1351,6 +1565,7 @@ mod tests {
             None,
             &temporary.path().join("state"),
             AccountMode::Offline,
+            None,
         )
         .err()
         .expect("reject authenticated packs inside the public root");
@@ -1372,6 +1587,7 @@ mod tests {
             None,
             &accounts,
             AccountMode::Offline,
+            None,
         )
         .err()
         .expect("reject accounts inside the public root");
@@ -1391,6 +1607,7 @@ mod tests {
             Some("play.example.com:25565".to_string()),
             &temporary.path().join("state"),
             AccountMode::Mixed,
+            None,
         )
         .unwrap();
         let (address, stop, handle) = start_server(state);
@@ -1560,6 +1777,7 @@ mod tests {
             None,
             &temporary.path().join("state"),
             AccountMode::Managed,
+            None,
         )
         .unwrap();
         let (address, stop, handle) = start_server(state);
@@ -1591,6 +1809,7 @@ mod tests {
             None,
             &temporary.path().join("state"),
             AccountMode::Offline,
+            None,
         )
         .unwrap();
         let (address, stop, handle) = start_server(state);

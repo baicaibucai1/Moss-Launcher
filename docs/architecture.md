@@ -1,805 +1,551 @@
-# Mossbridge 架构与 V1 范围
+# Mossbridge 架构：当前实现与演进计划
 
-- 状态：已接受，进入实现（2026-12-08）
-- 最后更新：2026-12-10
-- 适用版本：V1（Windows）
-- 变更规则：关键决策变更时，同步更新本文档的“决策记录”，不要在实现中静默改变方向。
-- 产品名：Mossbridge
-- Tauri 应用标识：`com.mossbridge.launcher`
+- 状态：当前实现说明 + 分阶段演进计划
+- 最后更新：2026-12-13
+- 适用平台：Windows 10/11 x64；服务端 CLI 可在 Linux 构建
+- 技术栈：Rust 2024 workspace、Tauri 2、React 19、TypeScript、Vite、pnpm
+- 变更规则：本文档区分“已实现”“部分实现”和“规划中”。规划内容不得被当作现有行为。
 
-## 1. 产品定义
+## 1. 产品定位
 
-这是一个**非盈利的私人 Java 版 Minecraft 服务器启动器**，服务对象是开发者本人和朋友。
+Mossbridge 是一个 Minecraft Java 版桌面启动器。常规启动器能力和服务器接入能力是并列的两个方向：
 
-它不是通用启动器，而是“私服客户端发行器”：
+1. 常规启动器：Java 检测/安装、Minecraft 版本安装、加载器安装、实例、整合包导入/导出、账户、启动参数、服务器状态。
+2. 服务器接入与 CLI：私服清单同步、服务器资源完整性校验、私服账户与设备证明、稳定 UUID、`tools/launcher-cli`、`tools/server-cli` 和共享协议。
 
-- 一个主服务器
-- 一个主整合包（允许少量备用包）
-- 让朋友稳定地安装、更新、修复同一套客户端
-- 启动后直接进入服务器
-- 尽可能少的学习和操作成本
+服务器功能必须复用通用启动器的实例、下载、安装、完整性和任务基础设施，不能把桌面端收缩成“只能运行某个私服的发行器”，也不能让服务器专用逻辑污染通用启动路径。
 
-V1 只做 Windows 10/11 x64。安卓、macOS、Linux 暂不实现，但架构上保留扩展空间。
-
-## 2. 目标与非目标
-
-### 2.1 V1 目标
-
-- Windows 10/11 x64 可安装、可启动、可卸载
-- 启动 Minecraft Java 版
-- 微软登录 + 离线模式
-- 私服托管账户、稳定 UUID、换绑与 PNG 皮肤
-- Java 检测与按需安装
-- 原版 + 当前服务器使用的加载器
-- 导入标准整合包与完全 zip 整合包
-- 整合包安装、更新、修复、导出
-- 基本设置：内存、Java、游戏目录、窗口大小、JVM 参数、语言、鼠标灵敏度、主音量
-- 启动后自动进入服务器
-- 客户端主动探测服务器更新清单，检查 mods、配置和资源包差异
-- 日志保留与基础错误提示
-- 核心逻辑可脱离 Tauri 独立测试
-- V1 界面只展示一个主实例，但数据模型按多实例设计
-
-### 2.2 V1 非目标
-
-- 安卓、iOS、macOS、Linux
-- 通用多服务器浏览器
-- CurseForge/Modrinth 站内搜索与模组市场
-- 公共社交系统、披风、跨服务器云同步
-- Forge/NeoForge 全版本矩阵
-- 自动搬家/云实例
-- 启动器内自动更新所有模组生态
-- 对恶意模组做完整沙箱隔离
-
-## 3. 已锁定决策
-
-| 编号 | 决策 | 理由 |
-|---|---|---|
-| D1 | V1 只做 Windows | 私服朋友以 Windows 为主，先压缩平台成本 |
-| D2 | Tauri 2 + Rust Core + React/TypeScript | 包体小、UI 灵活、未来桌面/移动壳有复用空间 |
-| D3 | Core 独立于 Tauri | 核心可 CLI 测试，不被 UI 框架绑死 |
-| D4 | 完全重做，只借鉴 HMCL 的实现方式 | 避免 GPL 代码污染，保留产品和许可证自由 |
-| D5 | Java 版私服，不做基岩版 | 当前服务器是 Java 版 |
-| D6 | 加载器差异收敛到 LoaderProvider，启动只认 LaunchPlan | “启动统一、准备分离” |
-| D7 | V1 支持原生包、Modrinth、CurseForge、完全 zip | 覆盖朋友最常见的包体 |
-| D8 | 数据用 SQLite + 文件系统 | 任务可恢复，文件所有权可追踪 |
-| D9 | 微软登录使用自有 Azure 应用 + 离线模式 | 不复用 HMCL 的 client ID，避免账号与合规风险 |
-| D10 | 明确 clean-room 与安全边界 | 不复制 HMCL 代码/资产，不信任包体和模组 |
-
-## 4. 架构总览
-
-```text
-React + TypeScript UI
-        │
-        │ typed IPC（tauri-specta）
-        ▼
-Tauri Command 层（薄适配）
-        │
-        ▼
-launcher-core（不依赖 Tauri）
-  ├─ packs          包体识别、描述、安装计划
-  ├─ install        任务编排、下载、解压、校验、回滚
-  ├─ loaders        Vanilla / Fabric / Forge / NeoForge
-  ├─ launch         LaunchPlan 生成与进程管理
-  ├─ auth           微软 / 离线账号、令牌刷新
-  ├─ java           Java 检测、选择、运行时安装
-  ├─ downloads      候选源、重试、断点、并发控制
-  └─ storage        SQLite、实例清单、文件所有权
-        │
-        ▼
-launcher-windows（Windows 平台实现）
-  ├─ DPAPI / Credential Manager
-  ├─ Registry / JAVA_HOME / 常见路径
-  ├─ Job Object 进程树
-  └─ 文件锁、长路径、原子替换
-        │
-        ▼
-文件系统 / SQLite / HTTP / Java 进程
-```
-
-分层原则：
-
-- UI 只负责展示和用户操作，不直接拼下载 URL、不直接解压、不直接启动进程。
-- Tauri command 只做参数校验、调用 Core、转发事件。
-- Core 不依赖 Tauri，可以在 CLI 和测试中独立运行。
-- Windows 专属能力放在 `launcher-windows`，通过 trait 注入 Core。
-
-## 5. 仓库结构
+## 2. 仓库结构与职责
 
 ```text
 .
-├─ src/                          # React + TypeScript 前端
-├─ src-tauri/
-│  ├─ src/                       # Tauri app 与 command 层
-│  └─ capabilities/              # Tauri 权限声明
+├─ src/                          React + TypeScript 前端
+├─ src-tauri/                    Tauri 2 应用、命令、窗口、托盘和桌面集成
 ├─ crates/
-│  ├─ launcher-core/             # 领域核心，不依赖 tauri
-│  └─ mossbridge-protocol/       # 客户端与服务端共享的清单协议和校验
-├─ server-bridge/                # NeoForge 服务端登录桥接
+│  ├─ launcher-core/             与 Tauri 解耦的客户端核心
+│  └─ mossbridge-protocol/       客户端、服务端和 Tauri 共享的数据结构与校验
 ├─ tools/
-│  ├─ launcher-cli/              # 客户端核心 spike / 调试 CLI
-│  └─ server-cli/                # Rust 服务端清单生成、校验与静态发布 CLI
-├─ docs/
-│  ├─ architecture.md
-│  ├─ server-sync.md
-│  └─ spike-plan.md
-├─ Cargo.toml                    # Rust workspace
-└─ README.md
+│  ├─ launcher-cli/              客户端调试/自动化 CLI
+│  └─ server-cli/                服务端清单生成、校验、静态发布和账户服务
+├─ server-bridge/                NeoForge 登录桥接（Gradle）
+├─ docs/                         架构、同步协议、账户等文档
+└─ .github/workflows/ci.yml      根目录 CI 与发布产物校验
 ```
 
-建议技术选型：
+职责边界：
 
-- Rust：stable，edition 2024
-- Tauri：2.x
-- 前端：React 19 + TypeScript + Vite
-- 状态：TanStack Query + Zustand（V1 可先只用 Zustand）
-- UI：Tailwind CSS + shadcn/ui 或 Mantine
-- 包管理：pnpm
-- Node：LTS
+- `launcher-core`：版本目录、Java、加载器目录与安装、整合包、本地模组、Modrinth、服务器同步、事务、任务、下载和启动参数生成。
+- `mossbridge-protocol`：跨端稳定的清单、目录、账户和证明数据结构；位于服务端与客户端之间。
+- Tauri：窗口、托盘、用户交互、桌面命令、事件转发和现有 `instances.json` 管理。
+- `launcher-cli`：命令行参数、文本/JSON 输出、退出码和脚本集成；安装逻辑调用 `launcher-core`。
+- `server-cli`：服务器侧构建、发布、账户和 HTTP 服务；不复制客户端安装逻辑。
 
-### 5.1 V1 页面
+## 3. 当前架构总览
 
-- **首页**：服务器名、整合包版本、账号状态、Java 状态、开始游戏、更新/修复入口
-- **导入/安装**：选择 zip、显示识别结果、确认版本/加载器、显示安装进度
-- **设置**：内存、Java、游戏目录、窗口大小、JVM 参数、语言、鼠标灵敏度、主音量、下载源
-- **日志**：启动器日志、游戏日志、打开数据目录、复制诊断信息
-- **关于**：版本、许可证、项目链接
+```text
+React 19 UI
+  └─ src/api.ts（手写 TypeScript 契约）
+       └─ Tauri invoke / listen
+            └─ src-tauri/src/commands.rs、pack_portal.rs、instances.rs、server_accounts.rs
+                 └─ launcher-core
+                      ├─ task.rs       任务状态、取消令牌、错误分类
+                      ├─ plan.rs       InstallPlan 与依赖执行器
+                      ├─ download.rs   统一下载器
+                      ├─ version_catalog.rs Mojang 版本清单、缓存与 Java 要求
+                      ├─ loader_catalog.rs Fabric/Quilt/Forge/NeoForge 版本目录
+                      ├─ mods.rs       本地 mods 元数据扫描与启用/禁用
+                      ├─ modrinth.rs   Modrinth 搜索、依赖计划与事务安装
+                      ├─ transaction.rs 文件事务与恢复
+                      ├─ packs.rs      包识别、安装、导出
+                      ├─ loader.rs     NeoForge/Forge/Fabric/Quilt
+                      ├─ java_install.rs
+                      ├─ server_sync.rs
+                      ├─ version.rs / launch.rs / arguments.rs
+                      └─ auth.rs / server_account.rs
+                           └─ mossbridge-protocol
 
-## 6. 核心契约
-
-以下契约是 Core 的边界。实现可以调整字段，但不能把加载器差异泄漏到 UI 或启动引擎。
-
-### 6.1 包描述
-
-```rust
-pub enum PackFormat {
-    Native,
-    Modrinth,
-    CurseForge,
-    MultiMc,
-    CompleteZip,
-    Unknown,
-}
-
-pub enum LoaderKind {
-    Vanilla,
-    Fabric,
-    Quilt,
-    Forge,
-    NeoForge,
-}
-
-pub struct LoaderRef {
-    pub kind: LoaderKind,
-    pub version: String,
-}
-
-pub enum FileSide {
-    Client,
-    Server,
-    Both,
-}
-
-pub enum FileSource {
-    Remote { url: String, mirrors: Vec<String> },
-    Embedded { archive_path: String },
-}
-
-pub struct PackFile {
-    pub path: String,
-    pub side: FileSide,
-    pub size: u64,
-    pub sha256: String,
-    pub source: FileSource,
-}
-
-pub struct PackDescriptor {
-    pub format: PackFormat,
-    pub name: String,
-    pub version: String,
-    pub game_version: Option<String>,
-    pub loader: Option<LoaderRef>,
-    pub files: Vec<PackFile>,
-    pub overrides: Vec<PackFile>,
-    pub server: Option<ServerProfile>,
-    pub confidence: f32,
-    pub evidence: Vec<String>,
-    pub missing: Vec<String>,
-    pub warnings: Vec<String>,
-}
+tools/launcher-cli ──直接调用──> launcher-core
+tools/server-cli   ──使用──────> mossbridge-protocol
+server-bridge      ──HTTP/CLI──> tools/server-cli
 ```
 
-`PackDescriptor` 是“识别结果”，不是“已安装实例”。它必须允许字段缺失，并用 `missing` 表达需要用户确认的信息。
+当前 Tauri 命令层仍承担一部分实例编排、整合包门户和启动编排，因此它不是完全“薄适配层”。这是现状，不应在文档中假装已经存在独立的通用应用服务层。
 
-S3 当前实现的最小结构：
+## 4. 当前状态、部分实现与规划
 
-- `PackFormat`：`Modrinth`、`CurseForge`、`MultiMc`、`CompleteZip`；`Native` 与 `Unknown` 仍是后续目标。
-- `PackFile`：只表达已解析的远程文件（`path` / `side` / `size` / `sha1` / `sha512` / `downloads`）。
-- `PackPackage`：表达 CurseForge 的 `projectID` / `fileID` / `required`，不伪造文件名、路径或哈希。
-- `PackContent`：表达完整 ZIP 内按顶层目录聚合的文件数与字节数。
-- `PackDescriptor` 新增 `packages`、`content`、`embedded_file_count`、`embedded_bytes`；`confidence` 允许低于 0.5，用于纯 Overlay 或元数据不足的包。
-- `PackInspection` 只暴露 UI 需要的计数、内容分组和 `installSupported` / `installBlockedReason`，不把完整文件明细发给前端。
+| 能力 | 当前状态 | 代码证据/说明 |
+|---|---|---|
+| Rust workspace 与三端共享协议 | 已实现 | `Cargo.toml`、`crates/launcher-core`、`crates/mossbridge-protocol` |
+| Tauri 2 + React 19 + Vite | 已实现 | `src-tauri/`、`src/`、`package.json` |
+| Java 检测与 Temurin JRE 安装 | 已实现 | `crates/launcher-core/src/java.rs`、`java_install.rs` |
+| 原版版本安装与启动 | 已实现 | `version.rs`、`launch.rs`、`arguments.rs` |
+| Minecraft 版本目录与缓存 | 已实现 | `version_catalog.rs`；读取 Mojang `version_manifest_v2.json`，临时文件 + `sync_all` + 原子替换，缓存损坏/离线回退，读取本地版本 Java 要求 |
+| 加载器版本目录 | 已实现 | `loader_catalog.rs`；Fabric/Quilt/Forge/NeoForge 官方元数据、兼容筛选、稳定/测试分类与推荐版本 |
+| NeoForge/Forge/Fabric/Quilt | 已实现（精确版本流程） | `loader.rs`；具体函数，不是 `LoaderProvider` trait |
+| 本地模组管理 | 已实现 | `mods.rs`；只读 JAR 元数据，启用/禁用通过安全重命名，添加/删除受路径与所有权限制，不执行 JAR |
+| Modrinth 浏览与安装 | 已实现 | `modrinth.rs`、`src-tauri/src/library.rs`、`ModrinthBrowser.tsx`；搜索、兼容版本、递归必需依赖、冲突/环检测、SHA-512 优先、事务安装与 ownership |
+| 无服务器普通实例 | 已实现（创建与启动路径） | 创建向导允许空服务器；空地址关闭 `autoJoin`；前端跳过服务器探测；启动参数只在 `autoJoin` 为真时启用 quickPlay |
+| Modrinth/CurseForge/完整 ZIP 导入 | 已实现 | `packs.rs`；MultiMC/Prism 当前只识别 |
+| 服务器同步与 SHA-256 校验 | 已实现 | `server_sync.rs`；校验清单后通过事务写入 |
+| 文件事务与失败回滚 | 已实现 | `transaction.rs`；整合包和服务端同步调用 `FileTransaction::recover` |
+| 任务运行时、任务 ID、取消令牌 | 已实现 | `task.rs`；Tauri 命令可查询/取消 |
+| InstallPlan 与依赖任务图 | 已实现（已接入服务器同步） | `plan.rs`、`server_sync.rs`；整合包/加载器尚未迁移到计划执行器 |
+| 统一下载器 | 已实现（部分调用点接入） | `download.rs`；Java、服务器同步、Minecraft 资源、加载器安装器和整合包文件已接入；元数据/侧车请求仍部分使用旧 HTTP helper |
+| Tauri 任务事件与查询命令 | 已实现 | `launcher://task`、`list_tasks`、`get_task`、`cancel_task` |
+| CLI 复用核心任务和错误模型 | 已实现（过程内） | `launcher-cli` 的 `java install`、`server update`、`loader install`、`pack install/export`、`install`、`launch/run` 使用 `TaskRegistry`；`cancel_control.rs` 把 Ctrl+C/Ctrl+Break/SIGTERM 转发到注册的 `CancelToken`，等待任务进入终态后分别以 130/149/143 退出，第二次信号强制终止；JSON 成功和失败都携带任务快照；`pack inspect`、`server status`、`server sync` 接受 `--json`；任务表仍不跨进程持久化 |
+| 根目录 CI 与发布校验 | 已实现 | `.github/workflows/ci.yml` |
+| 完整性摘要缓存 | 已实现（服务器同步接入） | `integrity.rs`；JSON 缓存在实例根 `.mossbridge/integrity-cache.json`，常规检查可命中缓存，服务器同步检查和应用强制重算 |
+| 文件所有权与增量更新 | 已实现（整合包和服务器同步接入） | `ownership.rs`；版本化 sidecar `.mossbridge/managed-files.json`，默认保护用户目录，跨所有者冲突不覆盖，未拥有文件不被自动收养 |
+| 每实例 manifest 与隔离策略 | 已实现（schema v1） | `instance.rs`、`instances.rs`；保留 `instances.json` 索引，惰性迁移、损坏备份、重命名/复制/删除和外部改名发现已落地；Full 使用实例目录下的 `.runtime` 隔离 versions/libraries/assets，已有 Full 实例不会自动接管旧共享缓存 |
+| SQLite | 未引入 | 当前无 `rusqlite`、无 `launcher.db` |
+| typed IPC / tauri-specta | 未引入 | `src/api.ts` 为手写类型 |
+| 独立 `launcher-windows` crate | 未创建 | Windows 能力在核心条件代码和 Tauri 层 |
 
-### 6.2 原生包格式
+## 5. 任务运行时（已实现）
 
-V1 的原生格式使用 `server-pack.json`，作为长期维护和增量更新的主格式：
+实现位置：`crates/launcher-core/src/task.rs`。
+
+### 5.1 数据模型
+
+`TaskId` 是独立 newtype，不是实例 ID 或进程 ID。`TaskSnapshot` 包含：
+
+- `id`、`kind`、`status`
+- 当前 `phase`
+- `completed_steps` / `total_steps`
+- `completed_bytes` / `total_bytes`
+- `speed_bps`
+- 可选 `error`（`TaskError { code, message }`）
+- `started_at_ms` / `finished_at_ms`
+
+`TaskErrorCode` 当前包括 `cancelled`、`interrupted`、`invalid_plan`、`dependency_failed`、`network`、`timeout`、`hash_mismatch`、`size_mismatch`、`io`、`security`、`authentication`、`not_found`、`unsupported` 和 `other`。CLI 的 JSON 错误输出使用同一分类。
+
+### 5.2 状态转换
+
+```text
+Pending ──start──> Running ──complete──> Completed
+   │                  │
+   │                  ├──fail───────> Failed
+   │                  ├──cancel─────> Cancelling ──complete──> Completed
+   │                  │                     ├──fail───────> Cancelled
+   │                  │                     └──cancel─────> Cancelled
+   └──cancel───────────────────────────────────────────────> Cancelled
+```
+
+当前规则：
+
+- 终态是 `Completed`、`Failed`、`Cancelled`，不可逆。
+- 重复完成、重复取消和迟到状态转换返回 false，不覆盖终态。
+- 在 `Cancelling` 状态下如果工作线程报告失败，状态落为 `Cancelled`，错误信息保留用于诊断；如果不可逆提交已经完成，则 `complete()` 优先，状态落为 `Completed`。
+- 未显式 settle 的 `TaskRun` 在 Drop 时标记为 `Failed/Interrupted`；如果当时正在取消，则标记为 `Cancelled`。这防止异常退出后永久停在 `running`。
+- 终态后的阶段和字节更新被忽略，迟到进度不会改写已完成的快照。
+- 任务注册表是内存态，进程重启后不会恢复旧任务；进程退出前的任务不能跨进程查询。
+
+### 5.3 并发和取消
+
+- `TaskRegistry` 使用短临界区的 `RwLock`/`Mutex`，快照克隆在锁内完成。
+- `CancelToken` 基于共享 `AtomicBool`，可在下载、Java 安装、服务器同步、整合包安装等长任务中传递。
+- 取消是协作式的，只在安全点检查。Minecraft 原版安装、加载器安装、整合包安装和服务器同步都有取消检查点；已经进入不可逆提交区时，取消不会再破坏提交结果。阻塞 HTTP 请求仍可能运行到请求超时后才观察到取消。
+- 任务注册表默认保留最近 256 个任务；超出后优先裁剪最旧的终态任务。活动任务不会被裁剪。
+- CLI 直接复用 `TaskRegistry`、`TaskContext` 和 `CancelToken`，没有另建一套任务结构。`cancel_control.rs` 在 Windows 使用 `SetConsoleCtrlHandler`，在 Unix 使用 `signal(SIGINT/SIGTERM)`；信号处理函数只写入原子状态，由监视线程取消已注册令牌。自定义处理器只为任务命令安装；`auth login/refresh`、`pack inspect`、`server status/sync`、`doctor` 等非任务命令使用操作系统默认信号终止，避免信号被吞掉后继续阻塞。第一次中断等待当前长任务返回并输出终态；Ctrl+C、Ctrl+Break 和 SIGTERM 分别映射到 130、149、143，第二次中断走强制退出路径。Windows 已用独立控制台子进程覆盖 Ctrl+C、Ctrl+Break、第二次信号和终态 JSON。
+
+### 5.4 Tauri 集成
+
+- `AppState` 持有 `TaskRegistry` 和兼容用的全局 `busy: AtomicBool`。
+- `src-tauri/src/tasks.rs` 的 `AppTask` 把 busy 与 `TaskRun` 绑定。Java 安装、服务器同步、整合包安装和服务器整合包下载会把 `AppTask` 移入 `spawn_blocking` 闭包；即使命令 future 被中止，busy 也会保留到阻塞工作真正结束，未 settle 的 `TaskRun` 在 Drop 时落为 `Failed/Interrupted`，不会留下永久 `running`。
+- 未迁移到 `AppTask` 的流程使用 `BusyGuard`（`src-tauri/src/lib.rs`）管理 busy：同步实例操作在栈上持有 guard，导出把 guard 移入阻塞闭包，启动把 guard 移入进程等待线程。guard 只在所有权结束时释放，避免提前放行第二个写入任务。
+- 应用启动在数据根父级 `.mossbridge/launcher.lock` 上持有跨进程 `try_lock` 文件锁，必须先于实例索引加载成功获取；第二个启动器实例会直接报错退出，避免并发改写 `instances.json`、`launch-session.json` 或同一 pending 实例目录。锁随进程退出由操作系统释放，不使用“临时文件存在即加锁”。
+- 新增命令：`list_tasks`、`get_task`、`cancel_task`。
+- 新增事件：`launcher://task`，payload 是完整 `TaskSnapshot`。
+- 旧事件继续保留：`launcher://stage`、`launcher://java-install`、`launcher://exited`；阶段 payload 增加可选 `taskId`，以兼容现有前端。
+- 已迁移到 `AppTask` 的流程：Java 安装、服务器同步、整合包实例安装和客户端准备（`prepare-game`）。客户端准备通过 `install_loader_with_control`/`install_version_with_control` 接收取消令牌；启动、导出、实例切换等流程仍使用全局 busy，但已通过 `BusyGuard` 保证释放时机。导出尚未接入任务 ID 和协作取消。
+
+当前前端 `src/hooks/useLauncherState.ts` 在 `busy`/`phase` 兼容层之上订阅 `launcher://task`，启动后通过 `listTasks()` 恢复未结束任务，并在活动任务存在时定期对账，防止单次终态事件丢失后永久停留在进行中。阶段事件会按当前活动任务 ID 过滤；`ActivityPage` 展示活动任务和取消按钮。任务终态只清理对应任务 ID，不会覆盖游戏 `running` 状态。`busy`/`phase` 仍是启动和部分实例操作的驱动源，任务表还不是唯一 UI 状态源。
+
+### 5.5 CLI 输出
+
+`launcher-cli` 的 `java install --json`、`server update --json`、`loader install --json` 和 `pack install/export --json` 输出：
 
 ```json
 {
-  "schemaVersion": 1,
-  "id": "friends-server",
-  "name": "Friends Server",
-  "version": "1.0.0",
-  "minecraft": "1.21.1",
-  "loader": { "type": "fabric", "version": "0.15.11" },
-  "server": {
-    "name": "Friends Server",
-    "address": "play.example.com",
-    "port": 25565,
-    "autoConnect": true
-  },
-  "packSource": {
-    "manifestUrl": "https://example.com/packs/friends-server/server-pack.json"
-  },
-  "files": [
-    {
-      "path": "mods/example.jar",
-      "side": "client",
-      "size": 123456,
-      "sha256": "…",
-      "url": "https://example.com/files/example.jar"
-    }
-  ],
-  "overrides": ["config/", "defaultconfigs/", "resourcepacks/"]
+  "ok": true,
+  "task": { "id": "...", "status": "completed", "...": "..." },
+  "result": {}
 }
 ```
 
-同一个格式同时支持：
+失败时输出 `{ "ok": false, "error": { "code": "...", "message": "..." } }`，错误码来自 `TaskErrorCode`，文本模式继续写 stderr。退出码为成功 0、普通失败和用法错误 1、协作取消 130；尚未进一步细分用法错误和运行时错误。
 
-- 标准包：文件来自 `url`
-- 完全包：文件来自 zip 内的 `Embedded`
-- 更新：按版本和哈希做差异
+## 6. InstallPlan 与任务图（已实现，部分接入）
 
-### 6.3 安装计划
+实现位置：`crates/launcher-core/src/plan.rs`。
 
-```rust
-pub struct InstallPlan {
-    pub id: String,
-    pub instance_id: String,
-    pub steps: Vec<InstallStep>,
-}
+`InstallStepKind` 当前支持：
 
-pub struct InstallStep {
-    pub id: String,
-    pub kind: InstallStepKind,
-    pub depends_on: Vec<String>,
-    pub state: StepState,
-    pub progress: f32,
-    pub attempts: u32,
-    pub error: Option<String>,
-}
+- `Detect`
+- `EnsureBase`
+- `EnsureLoader`
+- `Download`
+- `Extract`
+- `Apply`
+- `Verify`
+- `Commit`
+
+每个 `InstallStep` 具有稳定 ID、类型、依赖列表、最大重试次数、动作和进度/错误快照。`InstallPlan::validate()` 检查：
+
+- 空 ID、非法 ID 和重复 ID
+- 未知依赖
+- 自依赖
+- 依赖环
+
+`InstallPlan::run()` 会并行运行所有依赖已完成的 ready 步骤；某个步骤失败后，未执行的 pending 步骤标记为 `Skipped`，并返回 `PlanError::Execution`。每个步骤通过共享 `TaskContext` 观察取消请求。
+
+当前接入情况：
+
+- `server_sync.rs` 使用 `detect → 每文件 download → verify → commit` 的 `InstallPlan`；文件写入仍由外部的 `FileTransaction` 包裹，失败或取消会回滚整个同步。同步开始时会先执行 `FileTransaction::recover`，即使本次清单没有更新也会恢复上次中断事务。
+- 整合包安装已经有可控进度/取消入口（`install_pack_with_options_controlled`），但仍主要使用过程式流程，尚未迁移为完整 `InstallPlan`。
+- 加载器安装仍由 `loader.rs` 的具体函数完成，尚未拆成 `EnsureBase`/`EnsureLoader` 步骤；`install_loader_with_control` 已把取消令牌传入基础版本安装、安装器进程轮询和加载器运行库准备。
+
+## 7. 统一下载器（已实现，部分调用点接入）
+
+实现位置：`crates/launcher-core/src/download.rs`。
+
+`DownloadItem` 当前字段：
+
+- 安装根目录和相对目标路径
+- 资源类型：Java、加载器安装器、整合包文件、服务器文件、整合包归档、Minecraft 元数据等
+- 有序候选 `DownloadSource` 列表
+- 资源类型标记：官方、服务器、镜像、直链
+- 期望大小、SHA-256、可选 SHA-512、兼容旧上游的 SHA-1
+- 是否允许覆盖、是否标记为可执行文件
+- 重试次数、请求超时、最大字节数
+
+下载行为：
+
+- 按调用方提供的候选 URL 顺序回退；每个来源按重试次数尝试。当前没有独立的全局镜像路由策略，来源顺序由 Java、服务器同步或整合包调用方决定。
+- 4xx（除 408/429）视为永久失败，不重试；5xx、408、429 可重试。重试等待期间可取消。
+- 目标文件已存在时会先做大小与摘要校验；校验过程同样响应取消。0 字节文件可以正常下载、缓存重用并通过 SHA-256 校验。
+- 响应流式写入同目录临时文件，完成后校验大小和摘要，再用备份替换目标文件；失败/取消删除临时文件并保留旧目标。
+- 重定向按跳校验：任一跳从 `https://` 降级到 `http://`、目标带凭据或不是 HTTP(S) 都会被拒绝；默认客户端和服务器整合包下载客户端都使用该策略。
+- 返回 `DownloadReport` 或 `DownloadFailureReport`，记录每个 URL 的来源、尝试次数、耗时、字节数、失败类别和错误。
+- 取消、超时、网络、HTTP 状态、大小、哈希、I/O、安全错误都有独立分类。
+
+已接入的调用点：
+
+- `java_install.rs`：Temurin JRE 下载。
+- `server_sync.rs`：服务器清单文件下载。
+- `packs.rs`：Modrinth/CurseForge 文件下载；Modrinth 保留全部候选下载 URL。
+- `modrinth.rs`：Modrinth 模组文件下载，优先 SHA-512；候选 URL、大小、取消和逐次失败报告复用 `DownloadItem`，提交仍由 `FileTransaction` 完成。
+- `version.rs`：Minecraft 客户端 jar、资源对象、运行库、日志配置和原生库文件通过同一 `DownloadItem` 下载并校验；版本 manifest 与部分 SHA-1 侧车仍是元数据请求。
+- `loader.rs`：NeoForge/Forge 安装器和 Fabric/Quilt 运行库 artifact 使用统一 `DownloadItem`；加载器 SHA-256 侧车查询仍是独立 HTTP 请求，Forge 安装器不再回退 SHA-1。
+- `src-tauri/src/pack_portal.rs`：服务器整合包归档下载使用统一下载器；整合包目录 JSON 请求仍是独立 HTTP 请求。
+
+尚未接入统一下载器的调用点：
+
+- `version.rs`：版本 manifest、加载器/资源元数据和 `fetch_maven_sha1` 等少量侧车请求仍使用 `http.rs` helper；`install_version_with_control`/`prepare_local_version_with_control` 已支持阶段级取消。
+- `loader.rs`：`fetch_sha256` 和部分元数据请求仍使用独立 HTTP helper；Forge/NeoForge 安装器强制 SHA-256，安装器子进程轮询支持取消并终止子进程。
+- `src-tauri/src/pack_portal.rs`：服务器整合包目录请求仍使用 `reqwest::blocking::Client`，不是 `DownloadItem`。
+- `server_account.rs`：账户皮肤下载仍是独立小型内存下载。
+
+这些调用点必须逐步迁移，不能声称“所有下载已统一”。
+
+## 8. 完整性与文件事务
+
+### 8.1 当前安全能力
+
+- 路径防护：`crates/launcher-core/src/paths.rs::safe_destination` 拒绝绝对路径、`..`、Windows 盘符/UNC 片段、符号链接/Windows reparse point 父级和目录目标；`safe_absolute_directory` 用于实例、natives 和受控绝对目录，逐级拒绝符号链接与 Junction；`transaction.rs` 对事务目标再次限制在根目录内并拒绝符号链接/reparse point 父级。
+- 保留路径：`paths::is_reserved_instance_path` 禁止远程清单、整合包文件和 overrides 覆盖 `versions`、`libraries`、`assets`、`.mossbridge`、`.mossbridge-tx`、运行时目录、日志、存档和启动器账户文件。完整实例 ZIP 中这类条目会被跳过，远程文件清单中出现则直接拒绝安装。
+- ZIP 处理：`packs.rs` 对条目路径、重复/大小写冲突、符号链接、Windows 保留设备名、解压大小/条目数量进行校验；不执行包内程序。
+- 摘要：服务器清单和服务器文件使用 SHA-256；CurseForge 的部分上游身份使用 SHA-1 仅用于兼容上游元数据，不能替代服务器 SHA-256 校验。
+- 事务：`FileTransaction` 在根目录下通过 `safe_directory` 创建 `.mossbridge-tx/<label>-<pid>-<nanos>`，先持久化 journal 与备份状态，再备份已有目标，成功 commit 清理，失败/Drop 逆序回滚；`.mossbridge-tx`、目标父链或备份目录为符号链接时 fail-closed。同一根目录通过 `.mossbridge-tx/root.lock` 的跨进程文件锁串行化事务；`FileTransaction::new` 会先自动恢复遗留事务，再创建新事务。
+- 恢复：整合包安装、加载器安装、服务器同步和实例加载都会调用 `FileTransaction::recover`；服务器同步的空更新路径也会先恢复。实例加载会对每个实例根尝试恢复，失败只记录警告，后续写入仍会在 `FileTransaction::new` 处 fail-closed。Java 安装使用 staging/backup，不具备同等的启动时恢复入口。
+
+### 8.2 完整性缓存（已实现）
+
+实现位置：`crates/launcher-core/src/integrity.rs`，缓存文件为实例根下的 `.mossbridge/integrity-cache.json`。
+
+- `IntegrityRecord` 保存相对路径、文件大小、修改时间、Windows 创建时间标识、SHA-256 和更新时间。
+- 检查分为存在、大小、缓存摘要命中、重新计算 SHA-256 四级；`IntegrityMode::RequireRehash` 会跳过缓存并强制重算。
+- 服务器同步的“检查”和“应用”路径都使用 `IntegrityMode::RequireRehash`，对每个文件重新计算 SHA-256；缓存不能替代服务器安全校验，也不能作为启动门禁的唯一依据。
+- 缓存写入使用同目录临时文件、`sync_all` 和 rename；JSON 损坏或 schema 不匹配时丢弃并重建。
+- 路径必须是通过校验的相对路径；父级符号链接、绝对路径、盘符和 `..` 都会被拒绝。
+- 文件删除、截断、大小变化、同大小内容变化和替换都会使记录失效或重新计算。缓存只保存摘要，不改变 `FileTransaction` 的回滚语义。
+- 当前已接入服务器同步的本地检查和成功应用后的记录更新；整合包已有文件比较和 Minecraft 原版安装尚未接入该缓存。
+
+### 8.3 已存在的边界和未完成项
+
+- `FileTransaction` 现在先持久化 journal 条目，再移动/复制备份，并在备份失败时撤销该条目。如果进程在“journal 已写入、备份尚未创建”时崩溃，恢复会跳过缺失的备份，保留原目标文件；如果崩溃发生在 journal 替换窗口，恢复会读取已写入的 `journal.json.tmp-*`。日志中的目标和备份路径会重新校验，越界路径、符号链接和非法备份名会被拒绝。
+- 回滚在恢复每个目标前先把对应 journal 条目的 `restore_started` 持久化；崩溃在“备份已移回目标、事务日志尚未清理”窗口时，下一次恢复可以幂等完成，不会因为目标已存在而误判为损坏。缺失备份且没有恢复标记的条目仍然 fail-closed。
+- 同一事务根由 `.mossbridge-tx/root.lock` 跨进程排他锁保护；第二个并发事务会失败，不会覆盖活动事务。`commit()` 会先写入 `committed` 标记再清理事务目录。如果清理阶段崩溃或被文件锁阻断，恢复只会尝试删除该已提交事务，不会把已经成功应用的文件回滚；删除失败会保留目录并在下次恢复重试，不再阻塞同一实例的新事务。提交标记写入失败时事务仍按未提交处理并回滚。
+- 保留式备份先复制到临时文件、对该临时文件 `sync_all()`，再重命名，避免半份备份被当成有效回滚数据。
+- `FileTransaction::recover` 采用 fail-closed：日志不可解析、只有备份但没有日志，或回滚失败时返回错误并保留事务目录，调用方必须中止本次安装/同步，而不是继续覆盖未知状态。
+- 服务器同步在写入前会重新计算每个文件的 SHA-256，不依赖大小或缓存。
+- 完整性缓存已实现四级检查并接入服务器同步；整合包已有文件比较和 Minecraft 原版安装尚未接入缓存。
+- 整合包导出已使用同目录临时文件 + `<目标>.previous` 备份替换，并在下次导出开始时恢复遗留备份；Java staging 和服务器同步单文件替换的崩溃恢复窗口仍未完全统一。
+
+### 8.4 文件所有权与增量更新（已实现）
+
+实现位置：`crates/launcher-core/src/ownership.rs`；版本化 sidecar 为游戏根下的 `.mossbridge/managed-files.json`。
+
+- `ManagedFileRecord` 保存相对路径、来源、所有者、期望 SHA-256、上次应用 SHA-256、更新时间和保护策略。sidecar 写入使用临时文件、`sync_all`、rename，并在 `FileTransaction` 内通过 `persist_in_transaction` 与数据文件一起提交或回滚。
+- `build_update_plan` 分类新增、内容变化、删除、用户修改、额外文件和冲突。规划阶段只读取文件，不创建目录；路径必须通过保留路径和根目录校验，父级符号链接/reparse point 会被拒绝。
+- 默认保护 `config`、`defaultconfigs`、`resourcepacks`、`screenshots`、`logs`、`saves`；受保护目录中的现有文件不会被静默覆盖或删除，保护前缀可由 `UpdateOptions` 配置。
+- 只有启动器记录为当前所有者、且当前内容仍等于 `applied_sha256` 的文件才会自动删除。用户修改过的文件、其他所有者的文件和未知额外文件都会保留。
+- 若路径已由其他所有者记录管理，新来源得到 `Conflict`，不会覆盖文件，也不会转移记录。未拥有但与期望内容完全相同的文件只标记为 `Unchanged`，不会被写入 ownership 记录，因此后续清单删除不会删除用户文件。
+- 没有 ownership 记录的旧实例是保守模式：已存在的同名文件被视为冲突并保留，不会被自动收养或删除；新文件安装后再建立记录。
+- 整合包安装（Modrinth/CurseForge/完整 ZIP）和服务器同步共用同一更新计划与 sidecar。服务器同步的检查/应用仍强制重算服务器清单要求的 SHA-256，不信任缓存或大小。
+- 整合包所有者标识使用稳定来源：Modrinth 使用 project ID，CurseForge 使用排序去重后的 project ID 集合（空集合回退到规范化 ZIP 内容摘要），完整 ZIP 使用规范化包内容 SHA-256；服务器自定义包使用 `pack:source:<规范化服务器 CLI 地址>:<server-pack-id>`，因此同一文件名来自不同服务器站点不会共享 owner。显示名称只用于界面和诊断，不参与所有者身份。旧 sidecar 的 `pack:<display name>` 会单向迁移到 `pack:legacy:<token>`，无法确认来源时保留并保护文件；同一显示名、不同来源 ID 的包不会互相覆盖。
+
+## 9. 整合包、加载器和启动
+
+### 9.1 整合包
+
+`packs.rs` 当前支持：
+
+- Modrinth `.mrpack`：读取 `modrinth.index.json`，解析版本、加载器、文件哈希、候选下载 URL、`env` 和 `overrides`。
+- CurseForge：解析 `manifest.json`，安装时通过官方批量 API 解析 `projectID/fileID`，校验项目类型、文件身份、大小、SHA-1 和下载 URL。
+- MultiMC/Prism：读取 `mmc-pack.json` 和 `instance.cfg`，当前只识别，不执行配置中的命令字段。
+- 完整实例 ZIP：识别 `minecraft/`、`.minecraft/` 或单层根；跳过运行库、资源、日志、存档和个人设置；未知版本或加载器时阻止安装。
+
+安装入口会调用 `FileTransaction::recover` 并使用事务。整合包内容不会执行程序；下载文件通过统一下载器或现有的受控 HTTP helper 获取。
+
+原生 `server-pack.json` 不是当前实现格式。当前服务器发布使用 `mossbridge-protocol::ServerManifest` 输出 `manifest.json`；整合包侧使用 `.mrpack` + `overrides/.mossbridge/server.json`。架构旧稿中的 `server-pack.json` 属于未实现设计。
+
+### 9.2 加载器
+
+`loader.rs` 当前使用具体函数：
+
+- Vanilla：Mojang version JSON、client jar、libraries、assets、arguments。
+- Fabric/Quilt：官方 meta profile，再复用本地版本准备。
+- NeoForge/Forge：官方 installer 的 headless `--installClient`；安装器必须取得并校验 SHA-256，获取失败时不回退到 SHA-1。版本目录和 `launcher_profiles.json` 纳入事务。
+
+当前没有 `LoaderProvider` trait。规划中的 trait 必须建立在现有具体函数和 `InstalledVersion` 上，而不是虚构已存在的统一接口。
+
+### 9.3 启动
+
+`launch.rs` 的 `PreparedLaunch` 包含 Java、JVM 参数、主类和游戏参数，`launch()` 负责创建进程。它不等于旧架构文档中的完整 `LaunchPlan`（后者还计划显式包含 classpath、natives、assets 和环境）；当前启动通过现有版本对象和路径解析完成。
+
+Tauri 启动前会验证服务器账户/设备证明、刷新微软令牌、同步 `options.txt` 游戏偏好，并生成 `--quickPlayMultiplayer` 或服务器参数。`BusyGuard` 会随 `Child` 移入进程等待线程，游戏退出后才释放 busy；随后发送带 `pid` 和 `startedAt` 的 `launcher://exited`。
+
+### 9.4 版本目录、模组与 Modrinth
+
+创建普通实例时，`CreateInstanceDialog.tsx` 通过 Tauri 命令读取真实目录，而不是使用硬编码版本列表：
+
+- `list_minecraft_versions` 调用 `version_catalog.rs` 读取/刷新 Mojang `version_manifest_v2.json`；缓存位于数据根下的 `catalog-cache/`，写入使用临时文件、`sync_all` 和原子替换。网络失败时可以返回过期缓存并标记 `stale`；损坏缓存会被丢弃重建。
+- `list_loader_versions` 调用 `loader_catalog.rs` 获取与所选 Minecraft 版本兼容的 Fabric、Quilt、Forge、NeoForge 版本；界面默认优先稳定/推荐版本，同时允许手动选择其他兼容版本。Vanilla 不需要加载器版本。
+- `get_minecraft_version_java_major` 读取对应版本 JSON 的 `javaVersion.majorVersion`，只用于界面提示和兼容性检查，不伪造未知 Java 要求。
+- 创建成功后 `create_game_instance` 立即在后台任务中调用现有 `install_version_with_control` 或 `install_loader_with_control`，不是只写一条实例记录。
+
+本地模组管理由 `mods.rs` 和 `InstanceModsDialog.tsx` 提供：
+
+- 扫描实例自己的 `mods/` 目录，只读取 `fabric.mod.json`、`quilt.mod.json`、`META-INF/mods.toml`、`META-INF/neoforge.mods.toml`；解析失败时保留文件名回退，不执行 JAR。
+- 启用/禁用通过 `.jar.disabled` / `.disabled` 安全重命名；删除和添加受相对路径、符号链接/reparse point、大小上限及 ownership 记录约束。
+- 所有操作都使用 `instanceId` 定位实例目录，不依赖“当前激活实例”的隐式状态。
+
+Modrinth 浏览和安装由 `modrinth.rs` 与 `src-tauri/src/library.rs` 提供：
+
+- 搜索固定 `project_type:mod`，并附加所选 Minecraft 版本、加载器和客户端适用性 facet；分页和排序参数经过长度/范围校验。
+- 安装前从具体版本元数据重新验证游戏版本、加载器和版本类型，不直接使用项目全局最新版本。Release 默认允许，Beta/Alpha 需要用户显式选择。
+- 依赖解析支持 required 递归、精确版本、optional/embedded 报告、incompatible 阻断、去重和环检测；缺依赖或冲突时生成阻断计划。
+- 下载优先使用 Modrinth 返回的 SHA-512，兼容 SHA-1，但写入 ownership 时统一记录 SHA-256；下载先进入实例内 staging，再通过 `FileTransaction` 提交。失败或取消不会留下半安装目标，也不会改写 ownership。
+- Modrinth owner 使用 `modrinth:<project_id>`，来源使用 `modrinth:<version_id>`；显示名称不参与文件所有权身份。
+
+当前仍未实现“已有实例切换 Minecraft 版本/加载器”的专门界面、Modrinth 已安装模组的自动更新检查，以及“打开模组所在目录”的系统集成入口；这些不应被描述为已完成。
+
+## 10. 实例与持久化状态
+
+### 10.1 当前实例模型
+
+实例管理器仍在 Tauri 层：`src-tauri/src/instances.rs`。
+
+- 索引文件：数据根目录父级的 `instances.json`。
+- 每实例 manifest：实例目录内 `.mossbridge/instance.json`，schema 版本为 1；`crates/launcher-core/src/instance.rs` 负责读写和字段校验。
+- 默认实例 ID：`default`；默认实例的游戏根是 `%APPDATA%\Mossbridge\minecraft`，其 manifest 标记为 `shared`，不会再被显示成 Modded。
+- 新实例目录：`%APPDATA%\Mossbridge\instances\<instance-id>`。Modded 实例在这里保存游戏数据，运行时缓存仍共享 `versions`、`libraries`、`assets`；Full 实例在这里保存游戏数据和 `.runtime` 下的运行时缓存；Shared 实例只在这里保存实例 metadata，游戏根使用共享安装根。
+- 索引职责：只保存稳定实例 ID、显示名、服务器地址、自动加入、版本/加载器镜像字段和可选目录项；索引不是设置的全部来源。
+- manifest 职责：保存实例 ID、名称、Minecraft 版本、加载器、服务器、自动加入、账户引用、Java、内存、JVM 参数、游戏参数、隔离模式、受管理文件版本和创建/更新时间。索引与 manifest 同时存在时，加载阶段以 manifest 为非运行期设置的权威来源，并把可镜像字段写回索引。
+- 当前操作：列出、切换、创建、重命名、复制、删除、更新运行时元数据、按实例 ID 更新服务器地址和自动直连。`rename_instance`、`copy_instance`、`delete_instance` 已注册为 Tauri 命令，实例列表已提供重命名、复制、删除对话框，并展示目标游戏根、运行时根和隔离模式；复制会生成新实例 ID，Shared 复制只复制实例 metadata，不复制共享游戏根。
+- 服务器地址和自动加入是两个独立操作：空地址会把 `autoJoin` 关闭；保留非空服务器地址时可以单独切换自动加入。前端创建向导、服务器设置页和 `InstancesPage` 都通过实例 ID 更新指定实例，不把“正在浏览的实例”误当成启动目标。
+- 新建实例向导提供“下载游戏 / 导入整合包 / 从服务器获取”三种来源。下载游戏使用真实 Mojang/加载器目录，默认创建无服务器绑定、标准隔离实例；整合包内置服务器地址会预填，但可显式清空拒绝绑定；`autoJoin` 由复选框单独控制。
+- 常规实例和服务器实例共用同一模型；服务器地址只是实例清单中的一个字段，不引入第二套实例类型。
+
+`instances.json` 和 manifest 写入都使用临时文件 + `sync_all` + 重命名；索引失败路径会恢复内存中的旧记录/active ID。索引损坏时先备份为 `instances.json.corrupt-*`，再扫描 `instances/` 下合法的实例目录恢复记录。扫描只接受直接子目录，跳过符号链接/reparse point；每个目录优先使用经过校验的 manifest ID 和设置，没有可读 manifest 时才退回目录名。恢复后会重新校验目录唯一性，旧版本可能留下的“两个 ID 指向同一目录”别名会被确定性移除，避免删除任一记录时误删另一个实例的数据。
+
+manifest 损坏时会尝试保留为 `.mossbridge/instance.json.corrupt-*` 并根据索引重建；如果备份操作失败，加载器不会覆盖原 manifest，而是保留原文件、记录可诊断错误并从索引读取运行期设置。manifest ID 与目录/索引不一致时同样先备份。若 manifest 的 `schemaVersion` 不是当前支持的 1，加载器不会把它当成损坏文件覆盖，而是保留原文件、记录可诊断错误并从索引读取运行期设置。实例加载会对每个实例根执行 `FileTransaction::recover`；恢复失败的实例记入本次加载的失败集合，启动/准备运行前还会再次对实例根执行 `recover` 并 fail closed，避免在部分应用的文件上启动游戏。加载时无法自动恢复的 pending 整合包、事务或目录清理问题通过 `InstanceList.recoveryIssues` 返回实例 ID、目录和错误详情，`InstancesPage` 会显示这些诊断；单个实例的 manifest 重建错误通过 `manifestError` 保留并展示。
+
+外部重命名实例目录后，加载器根据目录内 manifest ID 找到唯一候选并更新索引的目录项；旧路径若残留空目录或不可读 manifest，不再阻止该恢复。外部创建、没有索引记录的目录不会在正常加载时被接管；只有索引损坏的恢复路径才会扫描 manifest，且不会接管 reparse point、重复 ID 或已被其他记录占用的目录。
+
+隔离模式当前通过游戏根选择实现：
+
+- `shared`：实例元数据保存在 `instances/<id>`，游戏根为共享安装根；不要与默认实例同时写入同一套 mods/config。
+- `modded`：实例目录作为独立游戏根，`versions`、`libraries`、`assets` 仍共享。
+- `full`：独立游戏根为实例目录，运行时根为实例目录下的 `.runtime`；`versions`、`libraries`、`assets` 和实例运行时事务都使用该私有根。已有 Full 实例首次升级后使用空 `.runtime`，需要重新下载运行时资源，不会自动接管共享缓存。
+
+整合包门户创建实例时写入实例目录内的 `.mossbridge/pack-install.pending`。安装成功时，`.mossbridge/pack-install.complete` 由安装事务的 commit hook 在 `commit()` 前写入，因此它会和安装文件一起提交或回滚。启动加载实例索引时扫描 pending 标记：只有 pending、没有 complete 的实例视为中断安装；先对实例根执行 `FileTransaction::recover`，恢复失败时只把实例从索引隐藏并保留目录，恢复成功时先移除索引记录并原子 `persist()`，之后才把目录 rename 到 `.mossbridge-trash-*` 并删除；后续启动继续清理遗留目录。pending 与 complete 同时存在时，complete 是成功权威标记：先移除 pending，只有 pending 移除成功后才移除 complete；若 pending 移除失败则保留 complete，避免下次启动把已提交实例当成 pending 删除。若该实例的事务恢复失败，即使两个标记都存在也不会提升为成功实例，而是从索引隐藏并保留目录。安装成功后的完成标记清理失败会回滚新建实例并返回错误，而不是报告一个可能在下次启动消失的成功。共享实例与默认实例共用游戏根，而 pending/complete 标记属于实例私有状态，因此共享实例被明确拒绝启动 pending 整合包安装。Tauri 的服务器同步写入口也会拒绝 Shared 实例（以及游戏根等于安装根的实例），并提示改用 modded/full；只读同步检查仍会报告它检查的是共享根。CLI 的 `server update` 直接接受显式 `--root`，在写入前打印目标根和更新计划。
+
+用户删除实例时，索引移除和待删除目录会先原子写入 `pendingDeletions` tombstone，再尝试 quarantining/删除目录。目录被文件锁或 reparse point 阻止时，实例不会再出现在列表中，tombstone 会在后续启动重试；删除 reparse point 本身会被拒绝，不会跟随到外部目标。
+
+### 10.2 其他状态
+
+- 前端设置：`src/lib/settings.ts` 使用浏览器 `localStorage`，不是 `config.json`。
+- 微软账户：`auth.rs` 使用系统 keyring 保存 refresh token 和公开档案；不写普通 JSON。
+- 私服账户：`server-accounts.json` 保存元的账户记录；设备令牌/CLI 访问密钥使用系统 keyring。
+- Java：受管运行时位于数据根父级的 `java/runtime/temurin-21`（当前流程），不在游戏目录内。
+- 任务：仅内存；没有持久队列或重启恢复。
+
+### 10.3 迁移和外部目录改名
+
+默认数据根支持从旧 `%APPDATA%\MCLauncher` 迁移到 `%APPDATA%\Mossbridge`，并且不会覆盖已存在的新目录。目标父目录不存在时会优先整体重命名旧父目录，因此默认游戏根、`instances.json`、`instances/`、受管 Java、`server-accounts.json` 和 `launch-session.json` 会一起迁移；目标父目录已存在时只迁移缺失条目，默认游戏目录迁移失败则继续使用旧游戏根。
+
+实例目录被外部改名后，管理器会读取改名目录内经过校验的 manifest ID，并在唯一匹配时更新索引目录项；不会把任意未索引目录当成实例接管。索引损坏时的恢复只使用直接子目录、合法 manifest 和非 reparse point 路径。
+
+## 11. 账户、服务器接入和 CLI
+
+- 微软账户：设备码登录、Xbox Live/XSTS、Minecraft Services；令牌保存在 Windows keyring。
+- 私服账户：`offline`、`managed`、`mixed` 模式；稳定账户 UUID、设备令牌、换绑码、PNG 皮肤；`managed` 模式要求 CLI 访问密钥。
+- 启动证明：设备令牌通过域分离派生 UUID v8 形式的证明，放入 `auth_uuid`；不把原始设备令牌放入命令行或 Java 环境。
+- 服务器同步：优先发现服务器端 `manifest.json`，校验服务器地址、保留路径、大小、SHA-256 和下载 URL，再使用事务写入。远程清单本身及其声明的每个文件下载 URL 都只允许 HTTPS，回环地址允许 HTTP 作为本地测试例外；当前清单没有发布者签名，后续应绑定服务器公钥并对清单做 Ed25519/minisign 验证。
+- `tools/server-cli`：负责服务器侧清单生成、静态 HTTP 发布、账户存储/验证；不复制客户端启动或安装逻辑。
+- `tools/launcher-cli`：可独立执行认证、Java、安装、加载器、启动、包检查/安装/导出和服务器同步；已有测试覆盖参数解析、加载器别名和 JSON 错误分类。
+
+## 12. Tauri 事件和前端状态模型
+
+当前事件：
+
+- `launcher://stage`：`{ stage, message, level, taskId? }`，兼容旧 UI；阶段字符串仍由后端生成。
+- `launcher://task`：完整任务快照，供新 UI/CLI 查询模型使用。
+- `launcher://java-install`：Java 下载进度和完成消息，含可选任务 ID。
+- `launcher://exited`：`{ pid, startedAt, code, success }`。`startedAt` 与启动响应和活动启动会话使用同一毫秒时间戳；前端只在 `pid + startedAt` 与当前启动匹配时清理运行状态，避免 PID 复用或迟到事件清掉无关 busy。事件没有 TaskId。
+- `launcher://auth-device-code`、`launcher://account-changed`：认证交互和账户变化。
+
+前端当前主要使用 `useLauncherState.ts` 内的 React `useState` 管理 settings、busy、phase、实例、同步和账户；没有引入 Zustand、TanStack Query 或 SQLite。`ready` 阶段会回到 `idle`，同步的 `finally` 与导出的 `ready`/`error` 终态事件都会清理阶段；启动响应不会覆盖已经到达的 `running` 或 `exited` 阶段。后端把活动启动会话写入数据根父级的 `launch-session.json`：主文件写入采用临时文件 + `launch-session.json.previous` 备份，主文件缺失或损坏时会回退读取并校验 previous，恢复后重建主文件；启动器重启后用 Windows `GetProcessTimes` 校验 PID 和进程创建时间，要求创建时间存在且匹配，仅恢复仍存活的会话；恢复 live session 时会同步重建 busy，并启动周期进程监控。正常退出路径先 emit `launcher://exited`，再清理 session 和 busy，避免前端轮询先看到 null 而丢失退出事件。前端用 `pid + startedAt` 关联启动响应、活动状态和退出事件，并保留一个有界的已退出启动集合来吸收快速退出与迟到事件；这不等同于持久化 launch ID，跨进程事件协议仍未携带 TaskId。`src/api.ts` 订阅新旧事件并暴露 `listTasks/getTask/cancelTask`；前端会恢复 Java 安装、服务器同步、整合包安装和客户端准备的活动任务，并在活动任务期间定期与任务表对账，防止终态事件丢失后永久卡在 busy。启动和部分实例操作仍以 busy/phase 为主，迁移到“任务表为唯一事实来源”尚未完成。
+
+## 13. 安全边界
+
+- 不把 SHA-256 换成 SHA-1；SHA-1 只作为 Mojang/CurseForge 旧上游元数据的兼容校验。
+- 不执行整合包、服务器包或远程包内携带的程序。
+- Forge/NeoForge 是单独的受控官方安装器流程，不属于“执行包内程序”。
+- 安装/下载目标必须限制在明确的游戏根或实例根内；事务目标和 ZIP 条目也做独立校验。
+- 符号链接、路径穿越、Windows 保留名、大小写重复和目录/文件冲突均被拒绝。
+- 下载候选源不能绕过期望 SHA-256；摘要失败不会替换目标文件。
+- 服务器账户/设备令牌、更新签名私钥和发布 token 不写入仓库；CI 使用 GitHub Actions secrets。
+- CSP 和 Tauri 命令白名单继续由 `src-tauri/tauri.conf.json`、capabilities 和显式 command 注册维护。
+
+## 14. CI 与发布校验
+
+根目录工作流：`.github/workflows/ci.yml`。
+
+固定版本：
+
+- Rust：`1.94.0`（锁定依赖中 `tauri-plugin-dialog 2.9.0` 的 MSRV）
+- Node.js：`22.12.0`
+- pnpm：`11.25.0`（`package.json` 的 `packageManager`）
+- Tauri CLI：由 `pnpm-lock.yaml` 锁定为 2.13.x；工作流使用 `pnpm tauri`，不安装额外的全局 CLI
+
+Windows job 执行：
+
+```powershell
+pnpm install --frozen-lockfile
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+pnpm build
+pnpm tauri build --no-bundle
+cargo build --locked --release -p launcher-cli -p mossbridge-server
 ```
 
-安装必须是“计划 + 执行”，而不是一个巨大的 `install_pack()` 函数。
+本地可离线执行的对应命令：
 
-### 6.4 启动计划
-
-```rust
-pub struct LaunchPlan {
-    pub java_path: PathBuf,
-    pub main_class: String,
-    pub classpath: Vec<PathBuf>,
-    pub jvm_args: Vec<String>,
-    pub game_args: Vec<String>,
-    pub natives_dir: PathBuf,
-    pub assets_dir: PathBuf,
-    pub working_dir: PathBuf,
-    pub env: Vec<(String, String)>,
-}
+```powershell
+cargo fmt --all -- --check
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
+pnpm install --frozen-lockfile --offline
+pnpm build
 ```
 
-启动引擎只消费 `LaunchPlan`。Forge、NeoForge、Fabric 的差异必须在生成 `LaunchPlan` 之前解决。
+`cargo test --workspace --offline` 和 `pnpm install --offline` 依赖本机已有的 Cargo/pnpm 缓存；CI 首次运行需要联网下载依赖。`pnpm tauri build` 还需要 WebView2、MSVC/Windows SDK 和 NSIS。
 
-### 6.5 实例清单
+`windows` job 只有 `contents: read`，执行 fmt、测试、Clippy、前端构建、Tauri unsigned smoke build 和未签名安装包/CLI 构建。`sign-release` 只在 `v*` tag 运行，绑定受保护的 `release` GitHub Environment，只有该 job 的签名步骤读取 `TAURI_SIGNING_PRIVATE_KEY` 和可选密码。它使用 Tauri CLI 2.13.0 的 `tauri signer sign --app-version` 生成 `.sig`，再把 Tauri 的 base64 包装解码为 minisign 文件，用 `src-tauri/tauri.conf.json` 中的公钥执行 `minisign -V` 校验；签名失败、版本绑定不匹配或安装包不匹配都会阻止后续产物生成。`latest.json` 在签名校验后生成，并校验 `version`、`windows-x86_64`、Release URL 和 `.sig` 内容；`SHA256SUMS.txt` 最后生成且不包含自身。`publish` job 只在 tag 运行，权限仅为 `contents: write`，下载已上传的 signed artifact 并再次校验 SHA-256 和 `latest.json` 后创建 GitHub Release。普通 push、PR 和无 tag 的 `workflow_dispatch` 不读取签名 secrets、不运行 sign/publish job，只上传 unsigned Actions artifact。tag 还必须指向 `origin/main` 的祖先提交。根 `windows` job 的 checkout 为执行 `git fetch origin main` 保留只读 checkout 凭据；`server-bridge`、`sign-release` 和需要 checkout 的其他发布相关 job 使用 `persist-credentials: false`。外部 action 固定到不可变 commit SHA。`plugins.updater.requireSignedVersion` 已启用，更新器会拒绝没有绑定版本的签名或版本与清单不一致的更新。
 
-SQLite 是权威状态，`instance.json` 是可携带快照；两者冲突时以 SQLite 为准。
+当前发布流程仍未配置 Windows Authenticode 代码签名；updater minisign 签名不能替代 Authenticode。发布环境审批、分支/tag 保护和 Environment secrets 需要在 GitHub 仓库设置中按 `docs/release.md` 配置，工作流本身无法证明这些外部保护已经启用。
 
-```rust
-pub struct InstanceManifest {
-    pub schema_version: u32,
-    pub id: String,
-    pub name: String,
-    pub game_version: String,
-    pub loader: Option<LoaderRef>,
-    pub java: JavaConfig,
-    pub memory_mb: u32,
-    pub game_dir: PathBuf,
-    pub pack: Option<PackRef>,
-    pub managed_files: Vec<ManagedFile>,
-    pub created_at: String,
-    pub updated_at: String,
-}
+工作流已用 `actionlint` 验证 YAML/表达式可解析。`server-bridge` 的 `gradlew` 在仓库中以非可执行位保存，因此 root CI 使用 `bash gradlew`，避免依赖文件的 Unix 可执行位。
 
-pub enum FileOwner {
-    Pack,
-    Launcher,
-    User,
-}
+发布产物：
 
-pub struct ManagedFile {
-    pub path: String,
-    pub sha256: String,
-    pub size: u64,
-    pub side: FileSide,
-    pub owner: FileOwner,
-    pub last_written_sha256: String,
-}
-```
+- `Mossbridge_<version>_x64-setup.exe`
+- `Mossbridge_<version>_x64-setup.exe.sig`
+- `launcher-cli.exe`
+- `mossbridge-server.exe`
+- `latest.json`（仅 tag 构建）
+- `SHA256SUMS.txt`
 
-## 7. 包体识别
-
-### 7.1 原则
-
-- 不信任扩展名，`.zip` 可能是任何东西。
-- 先读 zip 中央目录，不先全量解压。
-- 如果所有文件都在单一顶层目录下，先剥掉这一层。
-- 识别结果必须带置信度、证据和缺失字段。
-- 置信度不足或元数据冲突时，必须让用户选择，不能静默猜。
-- 识别阶段不执行任何程序，不运行 installer。
-- Windows 大小写不敏感，必须检测大小写冲突路径。
-
-### 7.2 识别矩阵
-
-| 包体 | 关键标记 | 自动得到版本/加载器 | 处理方式 |
-|---|---|---|---|
-| 原生包 | `server-pack.json` | 是 | 按清单安装 |
-| Modrinth | `modrinth.index.json` + `overrides/` | 是（`dependencies`） | 下载 files + 解压 overrides |
-| CurseForge | `manifest.json` + `overrides/` | 是（`minecraft` / `modLoaders`） | 解析 project/file ID；可能需要 API key 或手动下载 |
-| MultiMC/Prism | `mmc-pack.json` + `instance.cfg` | 是（components） | 解析组件、安装 loader、导入 `minecraft/` |
-| Packwiz | `pack.toml` + `index.toml` | 是 | V1 可延后，通过 Reader 扩展 |
-| 完全 zip | `mods/`、`config/`、`options.txt`、`versions/` 等 | 不一定 | 识别布局；缺元数据让用户选 |
-| 未知散包 | 只有 `mods/` 或 `config/` | 否 | 用户选版本/加载器，作为 overlay 导入 |
-
-V1 实现优先级：原生包、Modrinth、CurseForge、完全 zip。
-MultiMC/Prism 先做识别和友好提示，Reader 可以在后续版本补齐；Packwiz 延后。
-
-### 7.3 完全 zip 的三种子类型
-
-1. **Overlay 包**：只有 `mods/`、`config/`、`resourcepacks/`，需要先安装原版 + 加载器。
-2. **完整实例包**：有 `mmc-pack.json`、`instance.cfg` 或类似实例配置，带 `minecraft/` 目录；仍依赖共享的 libraries/assets。
-3. **完整游戏目录**：包含 `versions/`、`libraries/`、`assets/`，体量很大，基本可以独立启动。
-
-处理规则：
-
-- 完整游戏目录导入为独立实例目录，不合并进全局 `.minecraft`。
-- 默认跳过 `logs/`、`crash-reports/`、`screenshots/`。
-- `saves/`、`options.txt`、`servers.dat` 是否导入由用户选择，默认不导入。
-- 导入后生成原生 `server-pack.json` 或 `managed-files.json`，否则后续无法做增量更新和修复。
-- 任意完全 zip 更适合“导入一次”，不应直接作为长期更新源；长期更新使用原生清单。
-
-### 7.4 元数据推断
-
-完全 zip 可能没有清单，可以从以下位置推断：
-
-- `mmc-pack.json` / `instance.cfg`
-- `versions/*/*.json`
-- `logs/latest.log`
-- `mods` 内的 `fabric.mod.json`、`META-INF/mods.toml`、`META-INF/neoforge.mods.toml`
-- `manifest.json` / `modrinth.index.json`
-
-推断失败时，让用户选择游戏版本和加载器。**宁可多问一句，不要装错。**
-
-S3 实现状态（2026-12-09）：
-
-- 已实现 Modrinth、CurseForge、MultiMC/Prism、完整实例 ZIP 四类识别。
-- CurseForge 解析 `manifest.json` 后，安装阶段通过官方批量 API 解析 `projectID/fileID`，校验项目类型、文件身份、大小、SHA-1 和下载 URL；需要运行时配置个人 API key。
-- MultiMC/Prism 解析 `mmc-pack.json` 与 `instance.cfg`，只读取 `name`，绝不执行 `instance.cfg` 中的任何命令字段。
-- 完整 ZIP 支持无包装、单层目录、`.minecraft/`、`minecraft/`；只接受唯一最佳游戏根，多个同分候选直接拒绝。
-- 识别到 `server.properties` + `eula.txt` 或 `world/` 时拒绝为客户端整合包。
-- 安装流水线支持 Modrinth、CurseForge 和元数据完整的完整实例 ZIP；MultiMC/Prism 仍只识别。完整 ZIP 缺少 Minecraft 版本，或包含 `mods/` 但无法识别加载器时，后端会在写入前拒绝。
-
-## 8. 安装流水线
-
-### 8.1 状态机
+`SHA256SUMS.txt` 使用 ASCII、每行 `<64位小写SHA-256>  <文件名>`（两个空格），例如：
 
 ```text
-Created
-  → Detecting
-  → NeedsUserInput（可选）
-  → Planned
-  → EnsuringBase
-  → EnsuringLoader
-  → Downloading
-  → Extracting
-  → Applying
-  → Verifying
-  → Completed
-
-任意阶段 → Failed / Cancelled / RolledBack
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Mossbridge_0.1.3_x64-setup.exe
 ```
 
-每次状态变化写入 SQLite，进程重启后从最后一个已完成步骤继续。
-
-### 8.2 步骤
-
-1. **Detect**：识别包体，生成 `PackDescriptor`
-2. **Plan**：把描述转换成 `InstallPlan`
-3. **EnsureBase**：确保原版版本、libraries、assets
-4. **EnsureLoader**：安装加载器，合并 version JSON
-5. **Download**：下载远程文件，校验大小和 SHA-256
-6. **Extract**：安全解压 overrides/embedded 文件
-7. **Apply**：写入实例目录，遵守文件所有权
-8. **Verify**：复验 managed files，生成实例清单
-9. **Finalize**：标记实例可用，清理 staging
-
-### 8.3 事务与回滚
-
-- 每个实例的写入使用 `.mossbridge-tx` 事务工作区；日志记录目标相对路径、是否存在和备份位置。
-- 覆盖型写入在安装前把原文件移入 backup；新文件失败时删除。
-- `launcher_profiles.json` 这类需要 installer 原地修改的文件使用保留式备份：先复制备份，文件留在原位，失败时用备份恢复。
-- 成功提交后清理事务目录；失败或进程中断时按日志逆序恢复。
-- 启动安装任务时先调用 `FileTransaction::recover()`，恢复上次中断的事务。
-- 每个实例一把写锁，避免并发安装/更新。
-- 下载缓存可以全局共享，但实例写入必须串行。
-
-### 8.4 文件所有权与更新
-
-每个文件标记 `Pack` / `Launcher` / `User`：
-
-- Pack 管理且当前哈希等于上次写入哈希：更新时替换或删除。
-- Pack 管理但当前哈希不同：保留用户修改，标记冲突并提示。
-- Launcher 管理：启动器自行维护，用户不可直接编辑。
-- User：存档、截图、日志、个人配置等，更新时永不覆盖。
-
-导出时默认排除 User 文件；需要包含存档/设置时，让用户明确勾选。
-
-### 8.5 网络与进度
-
-- 下载默认 HTTPS。
-- 官方源优先，镜像地址配置化；BMCLAPI 只作为可选候选，遵守其使用规则。
-- 支持重试、断点续传、镜像回退、并发上限。
-- 每个文件校验 size + SHA-256；Mojang 资源按协议校验 SHA-1。
-- 进度通过 Tauri event/channel 发到前端，前端只展示，不参与调度。
-- 取消是协作式的：在安全点停止，保留已完成步骤。
-
-## 9. 加载器与启动
-
-### 9.1 LoaderProvider
-
-```rust
-pub trait LoaderProvider {
-    fn resolve(&self, game_version: &str, loader: &LoaderRef) -> Result<ComponentManifest>;
-    fn install(&self, ctx: &InstallContext, component: &ComponentManifest) -> Result<()>;
-    fn build_launch_plan(&self, instance: &InstanceManifest) -> Result<LaunchPlan>;
-}
-```
-
-V1 实现：
-
-- Vanilla
-- Fabric
-- Quilt
-- Forge
-- NeoForge
-
-当前只验证 Minecraft `1.21.1` 的精确版本，不追求全版本矩阵。
-
-### 9.2 各加载器注意事项
-
-- **Vanilla**：Mojang version manifest、client jar、libraries、assets、natives、arguments。
-- **Fabric/Quilt**：meta JSON、profile 合并、libraries；相对简单。
-- **Forge/NeoForge**：installer、`install_profile.json`、processors、输出校验；不能当普通 zip 处理。
-
-Forge/NeoForge 的约束：
-
-- 只支持服务器实际使用的精确版本。
-- installer 在受控游戏目录运行，不提升权限。
-- 捕获 stdout/stderr，失败时保留日志。
-- 校验生成的 version JSON、加载器 client jar 和运行库下载结果。
-- 失败保留日志并明确报错；版本目录与 `launcher_profiles.json` 已纳入事务回滚，共享 libraries 作为缓存保留。
-
-S5 实现补充：NeoForge 与 Forge 通过官方 installer 的 headless `--installClient` 安装，并在下载阶段校验安装器哈希。Fabric/Quilt 获取官方 meta profile 后复用 `prepare_local_version`。启动器只合并生成后的版本 JSON，不自行复刻 installer processors。Java installer 与 Rust HTTP 客户端共享代理探测；当前 Java 侧只传代理主机和端口，不传凭据。
-
-### 9.3 启动窄腰
-
-```text
-LoaderProvider.resolve/install
-        ↓
-ComponentManifest
-        ↓
-LaunchPlan
-        ↓
-Launch Engine（loader-agnostic）
-```
-
-差异应该变成数据，而不是散落在启动代码里的 `if/else`。
-
-## 10. 数据与存储
-
-### 10.1 目录
-
-```text
-%APPDATA%\Mossbridge\
-  config.json
-  launcher.db
-  instances\
-    <instance-id>\
-      instance.json
-      minecraft\
-      logs\
-
-%LOCALAPPDATA%\Mossbridge\
-  cache\
-  shared\
-    meta\
-    libraries\
-    assets\
-    java\
-```
-
-便携模式：如果 exe 同目录存在 `portable.flag`，使用 exe 同目录的 `data\`。
-
-品牌迁移兼容：首次启动时，如果 `%APPDATA%\Mossbridge\minecraft` 不存在，启动器尝试把旧目录 `%APPDATA%\MCLauncher\minecraft` 原子迁移到新位置；迁移失败则继续使用旧目录，且不会覆盖已存在的新目录。
-
-### 10.2 SQLite
-
-使用 `rusqlite` bundled SQLite，WAL 模式，`busy_timeout`，迁移前备份。
-
-建议表：
-
-- `instances`
-- `pack_sources`
-- `install_tasks`
-- `install_steps`
-- `managed_files`
-- `accounts`（只存元数据，令牌进系统凭据库）
-- `settings`
-- `launcher_state`
-
-所有数据库调用放到 blocking 线程池，不阻塞 UI。
-
-### 10.3 缓存与去重
-
-V1 先做共享 `libraries/assets/java` 缓存和逐实例 mods 复制。
-硬链接/reflink 去重作为后续优化，不进入 V1 关键路径。
-
-## 11. 账号与安全
-
-### 11.1 账号
-
-- 微软设备码流程，使用自有 Azure 应用注册。
-- 不使用 HMCL 的 client ID。
-- 链路：Microsoft OAuth → Xbox Live → XSTS → Minecraft Services。
-- 离线模式：用户名 + UUID 生成；是否允许由服务器 `online-mode` 决定。
-- 令牌存 Windows Credential Manager/DPAPI，不写明文 JSON。
-- 刷新失败时引导重新登录，不静默清空账号。
-
-Mossbridge 还提供私服自己的托管账户，用来代替“游戏名就是身份”的离线账号：
-
-- `offline`：接受游客；游客不能占用已登记游戏名。
-- `managed`：只接受已登记并通过设备证明校验的账户；必须启用 CLI 访问密钥，否则拒绝启动。
-- `mixed`：同时接受托管账户和游客；托管账户优先使用稳定身份。
-- `accountId` 与 `playerUuid` 相同，创建后永不改变；改名不影响 UUID。
-- 登记时只显示一次 6 位换绑码；服务端保存 Argon2id 哈希，不保存明文。
-- 设备令牌由服务端生成并在换绑时轮换；Windows 客户端保存到 Credential Manager。
-- 皮肤只接受 PNG，支持 64×64 和 64×32、Classic/Slim，上限 256 KiB；文件按 SHA-256 内容寻址。
-- 没有邮箱或密码找回流程；丢失换绑码后由服务器管理员处理。
-
-### 11.1.1 登录证明与 NeoForge 桥接
-
-- 启动前，客户端用设备令牌做域分离派生，得到 UUID v8 形式的 128 位证明，并通过 Minecraft `auth_uuid` 传入登录包；原始设备令牌不进入游戏命令行或 Java 进程环境。
-- 服务端单独保存登录证明的哈希，不从前缀复用设备令牌哈希；泄露账户文件不足以直接生成登录证明。
-- `server-bridge` 只拦截 NeoForge 1.21.1 离线服务端的登录阶段，调用本地 CLI 的 `/v1/session/verify`，校验成功后替换 GameProfile。
-- 桥接默认失败即拒绝；`-Dmossbridge.fail-open=true` 只用于调试，正式服务器不得开启。
-- 桥接要求服务端 `online-mode=false`，并允许服务端进程访问 CLI；未部署桥接时，原版离线服务端仍按游戏名计算 UUID。
-- 登录证明是静态 bearer 值，离线登录链路未加密，抓包后可在有效期内重放；它只是朋友私服的身份便利机制，不是强认证。
-- 首次启用稳定 UUID 不会自动迁移旧世界中的玩家数据，服务器管理员需要自行制定迁移策略。
-- 当前只把账户 UUID 和游戏名注入 GameProfile。原版客户端不接受未签名的服务器皮肤属性，因此皮肤目前用于启动器账户中心预览，不等于游戏内皮肤同步。
-
-### 11.2 桌面安全
-
-- Tauri 使用最小 capabilities。
-- 不使用 `tauri-plugin-shell` 执行任意命令。
-- IPC 命令白名单，所有路径参数校验在允许根目录内。
-- 前端设置 CSP，禁止任意远程脚本。
-- 日志脱敏：Authorization、refresh token、Microsoft/Xbox 响应中的敏感字段。
-- 设备令牌、换绑码和 CLI 访问密钥不写入普通 JSON、日志、命令行参数或游戏进程环境。
-
-### 11.3 包体安全
-
-必须防：
-
-- Zip Slip：`..`、绝对路径、盘符、UNC、NUL
-- 符号链接/硬链接
-- Zip bomb：总解压大小、文件数、压缩比、单文件大小上限
-- Windows 大小写不敏感导致的重复路径
-- 保留设备名（CON、NUL、COM1 等）
-- 路径末尾空格/点
-- 自动执行包内 `.exe`、`.bat`、`.ps1`
-
-Forge installer 不属于普通包体，必须单独走受控安装流程。
-
-### 11.4 信任边界
-
-- 模组是未沙箱的 Java 代码，启动器无法保证其安全。
-- 不把“文件校验通过”当成“模组可信”。
-- 下载 URL 显示来源域名，异常来源给出警告。
-- 不盗用第三方 API key、CDN、整合包资源。
-
-## 12. 更新与修复
-
-### 12.1 整合包更新
-
-- V1 不搭后端，`server-pack.json` 和文件放在静态站点、对象存储或 GitHub Releases。
-- 启动器只读 HTTPS 清单；需要国内速度时再接对象存储/CDN。
-- 服务器可以在 Minecraft 端口的下一个端口提供 Mossbridge `manifest.json`，客户端据此判断“支持服务器 / 常规服务器”。
-- 客户端只对清单中的客户端文件做 SHA-256 差异检查；完全一致时允许启动，有差异时提示更新、提供一键更新并阻止绕过。
-- 服务端使用 `tools/server-cli` 生成清单和只读文件服务，文件中可以指向对象存储等外部 HTTP(S) 下载地址。
-- 客户端支持多个服务器实例：默认实例沿用 `minecraft` 目录，新实例使用 `instances/<id>` 作为独立游戏目录，`versions`、`libraries`、`assets` 继续共享；受管 Java 运行时放在游戏目录之外。
-- 读取新版本 `server-pack.json`
-- 对比 managed files
-- 下载变化文件
-- 应用文件所有权规则
-- 失败回滚
-- 更新实例清单
-
-### 12.2 启动器更新
-
-- 已接入 Tauri updater 与 process 插件，更新端点为 `https://github.com/baicaibucai1/Mossbridge/releases/latest/download/latest.json`。
-- 安装包使用 minisign 签名；公钥写入 `src-tauri/tauri.conf.json`，私钥只保存在发布机，不进入仓库。
-- 发布时必须上传安装包、`.sig` 签名和 `latest.json`；`latest.json` 的 `platforms.windows-x86_64.url` 指向 NSIS 安装包。
-- 启动后自动检查更新，设置页提供手动检查和安装入口；安装完成后调用 `relaunch` 重启启动器。
-- Windows 代码签名证书不是 V1 硬要求，但公开分发前建议配置。
-- 便携版可以手动下载覆盖；安装版不要自替换正在运行的 exe。
-
-### 12.3 修复
-
-- 校验所有 Pack/Launcher 管理的文件。
-- 缺失或哈希不符的重新下载。
-- 用户文件不参与修复。
-- 修复结果写入日志，不静默修改用户配置。
-
-### 12.4 整合包导出
-
-- 原生导出：`server-pack.json` + 选中的 overrides + 可选嵌入文件。
-- 默认排除 User 文件：存档、截图、日志、账号信息、个人设置。
-- 需要包含存档/设置时，必须由用户明确勾选。
-- 导出前校验：无绝对路径、无重复路径、无敏感信息、无未授权再分发文件。
-- `.mrpack` 导出已实现：当前将实例内容写入 `overrides/`、`files` 为空，生成可被本启动器重新识别和安装的包；导出目标不能位于实例目录内部。
-- `.mrpack` 可以在 `overrides/.mossbridge/server.json` 携带服务器地址和显示名；服务端 CLI `pack` 命令会自动写入，客户端识别后自动填入实例，安装时不会把 `.mossbridge/` 写入游戏目录。
-- CurseForge 导出暂不做。
-
-## 13. 许可证与 clean-room
-
-- HMCL 是 `GPL-3.0-or-later WITH AdditionRef-HMCL`。
-- 本项目**不复制 HMCL 源码、资源、图标、文案或构建产物**。
-- HMCL 只作为行为参考和黑盒对照，不作为依赖。
-- 优先依据公开规范实现：
-  - Mojang version manifest / launchermeta
-  - Fabric meta
-  - NeoForge/Forge 公开安装文档
-  - Modrinth `.mrpack` 规范
-  - CurseForge 整合包 manifest 文档
-  - MultiMC/Prism 实例格式文档
-- AI 生成代码时，不把 HMCL 源码贴进提示词；用规格、JSON 样例和黑盒测试描述行为。
-- 第三方库只使用 MIT/Apache-2.0/BSD 等宽松许可；引入 GPL 依赖前必须重新评估项目许可证。
-- 不使用 HMCL 的 Microsoft client ID、CurseForge API key、官方更新签名。
-- 公开分发前，项目许可证需单独确定。
-
-## 14. 测试策略
-
-### 14.1 单元测试
-
-- 包体识别与置信度
-- ZIP 路径安全
-- manifest 解析与字段映射
-- 哈希、大小、版本解析
-- classpath/arguments 生成
-- 文件所有权与更新规则
-
-### 14.2 集成测试
-
-- 本地 HTTP 测试服务器（下载、重试、断点）
-- 小型 fixture 包：原生、mrpack、CurseForge、完全 zip
-- 损坏包：缺 manifest、路径穿越、大小写冲突、zip bomb
-- SQLite 迁移与任务恢复
-
-### 14.3 手工矩阵
-
-- 干净 Windows 10/11 虚拟机
-- 未安装 Java
-- 无 WebView2
-- 中文路径/空格路径
-- 断网、限速、断点续传
-- 磁盘空间不足
-- 无管理员权限
-- 杀毒软件误报
-- 安装中断后重启恢复
-
-### 14.4 黑盒对照
-
-同一个整合包分别用 HMCL 和本项目安装，比较：
-
-- 生成的 version JSON
-- classpath 与启动参数
-- 最终文件清单
-- 实际启动结果
-
-只比较行为，不复制实现。
-
-## 15. V1 完成定义
-
-V1 完成时，以下场景必须走通：
-
-1. 干净 Windows 10/11 x64，无 Java，安装启动器。
-2. 微软登录成功，或离线模式可用。
-3. 导入 `.mrpack`、CurseForge zip、完全 zip 各一个样本。
-4. 安装原版 + 当前服务器加载器。
-5. 启动游戏并自动进入服务器。
-6. 修改内存/Java/窗口设置后，重启仍生效。
-7. 整合包更新只改 managed files，不覆盖用户存档和设置。
-8. 文件损坏后可修复。
-9. 安装中断后可恢复，失败可回滚。
-10. 日志可定位常见错误，敏感信息不落盘。
-11. Core 可以在 CLI 中独立运行测试。
-
-## 16. 里程碑
-
-| 阶段 | 内容 | 退出条件 |
-|---|---|---|
-| M0 | 架构文档 + spike | 文档评审通过，spike 结论明确 |
-| M1 | Core 原版启动 | CLI 可安装并启动原版 1.21.1 |
-| M2 | 包体与安装流水线 | 能识别并安装四类包 |
-| M3 | 加载器 | 当前服务器加载器可安装/启动 |
-| M4 | UI | 首页、设置、整合包、日志可用 |
-| M5 | 加固 | 更新、修复、异常、干净环境测试通过 |
-
-## 17. 待确认
-
-这些问题不阻塞文档定稿，但会在对应阶段前确认：
-
-1. 服务器精确的 Minecraft 版本、加载器类型和加载器版本。
-2. 服务器是否 `online-mode=true`；朋友是否都有微软账号。
-3. 朋友实际使用的整合包格式：CurseForge、Modrinth、完全 zip 各占多少。
-4. 项目是否开源；如果开源，选 MIT 还是 Apache-2.0。
-5. 是否允许使用 CmlLib/PortableMC 这类宽松许可库作为底层加速器，还是全部自研。
-6. 启动器分发方式：GitHub Releases、对象存储、群文件。
-7. 是否需要便携模式作为默认。
-8. 最低 Windows 版本是否只支持 Windows 10/11。
-9. CurseForge 下载已确定使用用户自己的 API key；项目不内置共享 key，后续如需公开分发再评估申请组织 key。
-
-## 18. 决策记录
-
-| 日期 | 决策 | 备注 |
-|---|---|---|
-| 2026-12-08 | V1 Windows-only | 安卓后续单独评估 |
-| 2026-12-08 | Tauri 2 + Rust Core + React/TS | 接受 Rust 开发成本，换取包体与移植性 |
-| 2026-12-08 | 完全重做，HMCL 仅行为参考 | 不使用 HMCLCore，不复制 HMCL 代码 |
-| 2026-12-08 | 包体识别支持标准包 + 完全 zip | 统一映射到 PackDescriptor |
-| 2026-12-08 | 首个包体识别器支持 Modrinth `.mrpack` | 只读中央目录与清单，不执行安装；已接入 UI 与 CLI |
-| 2026-12-08 | 加载器差异收敛到 LoaderProvider | 启动引擎只认 LaunchPlan |
-| 2026-12-09 | 启动后直接进入服务器 | Minecraft 1.21.1 使用 `--quickPlayMultiplayer`，不进入主界面 |
-| 2026-12-09 | Windows 使用一体式无边框窗口 | 品牌栏承担拖动区域，并提供最小化、最大化与关闭控制 |
-| 2026-12-09 | 增加 Mossbridge 服务器同步探测 | 清单必须匹配服务器地址；支持外部下载 URL；客户端先做差异检查 |
-| 2026-12-09 | 服务端 CLI 迁移到 Rust 静态二进制 | 客户端和服务端共享 `mossbridge-protocol`；Linux 发布不再依赖 Python |
-| 2026-12-09 | 增加多服务器实例切换 | 实例拥有独立游戏目录；默认实例兼容现有 `minecraft` 数据 |
-| 2026-12-09 | 受管 Java 运行时移出游戏目录 | 自动安装 Temurin JRE 21，校验 SHA-256；避免整合包 overrides 写入可执行 Java |
-| 2026-12-09 | NeoForge 使用官方 installer headless 安装 | 安装器校验 SHA-256；启动器负责版本继承合并与启动计划，不复制 Forge 安装器逻辑 |
-| 2026-12-09 | 系统代理自动探测 | Windows 读取 Internet Settings；Rust HTTP 与 Java installer 共用主机/端口，展示时忽略用户信息 |
-| 2026-12-09 | 微软登录使用标准设备码与 Windows Credential Manager | 不内置第三方 client ID；refresh token 安全存储，access token 不落盘，启动参数注入 `msa` 身份 |
-| 2026-12-09 | CurseForge 使用官方批量 API 与用户个人 API key | 不绕过官方 key 限制；key 存 Windows Credential Manager，支持环境变量覆盖 |
-| 2026-12-09 | 完整实例 ZIP 作为可安装格式 | 跳过运行库、资源、日志、存档和个人文件；版本或加载器不明确时阻止安装 |
-| 2026-12-09 | Fabric/Quilt 使用官方 meta profile | 先安装原版，再合并 loader profile 和 Maven 运行库；不自行复刻加载器逻辑 |
-| 2026-12-09 | 安装写入使用可恢复文件事务 | 事务日志落盘；覆盖前备份，失败逆序恢复；`launcher_profiles.json` 使用复制备份避免丢失用户配置 |
-| 2026-12-09 | 实例导出为 `.mrpack` | 文件写入 `overrides/`，默认排除存档和个人设置；导出包可被本启动器重新导入 |
-| 2026-12-10 | 服务器控制是否自动直连 | `autoJoin` 缺省为 `true`；服务器可设为 `false`，启动器随后只进入游戏主界面 |
-| 2026-12-10 | 启动前同步统一游戏偏好 | 默认简体中文、50% 鼠标灵敏度、100% 主音量；以事务方式更新当前实例 `options.txt` 的 `lang:`、`mouseSensitivity:` 和 `soundCategory_master:`，保留其他设置 |
-| 2026-12-10 | 私服账户使用稳定 UUID 与换绑码 | `offline` / `managed` / `mixed` 三种模式；账户 ID 永不随游戏名变化，换绑码只存 Argon2id 哈希 |
-| 2026-12-10 | NeoForge 登录桥接使用设备证明 | 客户端只把令牌派生的证明放入 `auth_uuid`；服务端 Mixin 调用 CLI 验证并替换离线 GameProfile，默认失败关闭 |
-| 2026-12-10 | 账户文件分离令牌与证明哈希 | 设备证明使用域分离和 UUID v8 标记，服务端保存独立证明哈希；`managed` 模式强制要求 CLI 访问密钥 |
-
-## 19. 后续扩展（非 V1）
-
-- **Android**：单独做 Kotlin/Java 壳，接入 FCL/Amethyst 运行时；可以复用包格式、Core 的部分领域逻辑和 UI 设计，但不能假设 Tauri UI 复用就等于游戏运行时复用。
-- **Rust 服务端**：客户端只关心服务器地址、版本和协议；服务端实现变化不影响 V1 启动器。
-- **跨平台桌面**：Tauri 前端可以复用；Windows 专属能力继续留在 `launcher-windows`，通过平台 trait 隔离。
+Windows runner 需要 MSVC v143、Windows SDK 和 WebView2 Runtime；`windows-latest` 通常已包含。真正执行 NSIS bundle 时 Tauri 可能需要下载 NSIS 或使用 `NSIS_PATH`。
+
+## 15. 规划顺序与依赖
+
+当前完成度最高的是任务运行时、服务器同步的 `InstallPlan` 和部分统一下载器。后续必须按依赖顺序推进，不能把规划写成已实现：
+
+1. 任务运行时与取消（已完成）：作为 Java、整合包、加载器和服务器同步的公共可观察基座。
+2. `InstallPlan` 与统一下载器（部分完成）：先迁移服务器同步，再迁移整合包和加载器；所有下载都保留 SHA-256 和事务边界。
+3. 完整性缓存（核心已完成，部分接入）：在现有 SHA-256 校验之上增加“存在/大小/摘要缓存/重算”分级；服务器清单要求完整校验时仍重算。后续把整合包已有文件比较和原版安装接入同一缓存。
+4. 文件所有权与增量更新（已实现，整合包和服务器同步接入）：记录来源、所有者、期望摘要、上次应用摘要；默认保留用户修改，只删除仍由当前所有者管理且未被修改的文件。稳定来源 ID 已覆盖 Modrinth、CurseForge、完整 ZIP 和服务器自定义包；旧显示名 owner 只作为受保护的 legacy namespace。
+5. 每实例 manifest 与隔离（已实现）：保留 `instances.json` 作为索引，实例目录内 schema v1 manifest、惰性迁移、损坏备份、外部改名发现、复制/重命名/删除已落地；`full` 使用私有 `.runtime`，但旧 Full 实例不会自动接管共享运行时缓存。
+6. 应用层复用（部分完成）：任务、下载、安装和事务已在 core；实例管理、包门户和启动编排仍在 Tauri 层，需逐步下沉，Tauri 保留 UI/系统集成，CLI 复用同一核心路径。
+7. typed IPC、`LoaderProvider`、独立 Windows crate（规划）：在核心边界稳定后再抽象，避免先造空 trait。
+8. SQLite（仅在需要时）：只有 JSON sidecar、文件事务和任务快照无法满足持久查询/历史时才引入；即使引入，也不能让 SQLite 成为跳过 SHA-256 或文件事务的理由。
+
+## 16. 当前明确未完成
+
+- 整合包已有文件比较和 Minecraft 原版安装尚未复用完整性缓存。
+- 所有下载调用点统一到 `download.rs`。
+- 整合包安装和加载器安装迁移到完整 `InstallPlan`。
+- `loader-windows` 独立 crate、`LoaderProvider` trait、typed IPC/tauri-specta。
+- SQLite 和持久任务队列。
+- `full` 隔离的旧实例迁移策略：当前不自动采纳旧共享运行时缓存，首次启动会重新下载；需要后续提供显式迁移/校验工具。
+- 已有实例的“版本与加载器”切换界面尚未实现；当前版本/加载器在创建向导中选择，之后可使用“安装/修复”准备现有运行时。
+- 已安装模组列表尚未提供“检查兼容更新”和“打开所在目录”；Modrinth 搜索/安装已接入，但安装后的自动更新检查仍待实现。
+- `full` 与 `modded` 的游戏数据都位于实例目录，差别只在 versions/libraries/assets 的运行时根；还不是每个实例独立下载 Java 或独立资源缓存。
+- CurseForge 无 project ID 的回退 owner 由 project ID 集合决定；包新增/移除项目会改变 owner，并产生保守冲突，需要来源侧提供更稳定的 pack identity。
+- 服务器自定义 pack 的 owner 已加入规范化服务器 CLI 地址；旧版本 sidecar 中的 `pack:source:<id>` 不会被自动猜测为新 owner，而是按跨 owner 冲突保留文件。需要在确认服务器来源后做显式迁移，不能为了自动更新而静默接管旧文件。
+- 前端完全由任务表驱动（启动和部分实例操作仍依赖 busy/phase）；`exited` 事件仍没有 TaskId，当前用 `pid + startedAt` 关联，尚未引入持久 launch ID。
+- CI 中真正的 Linux/macOS 桌面构建矩阵；当前只有服务端桥接的 Ubuntu 构建。
+- 非任务型 CLI 命令（`auth login/refresh`、`pack inspect`、`server status/sync`、`doctor`）不注册 `CancelToken`，依赖操作系统默认信号终止；`launch`/`loader install` 在注册前的 Java 探测也可能延迟取消观察。Windows 进程级信号测试已覆盖；Unix SIGTERM 的真实进程路径尚未在 Windows 开发机上执行。
+- CLI 尚未暴露 Minecraft 版本目录、加载器目录、本地模组管理或 Modrinth 安装命令；桌面端与 CLI 仍共享 core，但不是每个新 UI 流程都有 CLI 入口。
+- 发布流程已加入 tag 祖先校验、受保护 Environment、updater 签名验证和 `requireSignedVersion`；仍未配置 Authenticode，且未在有真实签名密钥的本地环境完成一次 signed release 演练。
+
+## 17. 主要证据索引
+
+- 任务运行时：`crates/launcher-core/src/task.rs`
+- 计划执行器：`crates/launcher-core/src/plan.rs`
+- 统一下载器：`crates/launcher-core/src/download.rs`
+- Minecraft 版本目录：`crates/launcher-core/src/version_catalog.rs`
+- 加载器版本目录：`crates/launcher-core/src/loader_catalog.rs`
+- 本地模组扫描：`crates/launcher-core/src/mods.rs`
+- Modrinth 客户端、依赖计划与安装：`crates/launcher-core/src/modrinth.rs`
+- 事务与恢复：`crates/launcher-core/src/transaction.rs`
+- 实例 manifest：`crates/launcher-core/src/instance.rs`
+- 文件所有权：`crates/launcher-core/src/ownership.rs`
+- 完整性缓存：`crates/launcher-core/src/integrity.rs`
+- 服务器同步：`crates/launcher-core/src/server_sync.rs`
+- 包处理：`crates/launcher-core/src/packs.rs`
+- 加载器：`crates/launcher-core/src/loader.rs`
+- Java：`crates/launcher-core/src/java.rs`、`java_install.rs`
+- 启动：`crates/launcher-core/src/launch.rs`、`version.rs`
+- Tauri 任务桥接：`src-tauri/src/tasks.rs`
+- Tauri 版本/模组/Modrinth 命令：`src-tauri/src/library.rs`
+- Tauri 命令/事件：`src-tauri/src/commands.rs`
+- 实例索引：`src-tauri/src/instances.rs`
+- 前端事件 API：`src/api.ts`
+- 前端状态：`src/hooks/useLauncherState.ts`
+- 共享协议：`crates/mossbridge-protocol/src/lib.rs`
+- 服务端 CLI：`tools/server-cli/`
+- 客户端 CLI：`tools/launcher-cli/`
+- CLI 取消控制：`tools/launcher-cli/src/cancel_control.rs`
+- CI：`.github/workflows/ci.yml`

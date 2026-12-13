@@ -1,0 +1,11 @@
+{
+  "protocolVersion": 2,
+  "serverId": "7ce348fb-b8b9-4253-9e37-7a54f52f9130",
+  "name": "星野生存",
+  "gameAddress": "play.example.com:25565",
+  "capabilities": ["sessions"],
+  "admission": {
+    "offline": "invite",
+    "official": "open"
+  }
+}

@@ -84,7 +84,7 @@ export function usePackSource({
       setError(null);
       try {
         const inspection = await inspectPack(path);
-        setSelectedPack({ path, inspection });
+        setSelectedPack({ path, inspection, ownerId: null });
         onSelectedRef.current?.(inspection);
       } catch (reason) {
         setError(errorMessage(reason));
@@ -192,6 +192,7 @@ export function usePackSource({
         setSelectedPack({
           path: downloaded.path,
           inspection: downloaded.inspection,
+          ownerId: downloaded.ownerId,
         });
         onSelectedRef.current?.(downloaded.inspection);
       } catch (reason) {

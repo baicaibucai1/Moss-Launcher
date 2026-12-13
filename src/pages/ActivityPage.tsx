@@ -1,7 +1,22 @@
 import { useMemo, useState } from "react";
-import { STAGE_LABELS, type LauncherController } from "../hooks/useLauncherState";
-import type { StageKind, StageLevel } from "../api";
+import {
+  STAGE_LABELS,
+  type LauncherController,
+} from "../hooks/useLauncherState";
+import type { StageLevel, TaskSnapshot } from "../api";
 import { formatBytes } from "../lib/format";
+import {
+  formatTaskDuration,
+  formatTaskTime,
+  isTerminalTask,
+  taskErrorCodeLabel,
+  taskPhaseLabel,
+  taskProgress,
+  taskStatusDetail,
+  taskStatusLabel,
+  taskStatusTone,
+  taskTitle,
+} from "../lib/tasks";
 import {
   ActivityIcon,
   DownloadIcon,
@@ -18,7 +33,8 @@ import {
   type Tone,
 } from "../components/Primitives";
 
-type Filter = "all" | "running" | "errors";
+type TaskFilter = "all" | "active" | "completed" | "failed";
+type LogFilter = "all" | "warnings" | "errors";
 
 const LEVEL_TONE: Record<StageLevel, Tone> = {
   info: "info",
@@ -34,20 +50,26 @@ const LEVEL_LABEL: Record<StageLevel, string> = {
   error: "失败",
 };
 
-function isActiveStage(stage: StageKind): boolean {
-  return (
-    stage === "checking" ||
-    stage === "downloading" ||
-    stage === "installing" ||
-    stage === "preparing" ||
-    stage === "launching" ||
-    stage === "running"
-  );
+function taskMatchesFilter(task: TaskSnapshot, filter: TaskFilter): boolean {
+  if (filter === "all") {
+    return true;
+  }
+  if (filter === "active") {
+    return !isTerminalTask(task);
+  }
+  if (filter === "completed") {
+    return task.status === "completed";
+  }
+  return task.status === "failed" || task.status === "cancelled";
 }
 
 export function ActivityPage({ controller }: { controller: LauncherController }) {
   const {
     activities,
+    activeTask,
+    activeTaskCount,
+    tasks,
+    cancelActiveTask,
     clearActivities,
     busy,
     phase,
@@ -59,19 +81,39 @@ export function ActivityPage({ controller }: { controller: LauncherController })
     tauriRuntime,
   } = controller;
 
-  const [filter, setFilter] = useState<Filter>("all");
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
+  const [logFilter, setLogFilter] = useState<LogFilter>("all");
 
-  const filtered = useMemo(() => {
-    if (filter === "errors") {
+  const filteredTasks = useMemo(
+    () => tasks.filter((task) => taskMatchesFilter(task, taskFilter)),
+    [taskFilter, tasks],
+  );
+
+  const filteredActivities = useMemo(() => {
+    if (logFilter === "warnings") {
+      return activities.filter((entry) => entry.level === "warning");
+    }
+    if (logFilter === "errors") {
       return activities.filter((entry) => entry.level === "error");
     }
-    if (filter === "running") {
-      return activities.filter((entry) => isActiveStage(entry.stage));
-    }
     return activities;
-  }, [activities, filter]);
+  }, [activities, logFilter]);
 
   const currentTask = useMemo(() => {
+    if (activeTask) {
+      const progress = taskProgress(activeTask);
+      return {
+        title: taskTitle(activeTask.kind),
+        stage: taskPhaseLabel(activeTask.phase),
+        message:
+          activeTask.error?.message ??
+          (activeTask.status === "cancelling"
+            ? "正在取消任务并回滚未完成的操作"
+            : "任务正在执行，完成后会保留在任务历史中"),
+        value: progress.value,
+        detail: progress.detail,
+      };
+    }
     if (busy === "installingJava") {
       return {
         title: "安装 Java 21",
@@ -121,25 +163,14 @@ export function ActivityPage({ controller }: { controller: LauncherController })
       };
     }
     return null;
-  }, [busy, javaInstallProgress, phase, pid]);
+  }, [activeTask, busy, javaInstallProgress, phase, pid]);
 
   return (
     <div className="page page-activity">
       <PageHeader
         kicker="DOWNLOADS & TASKS"
         title="下载任务"
-        description="下载、安装与启动任务会在这里显示阶段、进度和错误详情。"
-        actions={
-          <button
-            className="button button-secondary"
-            type="button"
-            disabled={activities.length === 0}
-            onClick={clearActivities}
-          >
-            <TrashIcon />
-            清空记录
-          </button>
-        }
+        description="查看正在执行的下载、安装与准备任务，以及保留在后台的完成、失败和取消记录。"
       />
 
       <SectionCard
@@ -148,7 +179,19 @@ export function ActivityPage({ controller }: { controller: LauncherController })
         icon={<ActivityIcon />}
         actions={
           currentTask ? (
-            <StatusBadge tone="info" label="进行中" pulse />
+            <div className="section-actions">
+              {activeTask ? (
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  disabled={activeTask.status === "cancelling"}
+                  onClick={() => void cancelActiveTask()}
+                >
+                  {activeTask.status === "cancelling" ? "正在取消" : "取消任务"}
+                </button>
+              ) : null}
+              <StatusBadge tone="info" label="进行中" pulse />
+            </div>
           ) : (
             <StatusBadge tone="neutral" label="空闲" />
           )
@@ -193,25 +236,30 @@ export function ActivityPage({ controller }: { controller: LauncherController })
       </SectionCard>
 
       <SectionCard
-        title="历史记录"
-        description={`共 ${activities.length} 条`}
-        icon={<ActivityIcon />}
+        title="任务历史"
+        description={
+          tasks.length === 0
+            ? "还没有任务记录"
+            : `${activeTaskCount} 个进行中 · 共 ${tasks.length} 条`
+        }
+        icon={<DownloadIcon />}
         actions={
-          <div className="filter-tabs" role="tablist" aria-label="记录筛选">
+          <div className="filter-tabs" role="tablist" aria-label="任务筛选">
             {(
               [
                 { id: "all", label: "全部" },
-                { id: "running", label: "进行中" },
-                { id: "errors", label: "失败" },
+                { id: "active", label: "进行中" },
+                { id: "completed", label: "已完成" },
+                { id: "failed", label: "失败/取消" },
               ] as const
             ).map((tab) => (
               <button
-                className={`filter-tab${filter === tab.id ? " is-active" : ""}`}
+                className={`filter-tab${taskFilter === tab.id ? " is-active" : ""}`}
                 type="button"
                 role="tab"
-                aria-selected={filter === tab.id}
+                aria-selected={taskFilter === tab.id}
                 key={tab.id}
-                onClick={() => setFilter(tab.id)}
+                onClick={() => setTaskFilter(tab.id)}
               >
                 {tab.label}
               </button>
@@ -219,18 +267,74 @@ export function ActivityPage({ controller }: { controller: LauncherController })
           </div>
         }
       >
-        {filtered.length === 0 ? (
+        {filteredTasks.length === 0 ? (
           <EmptyState
-            title={filter === "all" ? "还没有活动记录" : "没有匹配的记录"}
+            title={taskFilter === "all" ? "还没有任务记录" : "没有匹配的任务"}
             description={
-              filter === "all"
-                ? "启动游戏、检查同步或安装 Java 后，这里会记录每一步。"
-                : "切换筛选条件查看其他记录。"
+              taskFilter === "all"
+                ? "安装、同步和准备任务结束后，最终状态会保留在这里。"
+                : "切换筛选条件查看其他任务。"
+            }
+          />
+        ) : (
+          <ol className="task-history-list" aria-live="polite">
+            {filteredTasks.map((task) => (
+              <TaskHistoryItem task={task} key={task.id} />
+            ))}
+          </ol>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="阶段日志"
+        description={`共 ${activities.length} 条阶段事件`}
+        icon={<ActivityIcon />}
+        actions={
+          <div className="section-actions">
+            <div className="filter-tabs" role="tablist" aria-label="日志筛选">
+              {(
+                [
+                  { id: "all", label: "全部" },
+                  { id: "warnings", label: "警告" },
+                  { id: "errors", label: "失败" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  className={`filter-tab${logFilter === tab.id ? " is-active" : ""}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={logFilter === tab.id}
+                  key={tab.id}
+                  onClick={() => setLogFilter(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <button
+              className="button button-secondary"
+              type="button"
+              disabled={activities.length === 0}
+              onClick={clearActivities}
+            >
+              <TrashIcon />
+              清空日志
+            </button>
+          </div>
+        }
+      >
+        {filteredActivities.length === 0 ? (
+          <EmptyState
+            title={logFilter === "all" ? "还没有阶段日志" : "没有匹配的日志"}
+            description={
+              logFilter === "all"
+                ? "启动游戏、检查同步或安装任务后，这里会记录每一步。"
+                : "切换筛选条件查看其他阶段事件。"
             }
           />
         ) : (
           <ol className="activity-timeline" aria-live="polite">
-            {filtered.map((entry) => (
+            {filteredActivities.map((entry) => (
               <li
                 className={`activity-entry is-${entry.level}`}
                 key={entry.id}
@@ -261,5 +365,48 @@ export function ActivityPage({ controller }: { controller: LauncherController })
         </Notice>
       ) : null}
     </div>
+  );
+}
+
+function TaskHistoryItem({ task }: { task: TaskSnapshot }) {
+  const progress = taskProgress(task);
+  const terminal = isTerminalTask(task);
+  return (
+    <li className={`task-history-item is-${taskStatusTone(task.status)}`}>
+      <div className="task-history-head">
+        <strong>{taskTitle(task.kind)}</strong>
+        <StatusBadge
+          tone={taskStatusTone(task.status)}
+          label={taskStatusLabel(task.status)}
+          pulse={!terminal}
+        />
+        <time dateTime={new Date(task.startedAtMs).toISOString()}>
+          {formatTaskTime(task.startedAtMs)}
+        </time>
+      </div>
+      <div className="task-history-meta">
+        <span>{taskPhaseLabel(task.phase)}</span>
+        <span>{formatTaskDuration(task)}</span>
+        {!terminal && task.speedBps > 0 ? (
+          <span>{formatBytes(task.speedBps)}/s</span>
+        ) : null}
+        {progress.detail ? <span>{progress.detail}</span> : null}
+      </div>
+      {!terminal || progress.value !== null ? (
+        <ProgressBar
+          value={progress.value}
+          label={taskTitle(task.kind)}
+          indeterminate={!terminal && progress.value === null}
+        />
+      ) : null}
+      {task.error ? (
+        <p className="task-history-message is-error">
+          <code>{taskErrorCodeLabel(task.error.code)}</code>
+          <span>{task.error.message}</span>
+        </p>
+      ) : (
+        <p className="task-history-message">{taskStatusDetail(task)}</p>
+      )}
+    </li>
   );
 }

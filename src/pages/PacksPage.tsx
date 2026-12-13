@@ -99,7 +99,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
 
   const visibleError = localError ?? packSource.error ?? instanceError;
 
-  const canContinueBasics = name.trim().length > 0 && effectiveServer.length > 0;
+  const canContinueBasics = name.trim().length > 0;
 
   const stepValid = useMemo(() => {
     if (step === "basics") {
@@ -163,8 +163,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
       !selectedPack ||
       !installSupported ||
       curseforgeBlocked ||
-      !name.trim() ||
-      !effectiveServer
+      !name.trim()
     ) {
       return;
     }
@@ -177,6 +176,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
           name: name.trim(),
           server: effectiveServer,
           packPath: selectedPack.path,
+          ownerId: selectedPack.ownerId,
         },
         selectedPack.inspection.loader?.kind ?? null,
       );
@@ -192,7 +192,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
   };
 
   const handleCreateBlank = async () => {
-    if (locked || !name.trim() || !effectiveServer) {
+    if (locked || !name.trim()) {
       return;
     }
     setLocalError(null);
@@ -492,7 +492,9 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
                   </div>
                   <div className="key-value-row">
                     <dt>服务器地址</dt>
-                    <dd>{effectiveServer || "未填写"}</dd>
+                    <dd>
+                      {effectiveServer || "未绑定（启动到单人游戏主界面）"}
+                    </dd>
                   </div>
                   <div className="key-value-row">
                     <dt>包文件</dt>
@@ -594,7 +596,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
           <button
             className="text-button"
             type="button"
-            disabled={locked || !name.trim() || !effectiveServer}
+            disabled={locked || !name.trim()}
             onClick={() => setBlankConfirmOpen(true)}
           >
             仅创建空白实例
@@ -725,7 +727,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
           </div>
           <div className="key-value-row">
             <dt>服务器地址</dt>
-            <dd>{effectiveServer}</dd>
+            <dd>{effectiveServer || "未绑定（启动到单人游戏主界面）"}</dd>
           </div>
           <div className="key-value-row">
             <dt>整合包</dt>
@@ -787,7 +789,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
           </div>
           <div className="key-value-row">
             <dt>服务器地址</dt>
-            <dd>{effectiveServer}</dd>
+            <dd>{effectiveServer || "未绑定（启动到单人游戏主界面）"}</dd>
           </div>
         </dl>
       </Modal>

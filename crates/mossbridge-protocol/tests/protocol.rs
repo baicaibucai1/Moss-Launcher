@@ -1,9 +1,11 @@
 use mossbridge_protocol::{
-    AccountMode, LoaderKind, LoaderRef, ManifestSide, PACK_CATALOG_SCHEMA_VERSION, PackCatalog,
-    PackCatalogEntry, ServerFile, SkinModel, compute_revision, device_proof_from_token,
-    normalize_device_proof, normalize_recovery_code, validate_device_name, validate_device_token,
-    validate_external_download_url, validate_file_entries, validate_pack_catalog,
-    validate_player_name, validate_relative_path, validate_skin_hash, validate_skin_model,
+    AccountMode, LoaderKind, LoaderRef, MANIFEST_SCHEMA_VERSION, ManifestSide,
+    PACK_CATALOG_SCHEMA_VERSION, PACK_METADATA_SCHEMA_VERSION, PackCatalog, PackCatalogEntry,
+    PackServerMetadata, ServerFile, ServerManifest, SkinModel, compute_revision,
+    device_proof_from_token, normalize_device_proof, normalize_recovery_code, validate_device_name,
+    validate_device_token, validate_external_download_url, validate_file_entries,
+    validate_pack_catalog, validate_player_name, validate_relative_path, validate_skin_hash,
+    validate_skin_model,
 };
 
 fn file(path: &str) -> ServerFile {
@@ -96,6 +98,69 @@ fn revision_is_stable_for_the_same_manifest_input() {
 
     assert_eq!(first, second);
     assert_eq!(first.len(), 64);
+}
+
+#[test]
+fn manifest_round_trips_with_camel_case_fields_and_optional_defaults() {
+    let manifest = ServerManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        name: "Test Server".to_string(),
+        pack_version: "1.0.0".to_string(),
+        revision: "b".repeat(64),
+        minecraft: Some("1.21.1".to_string()),
+        loader: Some(LoaderRef {
+            kind: LoaderKind::NeoForge,
+            version: "21.1.268".to_string(),
+        }),
+        server: Some("play.example.com:25565".to_string()),
+        auto_join: None,
+        generated_at: None,
+        file_count: Some(1),
+        total_bytes: Some(1),
+        files: vec![file("mods/example.jar")],
+    };
+
+    let encoded = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(encoded["schemaVersion"], MANIFEST_SCHEMA_VERSION);
+    assert_eq!(encoded["packVersion"], "1.0.0");
+    assert_eq!(encoded["files"][0]["path"], "mods/example.jar");
+    assert_eq!(encoded["files"][0]["side"], "client");
+    assert!(encoded.get("autoJoin").is_some());
+
+    let decoded: ServerManifest = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.name, manifest.name);
+    assert_eq!(decoded.pack_version, manifest.pack_version);
+    assert_eq!(decoded.files.len(), 1);
+    assert_eq!(decoded.files[0].path, "mods/example.jar");
+    assert_eq!(decoded.files[0].side, ManifestSide::Client);
+    assert_eq!(decoded.loader, manifest.loader);
+}
+
+#[test]
+fn loader_kind_accepts_legacy_alias_and_serializes_canonical_name() {
+    let loader: LoaderRef =
+        serde_json::from_str(r#"{"kind":"neoforge","version":"21.1.268"}"#).unwrap();
+    assert_eq!(loader.kind, LoaderKind::NeoForge);
+    assert_eq!(serde_json::to_value(&loader).unwrap()["kind"], "neoForge");
+}
+
+#[test]
+fn pack_metadata_defaults_auto_join_and_ignores_unknown_fields() {
+    let metadata: PackServerMetadata = serde_json::from_str(&format!(
+        r#"{{"schemaVersion":{PACK_METADATA_SCHEMA_VERSION},"server":"play.example.com:25565","unknown":"ignored"}}"#
+    ))
+    .unwrap();
+    assert!(metadata.auto_join);
+
+    let catalog = catalog(vec![catalog_entry("0123456789abcdef", "Rhyme.mrpack")]);
+    let encoded = serde_json::to_vec(&catalog).unwrap();
+    let decoded: PackCatalog = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.schema_version, PACK_CATALOG_SCHEMA_VERSION);
+    assert_eq!(decoded.packs[0].file_name, "Rhyme.mrpack");
+    assert_eq!(
+        serde_json::to_value(&decoded).unwrap()["packs"][0]["downloadUrl"],
+        "/v1/packs/0123456789abcdef/download"
+    );
 }
 
 fn catalog_entry(id: &str, file_name: &str) -> PackCatalogEntry {

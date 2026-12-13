@@ -1,15 +1,62 @@
+import { useState } from "react";
 import type { LauncherController } from "../hooks/useLauncherState";
-import { formatBytes } from "../lib/format";
+import { planServerSync, type ServerSyncChange, type ServerSyncPlan } from "../api";
+import { errorMessage, formatBytes } from "../lib/format";
 import { Spinner } from "./Icons";
-import { Notice, Skeleton } from "./Primitives";
+import { EmptyState, KeyValueList, Modal, Notice, Skeleton, StatusBadge, type Tone } from "./Primitives";
 import { JavaInstallProgressView } from "./JavaInstallProgress";
+import type { PageId } from "../types";
 
-export function LaunchNotices({ controller }: { controller: LauncherController }) {
+const SYNC_CHANGE_LABELS: Record<ServerSyncChange, string> = {
+  added: "新增",
+  changed: "更新",
+  deleted: "删除",
+  userModified: "用户修改",
+  extra: "额外文件",
+  conflict: "冲突",
+  unchanged: "未变化",
+};
+
+const SYNC_CHANGE_TONES: Record<ServerSyncChange, Tone> = {
+  added: "success",
+  changed: "info",
+  deleted: "warning",
+  userModified: "warning",
+  extra: "neutral",
+  conflict: "danger",
+  unchanged: "neutral",
+};
+
+export function LaunchNotices({ controller, onNavigate }: {
+  controller: LauncherController;
+  onNavigate: (page: PageId) => void;
+}) {
   const {
-    serverSync, busy, error, clearError, status, derived, tauriRuntime, handleInstallJava,
-    javaInstallProgress, javaInstallError, instanceError, clearInstanceError,
+    activeInstance, serverSync, busy, phase, error, clearError, status, derived,
+    tauriRuntime, handleInstallJava, javaInstallProgress, javaInstallError, handleSync,
+    activeServerAddress, serverAddressPending, instanceError, clearInstanceError,
   } = controller;
-  const sync = serverSync.data;
+  const activeRecoveryIssue = controller.instanceList?.recoveryIssues?.find(
+    (issue) => issue.id === activeInstance?.id,
+  );
+  const [syncPlanOpen, setSyncPlanOpen] = useState(false);
+  const [syncPlanBusy, setSyncPlanBusy] = useState(false);
+  const [syncPlan, setSyncPlan] = useState<ServerSyncPlan | null>(null);
+  const [syncPlanError, setSyncPlanError] = useState<string | null>(null);
+
+  const loadSyncPlan = async () => {
+    setSyncPlanOpen(true);
+    setSyncPlanBusy(true);
+    setSyncPlanError(null);
+    try {
+      setSyncPlan(await planServerSync(activeServerAddress));
+    } catch (reason) {
+      setSyncPlanError(errorMessage(reason));
+    } finally {
+      setSyncPlanBusy(false);
+    }
+  };
+
   return (
     <div className="launch-notices">
       {instanceError && (
@@ -18,48 +65,287 @@ export function LaunchNotices({ controller }: { controller: LauncherController }
           {instanceError}
         </Notice>
       )}
-      {sync?.insecureTransport && (
+      {serverSync.data?.insecureTransport ? (
         <Notice tone="info" title="更新源使用 HTTP">
           清单和文件未加密，仅建议在可信网络使用。
         </Notice>
-      )}
-      {serverSync.phase === "update" && sync && (
-        <Notice tone="warning" title="客户端文件需要更新">
-          {sync.name ?? "Mossbridge 服务器"}{sync.packVersion ? ` ${sync.packVersion}` : ""} · 缺失 {sync.missingFiles} 个，
-          不一致 {sync.mismatchedFiles} 个，需下载 {formatBytes(sync.updateBytes)}
+      ) : null}
+
+      {serverSync.phase === "update" && serverSync.data ? (
+        <Notice
+          tone="warning"
+          title="客户端文件需要更新"
+          action={
+            <button
+              className="text-button"
+              type="button"
+              disabled={serverAddressPending || syncPlanBusy || !!busy || controller.instanceBusy}
+              onClick={() => void loadSyncPlan()}
+            >
+              查看变更
+            </button>
+          }
+        >
+          {serverSync.data.name ?? "Mossbridge 服务器"}
+          {serverSync.data.packVersion
+            ? ` ${serverSync.data.packVersion}`
+            : ""}
+          {" · "}
+          缺失 {serverSync.data.missingFiles} 个，不一致{" "}
+          {serverSync.data.mismatchedFiles} 个，需下载{" "}
+          {formatBytes(serverSync.data.updateBytes)}
+          {serverSync.data.gameRoot ? (
+            <>
+              <br />
+              目标根：{serverSync.data.gameRoot}
+            </>
+          ) : null}
         </Notice>
-      )}
-      {serverSync.phase === "error" && (
-        <Notice tone="danger" title="无法完成客户端同步检查">{serverSync.error}</Notice>
-      )}
-      {!status && !controller.statusSettled && (
+      ) : null}
+
+      {activeInstance?.isolation === "shared" && serverSync.phase === "update" ? (
+        <Notice tone="info" title="共享根不允许直接写入">
+          当前实例使用共享游戏根。服务器同步只进行只读检查，写更新会被后端拒绝；请切换到
+          modded 或 full 隔离实例后再应用服务器文件。
+        </Notice>
+      ) : null}
+
+      {activeInstance?.manifestError || activeRecoveryIssue ? (
+        <Notice
+          tone="warning"
+          title="当前实例需要检查"
+          action={
+            <button
+              className="text-button"
+              type="button"
+              onClick={() => onNavigate("instances")}
+            >
+              查看实例
+            </button>
+          }
+        >
+          {activeInstance?.manifestError ??
+            activeRecoveryIssue?.message ??
+            "实例清单存在诊断信息。"}
+        </Notice>
+      ) : null}
+
+      {serverSync.phase === "error" ? (
+        <Notice tone="danger" title="无法完成客户端同步检查">
+          {serverSync.error}
+        </Notice>
+      ) : null}
+
+      {!status && !controller.statusSettled ? (
         <div className="boot-skeleton" aria-busy="true">
           <Skeleton rows={2} />
           <span className="visually-hidden">正在读取启动器状态</span>
         </div>
-      )}
-      {tauriRuntime && status && !derived.javaAvailable && (
-        <Notice tone="warning" title={`未检测到 Java ${status.javaRequiredMajor}`}
-          action={status.javaInstallSupported && (
-            <button type="button" className="button button-secondary" disabled={derived.instanceActionsLocked}
-              onClick={() => void handleInstallJava()}>
-              {busy === "installingJava" ? <><Spinner />正在安装</> : "下载便携 Java 21"}
-            </button>
-          )}>
+      ) : null}
+
+      {tauriRuntime && status && !derived.javaAvailable ? (
+        <Notice
+          tone="warning"
+          title={`未检测到 Java ${status.javaRequiredMajor}`}
+          action={
+            status.javaInstallSupported ? (
+              <button
+                className="button button-secondary"
+                type="button"
+                disabled={
+                  !tauriRuntime ||
+                  busy !== null ||
+                  phase !== "idle" ||
+                  controller.instanceBusy
+                }
+                onClick={() => void handleInstallJava()}
+              >
+                {busy === "installingJava" ? (
+                  <>
+                    <Spinner />
+                    正在安装
+                  </>
+                ) : (
+                  "下载便携 Java 21"
+                )}
+              </button>
+            ) : null
+          }
+        >
           {status.javaInstallSupported
             ? "仅下载最小 Temurin JRE 运行时，免安装系统组件，下载后自动校验。"
             : "请配置 JAVA_HOME 或 MOSSBRIDGE_JAVA。"}
-          {status.javaError && <span className="notice-detail">{status.javaError}</span>}
+          {status.javaError ? (
+            <span className="notice-detail">{status.javaError}</span>
+          ) : null}
           <JavaInstallProgressView progress={javaInstallProgress} />
-          {javaInstallError && <span className="notice-detail" role="alert">{javaInstallError}</span>}
+          {javaInstallError ? (
+            <span className="notice-detail" role="alert">
+              {javaInstallError}
+            </span>
+          ) : null}
         </Notice>
-      )}
-      {error && (
-        <Notice tone="danger" title="操作失败"
-          action={<button type="button" className="text-button" onClick={clearError}>知道了</button>}>
+      ) : null}
+
+      {error ? (
+        <Notice
+          tone="danger"
+          title="操作失败"
+          role="alert"
+          action={
+            <button
+              className="text-button"
+              type="button"
+              onClick={clearError}
+            >
+              知道了
+            </button>
+          }
+        >
           {error}
         </Notice>
-      )}
+      ) : null}
+      <Modal
+        open={syncPlanOpen}
+        onClose={() => setSyncPlanOpen(false)}
+        title="同步变更"
+        description="只读预检，不会写入实例文件。"
+        size="large"
+        footer={
+          <>
+            <button
+              className="button button-secondary"
+              type="button"
+              onClick={() => setSyncPlanOpen(false)}
+            >
+              关闭
+            </button>
+            {serverSync.phase === "update" &&
+            activeInstance?.isolation !== "shared" ? (
+              <button
+                className="button button-primary"
+                type="button"
+                disabled={!syncPlan?.supported || syncPlanBusy || derived.instanceActionsLocked}
+                onClick={() => {
+                  setSyncPlanOpen(false);
+                  void handleSync();
+                }}
+              >
+                应用更新
+              </button>
+            ) : null}
+          </>
+        }
+      >
+        {syncPlanBusy ? (
+          <div className="sync-plan-loading" aria-live="polite">
+            <Spinner />
+            <div>
+              <strong>正在生成变更计划</strong>
+              <p>需要校验受管文件摘要，文件较多时可能需要一点时间。</p>
+            </div>
+          </div>
+        ) : syncPlanError ? (
+          <Notice
+            tone="danger"
+            title="无法生成同步计划"
+            action={
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => void loadSyncPlan()}
+              >
+                重试
+              </button>
+            }
+          >
+            {syncPlanError}
+          </Notice>
+        ) : syncPlan ? (
+          <div className="sync-plan">
+            {!syncPlan.supported ? (
+              <Notice tone="info" title="常规服务器">
+                该服务器没有提供 Mossbridge 客户端清单，不会执行文件同步。
+              </Notice>
+            ) : (
+              <>
+                <div className="sync-plan-summary">
+                  <div>
+                    <span>新增</span>
+                    <strong>{syncPlan.additions}</strong>
+                  </div>
+                  <div>
+                    <span>更新</span>
+                    <strong>{syncPlan.changes}</strong>
+                  </div>
+                  <div>
+                    <span>删除</span>
+                    <strong>{syncPlan.deletions}</strong>
+                  </div>
+                  <div>
+                    <span>保护</span>
+                    <strong>{syncPlan.protectedFiles}</strong>
+                  </div>
+                  <div className={syncPlan.conflictFiles > 0 ? "is-danger" : ""}>
+                    <span>冲突</span>
+                    <strong>{syncPlan.conflictFiles}</strong>
+                  </div>
+                </div>
+
+                <KeyValueList
+                  items={[
+                    {
+                      label: "下载量",
+                      value: formatBytes(syncPlan.downloadBytes),
+                    },
+                    {
+                      label: "清单版本",
+                      value: syncPlan.revision ?? "未知",
+                    },
+                    {
+                      label: "目标根",
+                      value: syncPlan.gameRoot,
+                      title: syncPlan.gameRoot,
+                    },
+                    {
+                      label: "额外文件",
+                      value: `${syncPlan.extraFiles} 个，不会被删除`,
+                    },
+                  ]}
+                />
+
+                <div className="sync-plan-heading">
+                  <h3>文件明细</h3>
+                  <span>{syncPlan.operations.length} 项</span>
+                </div>
+                {syncPlan.operations.length === 0 ? (
+                  <EmptyState
+                    title="没有待处理变更"
+                    description="当前受管文件与服务器清单一致。"
+                  />
+                ) : (
+                  <ol className="sync-plan-list">
+                    {syncPlan.operations.map((operation) => (
+                      <li key={`${operation.change}:${operation.relativePath}`}>
+                        <StatusBadge
+                          tone={SYNC_CHANGE_TONES[operation.change]}
+                          label={SYNC_CHANGE_LABELS[operation.change]}
+                        />
+                        <div>
+                          <code title={operation.relativePath}>
+                            {operation.relativePath}
+                          </code>
+                          <span>{operation.reason}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </>
+            )}
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
 }

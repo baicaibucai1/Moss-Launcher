@@ -1,7 +1,8 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import type { GameInstance } from "../api";
 import { bridgeArt, useCardImage, usePostcard, type Postcard } from "../lib/postcards";
 import { ChevronRightIcon } from "./Icons";
+import { HomeFrame, useHomePage } from "./Homepage";
 
 function Postmark({ scene, number }: { scene: Postcard["scene"]; number: number }) {
   const id = useId();
@@ -39,15 +40,21 @@ function Postmark({ scene, number }: { scene: Postcard["scene"]; number: number 
   );
 }
 
-export function WorldPostcard({ instances, index, locked, traveling, onSwitch }: {
+export function WorldPostcard({ instances, index, locked, traveling, progress, onSwitch, address, manifestUrl, refresh, children }: {
+  children: ReactNode;
+  address: string;
+  manifestUrl: string | null;
+  refresh: number;
   instances: GameInstance[];
   index: number;
   locked: boolean;
   traveling: boolean;
+  progress: number | null;
   onSwitch: (id: string) => void;
 }) {
   const current = instances[index];
   const card = usePostcard(current?.id ?? "");
+  const page = useHomePage(card, current?.id ?? "", address, manifestUrl, refresh);
   const { src, focus, isLineArt } = useCardImage(card);
   const [failed, setFailed] = useState<string>();
   const [showLetter, setShowLetter] = useState(true);
@@ -58,9 +65,11 @@ export function WorldPostcard({ instances, index, locked, traveling, onSwitch }:
   const move = (direction: number) => onSwitch(instances[(index + direction + instances.length) % instances.length].id);
 
   return (
-    <section className={`world-stage${hasChoices ? " has-choices" : ""}`} aria-label="实例封面">
+    <section className={`world-stage${hasChoices ? " has-choices" : ""}`} aria-label="实例首页">
       <div className="world-visual">
-        {cover ? (
+        {page && !traveling ? (
+          <HomeFrame key={current.id} page={page} title={`${current.name} · ${card.mode === "custom" ? "自定义网页" : "服务器首页"}`} />
+        ) : cover ? (
           <div className="world-image" key={current.id}>
             <img src={src} alt={`${current.name}封面`} style={{ objectPosition: focus }} draggable={false}
               onError={() => setFailed(src)} />
@@ -81,12 +90,11 @@ export function WorldPostcard({ instances, index, locked, traveling, onSwitch }:
           <div className="bridge-art">
             <img src={bridgeArt} alt="连接松林和小屋的浮岛木桥" draggable={false} />
             {traveling && <div className="bridge-route" aria-hidden="true">
-              <span className="is-traveling" />
+              <span className={progress === null ? "is-traveling" : ""} style={{ left: `${progress ?? 50}%` }} />
             </div>}
           </div>
         )}
       </div>
-      <div aria-hidden="true" className="registration"><span>+</span><span>+</span><span>+</span><span>+</span></div>
       {hasChoices && <>
         <button type="button" className="world-arrow prev" aria-label="上一个实例" disabled={locked} onClick={() => move(-1)}>
           <ChevronRightIcon />
@@ -94,13 +102,16 @@ export function WorldPostcard({ instances, index, locked, traveling, onSwitch }:
         <button type="button" className="world-arrow next" aria-label="下一个实例" disabled={locked} onClick={() => move(1)}>
           <ChevronRightIcon />
         </button>
-        <div className="world-selector">
+      </>}
+      <div className="world-caption">
+        {children}
+        {hasChoices && <div className="world-selector">
           {instances.slice(offset, offset + 5).map((item) => (
             <button type="button" key={item.id} aria-current={item.id === current?.id ? "true" : undefined}
               disabled={locked} title={item.name} aria-label={`切换到${item.name}`} onClick={() => onSwitch(item.id)} />
           ))}
-        </div>
-      </>}
+        </div>}
+      </div>
     </section>
   );
 }

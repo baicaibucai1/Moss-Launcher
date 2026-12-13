@@ -6,7 +6,7 @@ authors = ["Mossbridge contributors"]
 license = "MIT"
 repository = ""
 edition = "2024"
-rust-version = "1.92"
+rust-version.workspace = true
 
 [lib]
 name = "mossbridge_app_lib"
@@ -31,3 +31,9 @@ tauri-plugin-log = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }

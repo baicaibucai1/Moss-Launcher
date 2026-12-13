@@ -359,15 +359,62 @@ pub fn verify_account_session(
 }
 
 pub fn download_account_skin(cli_url: &str, skin: &AccountSkin) -> Result<Vec<u8>> {
-    validate_skin_hash(&skin.hash)?;
     let base = normalized_url(cli_url)?;
+    fetch_skin_bytes(&account_client()?, &base, skin)
+}
+
+pub fn public_homepage(cli_url: &str) -> Result<Option<String>> {
+    let base = normalized_url(cli_url)?;
+    let url = endpoint(
+        &base,
+        mossbridge_protocol::HOME_PATH.trim_start_matches('/'),
+    )?;
+    let client = http::client_with_timeout_and_redirects(Duration::from_secs(3), Policy::none())?;
+    let response = client.get(url).send()?;
+    let html = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"));
+    if response.status() != StatusCode::OK || !html {
+        return Ok(None);
+    }
+    let bytes = read_limited(response, mossbridge_protocol::MAX_HOME_BYTES)?;
+    let page = String::from_utf8(bytes).context("服务器首页需要使用 UTF-8 编码")?;
+    Ok((!page.trim().is_empty()).then_some(page))
+}
+
+pub fn public_player_skin(cli_url: &str, player_name: &str) -> Result<Option<Vec<u8>>> {
+    let player_name = player_name.trim();
+    validate_player_name(player_name)?;
+    let base = normalized_url(cli_url)?;
+    let client = http::client_with_timeout_and_redirects(Duration::from_secs(3), Policy::none())?;
+    let profile = endpoint(&base, &format!("v1/profiles/{player_name}"))?;
+    let response = client.get(profile).send()?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let identity: ServerAccountIdentity = parse_json_response(response)?;
+    if !identity.player_name.eq_ignore_ascii_case(player_name) {
+        bail!("玩家资料与请求的名称不符");
+    }
+    let Some(skin) = identity.skin else {
+        return Ok(None);
+    };
+    let bytes = fetch_skin_bytes(&client, &base, &skin)?;
+    validate_skin_bytes(&bytes)?;
+    Ok(Some(bytes))
+}
+
+fn fetch_skin_bytes(client: &Client, base: &Url, skin: &AccountSkin) -> Result<Vec<u8>> {
+    validate_skin_hash(&skin.hash)?;
     let url = base
         .join(&skin.url)
         .with_context(|| format!("皮肤地址无效：{}", skin.url))?;
     if url.origin() != base.origin() {
         bail!("皮肤地址指向了其他站点，已拒绝");
     }
-    let client = account_client()?;
     let response = client.get(url).send().context("下载账户皮肤失败")?;
     let response = response
         .error_for_status()
@@ -457,7 +504,8 @@ fn api_error(status: StatusCode, bytes: &[u8]) -> anyhow::Error {
     anyhow::anyhow!("服务器 CLI 返回错误：{message}")
 }
 
-fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+fn read_limited(response: Response, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -465,7 +513,10 @@ fn read_limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
         bail!("服务器响应超过大小限制");
     }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut response, &mut bytes).context("读取服务器响应失败")?;
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("读取服务器响应失败")?;
     if bytes.len() > limit {
         bail!("服务器响应超过大小限制");
     }

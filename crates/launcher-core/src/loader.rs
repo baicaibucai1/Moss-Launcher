@@ -1,10 +1,17 @@
+use crate::download::{
+    self, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
+};
 use crate::http;
-use crate::paths::GamePaths;
+use crate::paths::{self, GamePaths};
 use crate::process::hide_console_window;
+use crate::task::{CancelToken, TaskErrorCode, task_failure};
 use crate::transaction::FileTransaction;
-use crate::version::{InstalledVersion, install_version, prepare_local_version};
+use crate::version::{
+    InstalledVersion, install_version_with_control, prepare_local_version_with_control,
+};
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -22,6 +29,7 @@ const FABRIC_META: &str = "https://meta.fabricmc.net/v2";
 const QUILT_META: &str = "https://meta.quiltmc.org/v3";
 const INSTALLER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const COMPLETE_MARKER: &str = ".mossbridge-complete";
+const MAX_CHECKSUM_RESPONSE_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct LoaderInstallProgress {
@@ -48,44 +56,72 @@ pub fn install_loader<F>(
 where
     F: FnMut(LoaderInstallProgress),
 {
+    install_loader_with_control(
+        client,
+        paths,
+        minecraft_version,
+        loader,
+        java,
+        progress,
+        &CancelToken::new(),
+    )
+}
+
+pub fn install_loader_with_control<F>(
+    client: &Client,
+    paths: &GamePaths,
+    minecraft_version: &str,
+    loader: &LoaderRef,
+    java: Option<&Path>,
+    progress: F,
+    cancel: &CancelToken,
+) -> Result<LoaderInstallResult>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    cancel.check()?;
     match loader.kind {
         LoaderKind::NeoForge => {
             let java = java.context("安装 NeoForge 需要可用的 Java 21")?;
-            install_neoforge(
+            install_neoforge_controlled(
                 client,
                 paths,
                 minecraft_version,
                 &loader.version,
                 java,
                 progress,
+                cancel,
             )
         }
         LoaderKind::Forge => {
             let java = java.context("安装 Forge 需要可用的 Java 21")?;
-            install_forge(
+            install_forge_controlled(
                 client,
                 paths,
                 minecraft_version,
                 &loader.version,
                 java,
                 progress,
+                cancel,
             )
         }
-        LoaderKind::Fabric => install_profile_loader(
+        LoaderKind::Fabric => install_profile_loader_controlled(
             client,
             paths,
             minecraft_version,
             &loader.version,
             ProfileLoader::Fabric,
             progress,
+            cancel,
         ),
-        LoaderKind::Quilt => install_profile_loader(
+        LoaderKind::Quilt => install_profile_loader_controlled(
             client,
             paths,
             minecraft_version,
             &loader.version,
             ProfileLoader::Quilt,
             progress,
+            cancel,
         ),
         LoaderKind::Vanilla => bail!("LoaderRef 不能是 Vanilla"),
     }
@@ -97,11 +133,36 @@ pub fn install_neoforge<F>(
     minecraft_version: &str,
     loader_version: &str,
     java: &Path,
-    mut progress: F,
+    progress: F,
 ) -> Result<LoaderInstallResult>
 where
     F: FnMut(LoaderInstallProgress),
 {
+    install_neoforge_controlled(
+        client,
+        paths,
+        minecraft_version,
+        loader_version,
+        java,
+        progress,
+        &CancelToken::new(),
+    )
+}
+
+fn install_neoforge_controlled<F>(
+    client: &Client,
+    paths: &GamePaths,
+    minecraft_version: &str,
+    loader_version: &str,
+    java: &Path,
+    mut progress: F,
+    cancel: &CancelToken,
+) -> Result<LoaderInstallResult>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    cancel.check()?;
+    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
     validate_version_component(minecraft_version, "Minecraft 版本")?;
     validate_version_component(loader_version, "NeoForge 版本")?;
     if !java.is_file() {
@@ -121,7 +182,8 @@ where
         stage: "checking",
         message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
     });
-    install_version(client, paths, minecraft_version)?;
+    install_version_with_control(client, paths, minecraft_version, cancel)?;
+    cancel.check()?;
 
     if version_json.is_file()
         && patched_client.is_file()
@@ -131,7 +193,7 @@ where
             stage: "preparing",
             message: format!("NeoForge {loader_version} 已安装，正在校验运行库"),
         });
-        let version = prepare_local_version(client, paths, &loader_id)?;
+        let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
         return Ok(LoaderInstallResult {
             version,
             loader_id,
@@ -143,50 +205,45 @@ where
     let installer_url = format!(
         "{NEOFORGE_MAVEN}/net/neoforged/neoforge/{loader_version}/neoforge-{loader_version}-installer.jar"
     );
-    let installer_dir = paths
-        .root
-        .join("downloads")
-        .join("loaders")
-        .join("neoforge")
-        .join(loader_version);
-    fs::create_dir_all(&installer_dir)
-        .with_context(|| format!("创建加载器下载目录 {} 失败", installer_dir.display()))?;
-    let installer_path = installer_dir.join(format!("neoforge-{loader_version}-installer.jar"));
+    let installer_relative = format!(
+        "downloads/loaders/neoforge/{loader_version}/neoforge-{loader_version}-installer.jar"
+    );
+    let installer_path = paths::safe_destination(&paths.runtime_root, &installer_relative)?;
 
     progress(LoaderInstallProgress {
         stage: "downloading",
         message: format!("正在获取 NeoForge {loader_version} 安装器校验值"),
     });
-    let expected_sha256 = fetch_sha256(client, &installer_url)?;
+    let expected_sha256 = fetch_sha256(client, &installer_url, cancel)?;
     progress(LoaderInstallProgress {
         stage: "downloading",
         message: format!("正在下载 NeoForge {loader_version} 安装器"),
     });
-    http::download_if_needed_sha256(
+    let download_report = download_loader_installer(
         client,
+        paths,
+        &installer_relative,
         &installer_url,
-        &installer_path,
         Some(&expected_sha256),
-        None,
+        cancel,
     )?;
-    let installer_sha256 = http::sha256_file(&installer_path)?;
-    if !installer_sha256.eq_ignore_ascii_case(&expected_sha256) {
-        bail!("NeoForge 安装器 SHA-256 校验失败");
-    }
+    cancel.check()?;
+    let installer_sha256 = download_report.sha256;
 
-    let mut transaction = FileTransaction::new(&paths.root, "neoforge-loader")?;
+    let mut transaction = FileTransaction::new(&paths.runtime_root, "neoforge-loader")?;
     transaction.prepare_path(&version_dir)?;
-    transaction.prepare_path_preserve(&paths.root.join("launcher_profiles.json"))?;
-    ensure_launcher_profiles(&paths.root)?;
+    transaction.prepare_path_preserve(&paths.runtime_root.join("launcher_profiles.json"))?;
+    ensure_launcher_profiles(&paths.runtime_root)?;
 
     let log_path = loader_log_path(paths, &format!("neoforge-{loader_version}"));
     run_installer(
         java,
         &installer_path,
-        &paths.root,
+        &paths.runtime_root,
         &log_path,
         &format!("NeoForge {loader_version}"),
         &mut progress,
+        cancel,
     )?;
 
     if !version_json.is_file() || !patched_client.is_file() {
@@ -202,8 +259,9 @@ where
         stage: "preparing",
         message: "NeoForge 已安装，正在校验加载器运行库".to_string(),
     });
-    let version = prepare_local_version(client, paths, &loader_id)?;
+    let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
     write_complete_marker(&version_dir, LoaderKind::NeoForge, loader_version)?;
+    cancel.check()?;
     transaction.commit()?;
     Ok(LoaderInstallResult {
         version,
@@ -219,11 +277,36 @@ pub fn install_forge<F>(
     minecraft_version: &str,
     loader_version: &str,
     java: &Path,
-    mut progress: F,
+    progress: F,
 ) -> Result<LoaderInstallResult>
 where
     F: FnMut(LoaderInstallProgress),
 {
+    install_forge_controlled(
+        client,
+        paths,
+        minecraft_version,
+        loader_version,
+        java,
+        progress,
+        &CancelToken::new(),
+    )
+}
+
+fn install_forge_controlled<F>(
+    client: &Client,
+    paths: &GamePaths,
+    minecraft_version: &str,
+    loader_version: &str,
+    java: &Path,
+    mut progress: F,
+    cancel: &CancelToken,
+) -> Result<LoaderInstallResult>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    cancel.check()?;
+    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
     validate_version_component(minecraft_version, "Minecraft 版本")?;
     let loader_version = loader_version
         .trim()
@@ -239,7 +322,8 @@ where
         stage: "checking",
         message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
     });
-    install_version(client, paths, minecraft_version)?;
+    install_version_with_control(client, paths, minecraft_version, cancel)?;
+    cancel.check()?;
 
     if let Some(existing) =
         find_installed_loader_version(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
@@ -253,7 +337,7 @@ where
             stage: "preparing",
             message: format!("Forge {loader_version} 已安装，正在校验运行库"),
         });
-        let version = prepare_local_version(client, paths, &existing)?;
+        let version = prepare_local_version_with_control(client, paths, &existing, cancel)?;
         return Ok(LoaderInstallResult {
             version,
             loader_id: existing,
@@ -266,28 +350,22 @@ where
     let installer_url = format!(
         "{FORGE_MAVEN}/net/minecraftforge/forge/{minecraft_version}-{loader_version}/{installer_name}"
     );
-    let installer_dir = paths
-        .root
-        .join("downloads")
-        .join("loaders")
-        .join("forge")
-        .join(&loader_version);
-    fs::create_dir_all(&installer_dir)
-        .with_context(|| format!("创建加载器下载目录 {} 失败", installer_dir.display()))?;
-    let installer_path = installer_dir.join(&installer_name);
+    let installer_relative = format!("downloads/loaders/forge/{loader_version}/{installer_name}");
+    let installer_path = paths::safe_destination(&paths.runtime_root, &installer_relative)?;
 
     progress(LoaderInstallProgress {
         stage: "downloading",
         message: format!("正在获取 Forge {loader_version} 安装器校验值"),
     });
-    let installer_sha256 = fetch_forge_installer(client, &installer_url, &installer_path)?;
+    let installer_sha256 =
+        fetch_forge_installer(client, paths, &installer_relative, &installer_url, cancel)?;
 
-    let mut transaction = FileTransaction::new(&paths.root, "forge-loader")?;
+    let mut transaction = FileTransaction::new(&paths.runtime_root, "forge-loader")?;
     for candidate in forge_version_candidates(minecraft_version, &loader_version) {
         transaction.prepare_path(&paths.version_dir(&candidate))?;
     }
-    transaction.prepare_path_preserve(&paths.root.join("launcher_profiles.json"))?;
-    ensure_launcher_profiles(&paths.root)?;
+    transaction.prepare_path_preserve(&paths.runtime_root.join("launcher_profiles.json"))?;
+    ensure_launcher_profiles(&paths.runtime_root)?;
 
     let log_path = loader_log_path(
         paths,
@@ -296,10 +374,11 @@ where
     run_installer(
         java,
         &installer_path,
-        &paths.root,
+        &paths.runtime_root,
         &log_path,
         &format!("Forge {loader_version}"),
         &mut progress,
+        cancel,
     )?;
 
     let loader_id = find_installed_loader_version(
@@ -318,12 +397,13 @@ where
         stage: "preparing",
         message: "Forge 已安装，正在校验加载器运行库".to_string(),
     });
-    let version = prepare_local_version(client, paths, &loader_id)?;
+    let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
     write_complete_marker(
         &paths.version_dir(&loader_id),
         LoaderKind::Forge,
         &loader_version,
     )?;
+    cancel.check()?;
     transaction.commit()?;
     Ok(LoaderInstallResult {
         version,
@@ -339,17 +419,20 @@ enum ProfileLoader {
     Quilt,
 }
 
-fn install_profile_loader<F>(
+fn install_profile_loader_controlled<F>(
     client: &Client,
     paths: &GamePaths,
     minecraft_version: &str,
     loader_version: &str,
     loader: ProfileLoader,
     mut progress: F,
+    cancel: &CancelToken,
 ) -> Result<LoaderInstallResult>
 where
     F: FnMut(LoaderInstallProgress),
 {
+    cancel.check()?;
+    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
     validate_version_component(minecraft_version, "Minecraft 版本")?;
     validate_version_component(loader_version, "加载器版本")?;
     let (kind, prefix, meta) = match loader {
@@ -367,7 +450,8 @@ where
             loader_label(kind)
         ),
     });
-    install_version(client, paths, minecraft_version)?;
+    install_version_with_control(client, paths, minecraft_version, cancel)?;
+    cancel.check()?;
 
     if version_json.is_file() && complete_marker_matches(&version_dir, kind, loader_version) {
         progress(LoaderInstallProgress {
@@ -377,7 +461,7 @@ where
                 loader_label(kind)
             ),
         });
-        let version = prepare_local_version(client, paths, &loader_id)?;
+        let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
         return Ok(LoaderInstallResult {
             version,
             loader_id,
@@ -391,8 +475,10 @@ where
         message: format!("正在获取 {} {loader_version} Profile", loader_label(kind)),
     });
     let url = format!("{meta}/versions/loader/{minecraft_version}/{loader_version}/profile/json");
+    cancel.check()?;
     let mut profile = http::get_json::<Value>(client, &url)
         .with_context(|| format!("获取 {} Profile 失败", loader_label(kind)))?;
+    cancel.check()?;
     let inherits = profile.get("inheritsFrom").and_then(Value::as_str);
     if inherits != Some(minecraft_version) {
         bail!(
@@ -412,7 +498,7 @@ where
         .context("加载器 Profile 不是 JSON 对象")?;
     object.insert("id".to_string(), Value::String(loader_id.clone()));
 
-    let mut transaction = FileTransaction::new(&paths.root, prefix)?;
+    let mut transaction = FileTransaction::new(&paths.runtime_root, prefix)?;
     transaction.prepare_path(&version_dir)?;
     if let Some(parent) = version_json.parent() {
         fs::create_dir_all(parent)
@@ -439,8 +525,9 @@ where
         stage: "preparing",
         message: format!("{} 已下载，正在准备运行库", loader_label(kind)),
     });
-    let version = prepare_local_version(client, paths, &loader_id)?;
+    let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
     write_complete_marker(&version_dir, kind, loader_version)?;
+    cancel.check()?;
     transaction.commit()?;
     Ok(LoaderInstallResult {
         version,
@@ -457,10 +544,12 @@ fn run_installer<F>(
     log_path: &Path,
     label: &str,
     progress: &mut F,
+    cancel: &CancelToken,
 ) -> Result<()>
 where
     F: FnMut(LoaderInstallProgress),
 {
+    cancel.check()?;
     if let Some(parent) = log_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("创建加载器日志目录 {} 失败", parent.display()))?;
@@ -495,10 +584,18 @@ where
         if let Some(status) = child.try_wait().context("查询安装器状态失败")? {
             break status;
         }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            cancel.check()?;
+        }
         if started.elapsed() > INSTALLER_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("{label} 安装超时。日志：{}", log_path.display());
+            return Err(task_failure(
+                TaskErrorCode::Timeout,
+                format!("{label} 安装超时。日志：{}", log_path.display()),
+            ));
         }
         thread::sleep(Duration::from_millis(500));
     };
@@ -650,50 +747,104 @@ fn loader_log_path(paths: &GamePaths, name: &str) -> PathBuf {
 
 fn fetch_forge_installer(
     client: &Client,
+    paths: &GamePaths,
+    installer_relative: &str,
     installer_url: &str,
-    installer_path: &Path,
+    cancel: &CancelToken,
 ) -> Result<String> {
-    if let Ok(expected) = fetch_sha256(client, installer_url) {
-        http::download_if_needed_sha256(
-            client,
-            installer_url,
-            installer_path,
-            Some(&expected),
-            None,
-        )?;
-        let actual = http::sha256_file(installer_path)?;
-        if !actual.eq_ignore_ascii_case(&expected) {
-            bail!("Forge 安装器 SHA-256 校验失败");
-        }
-        return Ok(actual);
-    }
-
-    let expected = fetch_checksum(client, &format!("{installer_url}.sha1"), 40, "Forge SHA-1")?;
-    http::download_if_needed(client, installer_url, installer_path, Some(&expected), None)?;
-    let actual = http::sha1_file(installer_path)?;
-    if !actual.eq_ignore_ascii_case(&expected) {
-        bail!("Forge 安装器 SHA-1 校验失败");
-    }
-    Ok(format!("sha1:{actual}"))
+    cancel.check()?;
+    let expected = fetch_sha256(client, installer_url, cancel).with_context(|| {
+        format!("无法获取 Forge 安装器 SHA-256；已拒绝降级到 SHA-1：{installer_url}.sha256")
+    })?;
+    let report = download_loader_installer(
+        client,
+        paths,
+        installer_relative,
+        installer_url,
+        Some(&expected),
+        cancel,
+    )?;
+    cancel.check()?;
+    Ok(report.sha256)
 }
 
-fn fetch_sha256(client: &Client, artifact_url: &str) -> Result<String> {
-    fetch_checksum(client, &format!("{artifact_url}.sha256"), 64, "SHA-256")
+fn download_loader_installer(
+    client: &Client,
+    paths: &GamePaths,
+    relative: &str,
+    url: &str,
+    expected_sha256: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<download::DownloadReport> {
+    let mut item = DownloadItem::new(
+        &paths.runtime_root,
+        relative,
+        DownloadResourceKind::LoaderInstaller,
+    )
+    .with_timeout(INSTALLER_TIMEOUT)
+    .with_retries(2)
+    .with_overwrite(true)
+    .with_source(DownloadSource::new(url, DownloadSourceKind::Official));
+    if let Some(expected) = expected_sha256 {
+        item = item.with_sha256(expected);
+    } else {
+        bail!("加载器安装器缺少可验证的摘要");
+    }
+
+    download::download(client, &item, cancel, |_| {}).map_err(|error| {
+        if error.code() == TaskErrorCode::Cancelled {
+            task_failure(TaskErrorCode::Cancelled, "加载器安装器下载已取消")
+        } else {
+            anyhow::Error::new(error)
+        }
+    })
+}
+
+fn fetch_sha256(client: &Client, artifact_url: &str, cancel: &CancelToken) -> Result<String> {
+    fetch_checksum(
+        client,
+        &format!("{artifact_url}.sha256"),
+        64,
+        "SHA-256",
+        cancel,
+    )
 }
 
 fn fetch_checksum(
-    client: &Client,
+    _client: &Client,
     checksum_url: &str,
     length: usize,
     label: &str,
+    cancel: &CancelToken,
 ) -> Result<String> {
-    let response = client
+    cancel.check()?;
+    let client = http::client_with_timeout_and_redirects(
+        Duration::from_secs(30),
+        checksum_redirect_policy(),
+    )?;
+    let mut response = client
         .get(checksum_url)
         .send()
         .with_context(|| format!("GET {checksum_url}"))?
         .error_for_status()
         .with_context(|| format!("HTTP 状态异常：{checksum_url}"))?;
-    let text = response.text().context("读取安装器校验值失败")?;
+    validate_checksum_url(checksum_url, response.url())?;
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_CHECKSUM_RESPONSE_BYTES)
+    {
+        bail!("{label} 校验值响应过大");
+    }
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_CHECKSUM_RESPONSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("读取安装器校验值失败")?;
+    if bytes.len() as u64 > MAX_CHECKSUM_RESPONSE_BYTES {
+        bail!("{label} 校验值响应过大");
+    }
+    let text = std::str::from_utf8(&bytes).context("安装器校验值不是 UTF-8 文本")?;
     let hash = text
         .split_whitespace()
         .next()
@@ -703,6 +854,51 @@ fn fetch_checksum(
         bail!("{label} 格式无效");
     }
     Ok(hash)
+}
+
+fn checksum_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("checksum download exceeded the redirect limit");
+        }
+        let next = attempt.url();
+        if !matches!(next.scheme(), "http" | "https") || next.host_str().is_none() {
+            return attempt.error("checksum download redirected to an unsupported URL");
+        }
+        if next.username() != ""
+            || next
+                .as_str()
+                .split('/')
+                .nth(2)
+                .is_some_and(|authority| authority.contains('@'))
+        {
+            return attempt.error("checksum download redirected to a URL containing credentials");
+        }
+        if attempt.previous().iter().any(|url| url.scheme() == "https") && next.scheme() != "https"
+        {
+            return attempt.error("checksum download was redirected to insecure HTTP");
+        }
+        attempt.follow()
+    })
+}
+
+fn validate_checksum_url(original: &str, final_url: &url::Url) -> Result<()> {
+    if !matches!(final_url.scheme(), "http" | "https") || final_url.host_str().is_none() {
+        bail!("校验值下载重定向到了不支持的地址");
+    }
+    if final_url.username() != ""
+        || final_url
+            .as_str()
+            .split('/')
+            .nth(2)
+            .is_some_and(|authority| authority.contains('@'))
+    {
+        bail!("校验值下载重定向到了包含凭据的地址");
+    }
+    if original.starts_with("https://") && final_url.scheme() != "https" {
+        bail!("校验值下载从 HTTPS 降级到了 HTTP");
+    }
+    Ok(())
 }
 
 fn ensure_launcher_profiles(root: &Path) -> Result<()> {
@@ -902,5 +1098,41 @@ mod tests {
             "52.1.20"
         ));
         fs::remove_dir_all(directory).expect("remove marker directory");
+    }
+
+    #[test]
+    fn pre_cancelled_loader_install_stops_before_network_access() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-loader-cancel-{}-{unique}",
+            std::process::id()
+        ));
+        let paths = crate::paths::GamePaths::new(root.clone());
+        let client = crate::http::client().expect("build reqwest client");
+        let cancel = crate::task::CancelToken::new();
+        cancel.cancel();
+        let loader = crate::LoaderRef {
+            kind: LoaderKind::Fabric,
+            version: "0.16.14".to_string(),
+        };
+
+        let error = super::install_loader_with_control(
+            &client,
+            &paths,
+            "1.21.1",
+            &loader,
+            None,
+            |_| {},
+            &cancel,
+        )
+        .expect_err("pre-cancelled loader install must stop");
+
+        assert!(crate::task::is_cancelled_error(&error));
+        if root.exists() {
+            fs::remove_dir_all(root).expect("remove temporary root");
+        }
     }
 }
