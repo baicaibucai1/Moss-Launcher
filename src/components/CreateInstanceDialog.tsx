@@ -13,6 +13,7 @@ import {
   type PackInspection,
 } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
+import { isolationLabels as ISOLATION_LABELS } from "../lib/instancePreferences";
 import { usePackSource } from "../hooks/usePackSource";
 import { errorMessage, formatBytes, LOADER_LABELS } from "../lib/format";
 import { taskPhaseLabel, taskProgress, taskSpeed } from "../lib/tasks";
@@ -46,21 +47,6 @@ const LOADERS = ["forge", "neoForge", "fabric"] as const;
 function isLoader(id: InstanceTile): id is typeof LOADERS[number] {
   return LOADERS.some((kind) => kind === id);
 }
-
-const ISOLATION_LABELS = {
-  modded: {
-    label: "标准隔离",
-    hint: "独立保存模组、配置和存档，共享游戏运行库与资源。",
-  },
-  full: {
-    label: "完全隔离",
-    hint: "游戏数据与 versions、libraries、assets 全部位于实例目录。",
-  },
-  shared: {
-    label: "共享目录",
-    hint: "使用共享游戏根，可能影响默认实例；仅建议高级用户使用。",
-  },
-} as const;
 
 export function CreateInstanceDialog({
   open,

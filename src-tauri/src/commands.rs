@@ -4,7 +4,7 @@ use crate::tasks::AppTask;
 use crate::{AppState, BusyGuard};
 use anyhow::Context;
 use launcher_core::{
-    CancelToken, GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef,
+    CancelToken, GamePaths, InstalledVersion, IsolationMode, LaunchConfig, LoaderKind, LoaderRef,
     MinecraftProfile, PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
     TaskId, TaskSnapshot, authenticate_with_device_code, find_java, http, inspect_java,
     inspect_pack, install_loader_with_control, install_version_with_control, launch,
@@ -40,6 +40,7 @@ pub struct LauncherStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemMemoryStatus {
+    installed_mb: Option<u64>,
     total_mb: u64,
     available_mb: u64,
 }
@@ -192,6 +193,7 @@ pub fn get_system_memory() -> Result<SystemMemoryStatus, String> {
     let memory = crate::system_memory::read_system_memory()
         .ok_or_else(|| "无法读取系统内存信息".to_string())?;
     Ok(SystemMemoryStatus {
+        installed_mb: memory.installed_mb,
         total_mb: memory.total_mb,
         available_mb: memory.available_mb,
     })
@@ -386,6 +388,29 @@ pub fn update_instance_server(
     state
         .update_instance_server(&instance_id, &server, auto_join)
         .map_err(|error| format!("保存服务器地址失败: {error:#}"))
+}
+
+#[tauri::command]
+pub fn update_instance_isolation(
+    instance_id: String,
+    expected_isolation: String,
+    isolation: String,
+    state: State<'_, AppState>,
+) -> Result<InstanceView, String> {
+    let expected_isolation = parse_isolation_mode(&expected_isolation)?;
+    let isolation = parse_isolation_mode(&isolation)?;
+    state
+        .update_instance_isolation(instance_id.trim(), expected_isolation, isolation)
+        .map_err(|error| format!("切换实例隔离模式失败：{error:#}"))
+}
+
+fn parse_isolation_mode(value: &str) -> Result<IsolationMode, String> {
+    match value.trim() {
+        "shared" => Ok(IsolationMode::Shared),
+        "modded" => Ok(IsolationMode::Modded),
+        "full" => Ok(IsolationMode::Full),
+        _ => Err(format!("无效的隔离模式：{value}")),
+    }
 }
 
 #[tauri::command]
@@ -1691,7 +1716,7 @@ fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest,
 mod tests {
     use super::{
         ExitedPayload, JavaInstallPayload, LaunchRequest, LaunchStarted, StagePayload,
-        normalize_launch_request, recover_instance_before_launch,
+        normalize_launch_request, parse_isolation_mode, recover_instance_before_launch,
         validate_server_sync_write_target,
     };
 
@@ -1707,6 +1732,24 @@ mod tests {
             master_volume: None,
             client_id: None,
         }
+    }
+
+    #[test]
+    fn isolation_mode_arguments_are_parsed_with_chinese_errors() {
+        assert_eq!(
+            parse_isolation_mode(" shared ").unwrap(),
+            launcher_core::IsolationMode::Shared
+        );
+        assert_eq!(
+            parse_isolation_mode("modded").unwrap(),
+            launcher_core::IsolationMode::Modded
+        );
+        assert_eq!(
+            parse_isolation_mode("full").unwrap(),
+            launcher_core::IsolationMode::Full
+        );
+        let error = parse_isolation_mode("unknown").unwrap_err();
+        assert!(error.contains("无效的隔离模式"));
     }
 
     #[test]

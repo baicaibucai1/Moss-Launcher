@@ -18,7 +18,6 @@ import {
   RefreshIcon,
   SearchIcon,
   Spinner,
-  WarningIcon,
 } from "./Icons";
 import { Modal, Notice, StatusBadge } from "./Primitives";
 
@@ -84,6 +83,8 @@ export function ModrinthBrowser({
     [gameVersion, includeAlpha, includeBeta, loader, versions],
   );
 
+  const blockers = plan ? blockingIssues(plan) : [];
+  const warnings = plan?.conflicts.filter((issue) => !issue.blocking) ?? [];
   const recommended = compatibleVersions.find((v) => v.versionType === "release");
   useEffect(() => () => { detailId.current++; requestId.current++; }, []);
 
@@ -421,7 +422,7 @@ export function ModrinthBrowser({
                 installing ||
                 planBusy ||
                 !plan?.primary ||
-                planBlockingCount(plan) > 0
+                blockers.length > 0
               }
               onClick={() => void confirmInstall()}
             >
@@ -438,31 +439,28 @@ export function ModrinthBrowser({
         ) : (
           <div className="plan-summary">
             <PlanSection title="主要模组" entries={plan.primary ? [plan.primary] : []} />
-            <PlanSection title="必需依赖" entries={plan.required} />
-            <PlanSection title="可选依赖" entries={plan.optional} optional />
-            <PlanSection title="已满足" entries={plan.satisfied} satisfied />
-            <PlanSection title="内嵌依赖" entries={plan.embedded} embedded />
-            {planBlockingCount(plan) > 0 ? (
-              <Notice tone="danger" title="存在阻断问题">
+            {blockers.length > 0 ? (
+              <Notice tone="danger" title="暂时无法安装">
                 <ul className="recovery-issue-list">
-                  {blockingIssues(plan).map((issue, index) => (
-                    <li key={`${issue.kind}-${index}`}>
-                      <WarningIcon />
-                      {issue.message}
-                    </li>
-                  ))}
-                </ul>
-              </Notice>
-            ) : null}
-            {plan.conflicts.length > 0 ? (
-              <Notice tone="warning" title="需要保留的冲突">
-                <ul className="recovery-issue-list">
-                  {plan.conflicts.map((issue, index) => (
+                  {blockers.map((issue, index) => (
                     <li key={`${issue.kind}-${index}`}>{issue.message}</li>
                   ))}
                 </ul>
               </Notice>
             ) : null}
+            {warnings.length > 0 ? (
+              <Notice tone="warning" title="需要保留的冲突">
+                <ul className="recovery-issue-list">
+                  {warnings.map((issue, index) => (
+                    <li key={`${issue.kind}-${index}`}>{issue.message}</li>
+                  ))}
+                </ul>
+              </Notice>
+            ) : null}
+            <PlanSection title="必需依赖" entries={plan.required} />
+            <PlanSection title="可选依赖" entries={plan.optional} optional />
+            <PlanSection title="已满足" entries={plan.satisfied} satisfied />
+            <PlanSection title="内嵌依赖" entries={plan.embedded} embedded />
             <p className="plan-total">
               预计下载 {formatBytes(plan.totalBytes)} · {plan.downloadItems.length} 个文件
             </p>
@@ -519,10 +517,6 @@ function blockingIssues(plan: ModrinthPlan) {
     ...plan.conflicts,
     ...plan.cycles,
   ].filter((issue) => issue.blocking);
-}
-
-function planBlockingCount(plan: ModrinthPlan | null): number {
-  return plan ? blockingIssues(plan).length : 0;
 }
 
 function formatCount(value: number): string {

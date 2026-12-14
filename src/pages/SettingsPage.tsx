@@ -6,12 +6,12 @@ import {
   type GameSource,
   setCurseForgeApiKey,
 } from "../api";
+import { MemorySummary } from "../components/MemorySummary";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { errorMessage, formatMemoryMb } from "../lib/format";
 import { GAME_LANGUAGE_OPTIONS } from "../types";
 import {
   isGameLanguage,
-  recommendedMemoryRangeMb,
   resolveMemoryMb,
 } from "../lib/settings";
 import {
@@ -147,10 +147,6 @@ export function SettingsPage({ controller }: { controller: LauncherController })
 
   const curseforgeConfigured = status?.curseforgeKeyConfigured ?? false;
   const javaInstallLocked = busy !== null || instanceBusy || phase !== "idle";
-  const memoryRange = recommendedMemoryRangeMb(
-    systemMemory?.totalMb,
-    systemMemory?.availableMb,
-  );
   const effectiveMemoryMb = resolveMemoryMb(
     settings,
     systemMemory?.totalMb,
@@ -543,49 +539,9 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                     </div>
                   </div>
 
-                  {settings.memoryMode === "auto" ? (
+                  <MemorySummary system={systemMemory} allocated={effectiveMemoryMb} preview={!tauriRuntime} />
+                  {settings.memoryMode === "manual" && (
                     <>
-                      <div className="memory-device">
-                        <span>
-                          <span>机器内存</span>
-                          <strong>
-                            {systemMemory
-                              ? `${formatMemoryMb(systemMemory.availableMb)} 可用 / ${formatMemoryMb(systemMemory.totalMb)}`
-                              : "正在读取"}
-                          </strong>
-                        </span>
-                        <span>
-                          <span>推荐范围</span>
-                          <strong>
-                            {formatMemoryMb(memoryRange.minMb)} –{" "}
-                            {formatMemoryMb(memoryRange.maxMb)}
-                          </strong>
-                        </span>
-                      </div>
-                      <div className="memory-auto-note">
-                        <span>当前自动分配</span>
-                        <strong>{formatMemoryMb(effectiveMemoryMb)}</strong>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="memory-device">
-                        <span>
-                          <span>机器内存</span>
-                          <strong>
-                            {systemMemory
-                              ? `${formatMemoryMb(systemMemory.availableMb)} 可用 / ${formatMemoryMb(systemMemory.totalMb)}`
-                              : "正在读取"}
-                          </strong>
-                        </span>
-                        <span>
-                          <span>推荐范围</span>
-                          <strong>
-                            {formatMemoryMb(memoryRange.minMb)} –{" "}
-                            {formatMemoryMb(memoryRange.maxMb)}
-                          </strong>
-                        </span>
-                      </div>
                       <Field
                         label="手动内存"
                         hint={`当前 ${formatMemoryMb(effectiveMemoryMb)} · 启动时自动限制在 512 MB – 16 GB`}
@@ -594,7 +550,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                           className="range"
                           type="range"
                           min={512}
-                          max={8192}
+                          max={16384}
                           step={512}
                           value={settings.memoryMb}
                           aria-valuetext={formatMemoryMb(settings.memoryMb)}
@@ -607,7 +563,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                       </Field>
                       <div className="range-labels" aria-hidden="true">
                         <span>512 MB</span>
-                        <span>8 GB</span>
+                        <span>上限 16 GB</span>
                       </div>
                     </>
                   )}

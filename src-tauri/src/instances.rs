@@ -24,6 +24,8 @@ const MAX_INSTANCES: usize = 32;
 const PACK_INSTALL_STATE_DIR: &str = ".mossbridge";
 const PACK_INSTALL_PENDING_FILE: &str = "pack-install.pending";
 const PACK_INSTALL_COMPLETE_FILE: &str = "pack-install.complete";
+const TRANSACTION_STATE_DIR: &str = ".mossbridge-tx";
+const TRANSACTION_ROOT_LOCK_FILE: &str = "root.lock";
 
 fn default_auto_join() -> bool {
     true
@@ -140,6 +142,7 @@ pub struct InstanceView {
     pub jvm_args: Vec<String>,
     pub game_args: Vec<String>,
     pub isolation: IsolationMode,
+    pub isolation_options: Vec<IsolationMode>,
     pub managed_files_version: u64,
     pub install_state: InstanceInstallState,
     pub installed_version_id: Option<String>,
@@ -809,6 +812,146 @@ impl InstanceManager {
         }
         self.manifests.insert(id.to_string(), manifest);
         Ok(self.view(&self.store.instances[index]))
+    }
+
+    pub fn update_isolation(
+        &mut self,
+        instance_id: &str,
+        expected_isolation: IsolationMode,
+        isolation: IsolationMode,
+    ) -> Result<InstanceView> {
+        let id = instance_id.trim();
+        if id.is_empty() {
+            bail!("实例 ID 为空");
+        }
+        if id == DEFAULT_INSTANCE_ID {
+            bail!("默认实例固定使用 shared 隔离模式，不能切换");
+        }
+        let Some(index) = self
+            .store
+            .instances
+            .iter()
+            .position(|instance| instance.id == id)
+        else {
+            bail!("实例不存在：{id}");
+        };
+        if self.store.active_id != id {
+            bail!("只能切换当前实例的隔离模式；实例 {id} 已不是当前实例，请刷新后重试");
+        }
+        let record = self.store.instances[index].clone();
+        let current_manifest = self.manifest_for(&record);
+        if current_manifest.isolation != expected_isolation {
+            bail!(
+                "实例隔离模式已变化：期望 {}，当前为 {}，请刷新后重试",
+                isolation_name(expected_isolation),
+                isolation_name(current_manifest.isolation)
+            );
+        }
+        if current_manifest.isolation == IsolationMode::Shared || isolation == IsolationMode::Shared
+        {
+            bail!("当前版本不支持在 shared 与独立隔离模式之间切换，以免改变游戏根目录或混用存档");
+        }
+        if current_manifest.isolation == isolation {
+            bail!(
+                "实例已经处于 {} 隔离模式，无需重复切换",
+                isolation_name(isolation)
+            );
+        }
+        let Some(target) = isolation_target(current_manifest.isolation) else {
+            bail!("仅支持非默认独立实例在 modded 与 full 之间切换");
+        };
+        if isolation != target {
+            bail!("仅支持非默认独立实例在 modded 与 full 之间切换");
+        }
+        self.ensure_manifest_mutable(id)?;
+
+        let instance_root = self.instance_dir_for(&record);
+        ensure_safe_directory_path(&instance_root, true).with_context(|| {
+            format!(
+                "实例目录不安全，无法切换隔离模式：{}",
+                instance_root.display()
+            )
+        })?;
+        let disk_manifest = read_instance_manifest(&instance_root).with_context(|| {
+            format!("无法安全读取实例清单，可能已损坏或包含重解析点（实例：{id}）")
+        })?;
+        if disk_manifest != current_manifest {
+            bail!("实例清单已发生变化，请刷新实例状态后重试（实例：{id}）");
+        }
+        self.inspect_isolation_transition(&record, &disk_manifest, isolation)?;
+
+        let mut manifest = disk_manifest;
+        manifest.isolation = isolation;
+        manifest.touch();
+        write_instance_manifest(&instance_root, &manifest)
+            .with_context(|| format!("写入实例清单失败（实例：{id}）"))?;
+        self.manifests.insert(id.to_string(), manifest);
+        if let Err(index_error) = self.persist() {
+            return self.rollback_isolation_after_index_failure(
+                id,
+                &instance_root,
+                &current_manifest,
+                isolation,
+                index_error,
+            );
+        }
+        Ok(self.view(&self.store.instances[index]))
+    }
+
+    fn rollback_isolation_after_index_failure(
+        &mut self,
+        id: &str,
+        instance_root: &Path,
+        previous_manifest: &InstanceManifest,
+        attempted_isolation: IsolationMode,
+        index_error: anyhow::Error,
+    ) -> Result<InstanceView> {
+        match write_instance_manifest(instance_root, previous_manifest) {
+            Ok(()) => {
+                self.manifests
+                    .insert(id.to_string(), previous_manifest.clone());
+                Err(index_error.context("保存实例索引失败，已回滚实例清单隔离模式"))
+            }
+            Err(rollback_error) => {
+                log::error!(
+                    "could not roll back instance manifest for {id} after index write failure: {rollback_error:#}"
+                );
+                match read_instance_manifest(instance_root) {
+                    Ok(actual_manifest) if actual_manifest.id == id => {
+                        let actual_isolation = actual_manifest.isolation;
+                        let state_note = if actual_isolation == previous_manifest.isolation {
+                            "磁盘已保留原隔离模式"
+                        } else if actual_isolation == attempted_isolation {
+                            "磁盘已生效新隔离模式"
+                        } else {
+                            "磁盘清单已发生变化"
+                        };
+                        self.manifests.insert(id.to_string(), actual_manifest);
+                        Err(index_error.context(format!(
+                            "保存实例索引失败，且回滚实例清单失败：{rollback_error:#}；已按磁盘清单同步内存状态（{state_note}：{}）",
+                            isolation_name(actual_isolation)
+                        )))
+                    }
+                    Ok(_) => {
+                        let message = format!(
+                            "保存实例索引失败，且回滚实例清单失败：{rollback_error:#}；磁盘清单中的实例 ID 已变化，已阻止后续修改，请刷新实例列表检查"
+                        );
+                        self.immutable_manifests.insert(id.to_string());
+                        self.manifest_errors.insert(id.to_string(), message.clone());
+                        Err(index_error.context(message))
+                    }
+                    Err(read_error) => {
+                        let message = format!(
+                            "保存实例索引失败，且回滚实例清单失败：{rollback_error:#}；无法重新读取实例清单核验状态：{read_error:#}。已保留最后成功写入的隔离模式（{}）并阻止后续修改，请刷新实例列表检查",
+                            isolation_name(attempted_isolation)
+                        );
+                        self.immutable_manifests.insert(id.to_string());
+                        self.manifest_errors.insert(id.to_string(), message.clone());
+                        Err(index_error.context(message))
+                    }
+                }
+            }
+        }
     }
 
     pub fn remove(&mut self, id: &str, fallback_active: &str) -> Result<()> {
@@ -1835,6 +1978,7 @@ impl InstanceManager {
             jvm_args: manifest.jvm_args.clone(),
             game_args: manifest.game_args.clone(),
             isolation: manifest.isolation,
+            isolation_options: self.isolation_options_for(instance, &manifest),
             managed_files_version: manifest.managed_files_version,
             install_state,
             installed_version_id,
@@ -1869,15 +2013,89 @@ impl InstanceManager {
     }
 
     fn runtime_root_for(&self, record: &InstanceRecord) -> PathBuf {
-        if self
+        let isolation = self
             .manifests
             .get(&record.id)
-            .is_some_and(|manifest| manifest.isolation == IsolationMode::Full)
-        {
+            .map_or(IsolationMode::Modded, |manifest| manifest.isolation);
+        self.runtime_root_for_isolation(record, isolation)
+    }
+
+    fn runtime_root_for_isolation(
+        &self,
+        record: &InstanceRecord,
+        isolation: IsolationMode,
+    ) -> PathBuf {
+        if isolation == IsolationMode::Full {
             self.instance_dir_for(record).join(".runtime")
         } else {
             self.install_root.clone()
         }
+    }
+
+    fn isolation_options_for(
+        &self,
+        record: &InstanceRecord,
+        manifest: &InstanceManifest,
+    ) -> Vec<IsolationMode> {
+        if record.id == DEFAULT_INSTANCE_ID || self.immutable_manifests.contains(&record.id) {
+            return Vec::new();
+        }
+        let Some(target) = isolation_target(manifest.isolation) else {
+            return Vec::new();
+        };
+        let instance_root = self.instance_dir_for(record);
+        if ensure_safe_directory_path(&instance_root, true).is_err() {
+            return Vec::new();
+        }
+        match read_instance_manifest(&instance_root) {
+            Ok(live_manifest) if live_manifest == *manifest => {}
+            _ => return Vec::new(),
+        }
+        if self
+            .inspect_isolation_transition(record, manifest, target)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        vec![target]
+    }
+
+    fn inspect_isolation_transition(
+        &self,
+        record: &InstanceRecord,
+        manifest: &InstanceManifest,
+        target_isolation: IsolationMode,
+    ) -> Result<()> {
+        if let Some(issue) = self
+            .recovery_issues
+            .iter()
+            .find(|issue| issue.id == record.id)
+        {
+            bail!(
+                "实例仍存在未解决的恢复问题，拒绝切换隔离模式：{}",
+                issue.message
+            );
+        }
+        let instance_root = self.instance_dir_for(record);
+        ensure_safe_directory_path(&instance_root, true)
+            .with_context(|| format!("实例目录不安全：{}", instance_root.display()))?;
+        let current_runtime_root = self.runtime_root_for_isolation(record, manifest.isolation);
+        let target_runtime_root = self.runtime_root_for_isolation(record, target_isolation);
+        ensure_safe_directory_path(&current_runtime_root, false)
+            .with_context(|| format!("当前运行目录不安全：{}", current_runtime_root.display()))?;
+        ensure_safe_directory_path(&target_runtime_root, false)
+            .with_context(|| format!("目标运行目录不安全：{}", target_runtime_root.display()))?;
+
+        let mut roots = vec![instance_root];
+        for root in [current_runtime_root, target_runtime_root] {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        for root in roots {
+            ensure_no_pending_transactions(&root)?;
+        }
+        Ok(())
     }
 
     fn marker_root_for_id(&self, id: &str) -> PathBuf {
@@ -1989,6 +2207,116 @@ impl InstanceManager {
 
 fn regular_file_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+fn isolation_name(isolation: IsolationMode) -> &'static str {
+    match isolation {
+        IsolationMode::Shared => "shared",
+        IsolationMode::Modded => "modded",
+        IsolationMode::Full => "full",
+    }
+}
+
+fn isolation_target(isolation: IsolationMode) -> Option<IsolationMode> {
+    match isolation {
+        IsolationMode::Modded => Some(IsolationMode::Full),
+        IsolationMode::Full => Some(IsolationMode::Modded),
+        IsolationMode::Shared => None,
+    }
+}
+
+fn ensure_safe_directory_path(path: &Path, require_exists: bool) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("目录必须是绝对路径：{}", path.display());
+    }
+    let mut current = PathBuf::new();
+    let mut missing = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                current.push(component.as_os_str());
+            }
+            std::path::Component::Normal(_) => {
+                current.push(component.as_os_str());
+                if missing {
+                    continue;
+                }
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if is_link_or_reparse(&metadata) => {
+                        bail!("目录路径包含符号链接或重解析点：{}", current.display());
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        bail!("目录路径中的组件不是目录：{}", current.display());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("检查目录 {} 失败", current.display()));
+                    }
+                }
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                bail!("目录路径包含非法组件：{}", path.display());
+            }
+        }
+    }
+    if require_exists && missing {
+        bail!("目录不存在：{}", path.display());
+    }
+    Ok(())
+}
+
+fn ensure_no_pending_transactions(root: &Path) -> Result<()> {
+    let transactions = root.join(TRANSACTION_STATE_DIR);
+    let metadata = match fs::symlink_metadata(&transactions) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("检查事务目录 {} 失败", transactions.display()));
+        }
+    };
+    if is_link_or_reparse(&metadata) {
+        bail!(
+            "事务目录包含符号链接或重解析点，拒绝切换隔离模式：{}",
+            transactions.display()
+        );
+    }
+    if !metadata.is_dir() {
+        bail!("事务目录不是普通目录：{}", transactions.display());
+    }
+    let entries = fs::read_dir(&transactions)
+        .with_context(|| format!("读取事务目录 {} 失败", transactions.display()))?;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("读取事务条目 {} 失败", transactions.display()))?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("检查事务条目 {} 失败", path.display()))?;
+        if is_link_or_reparse(&metadata) {
+            bail!(
+                "事务目录包含符号链接或重解析点，拒绝切换隔离模式：{}",
+                path.display()
+            );
+        }
+        if entry.file_name().to_str() == Some(TRANSACTION_ROOT_LOCK_FILE) && metadata.is_file() {
+            continue;
+        }
+        if metadata.is_dir() {
+            bail!(
+                "实例目录存在未完成事务，拒绝切换隔离模式：{}",
+                path.display()
+            );
+        }
+        bail!(
+            "实例事务目录存在未识别残留，拒绝切换隔离模式：{}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn record_from_manifest(manifest: &InstanceManifest, default_server: &str) -> InstanceRecord {
@@ -2764,6 +3092,18 @@ mod tests {
         manager.instance_dir_for(record)
     }
 
+    fn write_complete_runtime(root: &Path, version: &str) {
+        let paths = launcher_core::GamePaths::new(root.to_path_buf());
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.version_dir(version)).unwrap();
+        fs::write(
+            paths.version_json(version),
+            serde_json::to_vec(&serde_json::json!({"id": version})).unwrap(),
+        )
+        .unwrap();
+        fs::write(paths.version_jar(version), b"runtime-jar").unwrap();
+    }
+
     #[test]
     fn creates_switches_and_persists_instances() {
         let temporary = TemporaryDirectory::new("persist");
@@ -3033,6 +3373,21 @@ mod tests {
                     Some(true),
                 )
                 .is_err()
+        );
+        assert!(
+            reloaded
+                .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full,)
+                .is_err()
+        );
+        assert!(
+            reloaded
+                .list()
+                .instances
+                .into_iter()
+                .find(|instance| instance.id == created.id)
+                .unwrap()
+                .isolation_options
+                .is_empty()
         );
         assert_eq!(fs::read(&path).unwrap(), expected);
     }
@@ -4195,6 +4550,499 @@ mod tests {
     }
 
     #[test]
+    fn isolation_options_are_computed_for_each_view_and_serialized() {
+        let temporary = TemporaryDirectory::new("isolation-options");
+        let install_root = temporary.install_root();
+        let mut manager = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
+
+        let default_view = manager.active_view().unwrap();
+        assert!(default_view.isolation_options.is_empty());
+        assert_eq!(
+            serde_json::to_value(&default_view).unwrap()["isolationOptions"],
+            serde_json::json!([])
+        );
+
+        let mut shared_request = request("共享", "shared.example.com:25565");
+        shared_request.isolation = IsolationMode::Shared;
+        let shared_view = manager.create(&shared_request).unwrap();
+        assert!(shared_view.isolation_options.is_empty());
+
+        let mut modded_request = request("可切换", "switch.example.com:25565");
+        modded_request.isolation = IsolationMode::Modded;
+        let modded_view = manager.create(&modded_request).unwrap();
+        assert_eq!(modded_view.isolation_options, vec![IsolationMode::Full]);
+        assert_eq!(
+            serde_json::to_value(&modded_view).unwrap()["isolationOptions"],
+            serde_json::json!(["full"])
+        );
+
+        manager.switch("default").unwrap();
+        let listed_modded = manager
+            .list()
+            .instances
+            .into_iter()
+            .find(|instance| instance.id == modded_view.id)
+            .unwrap();
+        assert_eq!(listed_modded.isolation_options, vec![IsolationMode::Full]);
+
+        let switched_view = manager.switch(&modded_view.id).unwrap();
+        assert_eq!(switched_view.isolation_options, vec![IsolationMode::Full]);
+
+        let full_view = manager
+            .update_isolation(&modded_view.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap();
+        assert_eq!(full_view.isolation_options, vec![IsolationMode::Modded]);
+        assert_eq!(
+            serde_json::to_value(&full_view).unwrap()["isolationOptions"],
+            serde_json::json!(["modded"])
+        );
+
+        let renamed = manager.rename(&modded_view.id, "已切换").unwrap();
+        assert_eq!(renamed.isolation_options, vec![IsolationMode::Modded]);
+        let updated_server = manager
+            .update_server_for(&modded_view.id, "updated.example.com:25565")
+            .unwrap();
+        assert_eq!(
+            updated_server.isolation_options,
+            vec![IsolationMode::Modded]
+        );
+        let reloaded =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        assert_eq!(
+            reloaded.active_view().unwrap().isolation_options,
+            vec![IsolationMode::Modded]
+        );
+    }
+
+    #[test]
+    fn modded_and_full_switching_preserves_data_caches_and_reloads_state() {
+        let temporary = TemporaryDirectory::new("isolation-round-trip");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let mut create_request = request("往返切换", "roundtrip.example.com:25565");
+        create_request.isolation = IsolationMode::Modded;
+        create_request.account = Some("server:https://accounts.example.com".to_string());
+        create_request.java = InstanceJavaConfig {
+            path: Some("C:\\Java\\bin\\java.exe".to_string()),
+            major: Some(21),
+        };
+        create_request.memory_mb = Some(6144);
+        create_request.jvm_args = vec!["-XX:+UseG1GC".to_string()];
+        create_request.game_args = vec!["--demo".to_string()];
+        let created = manager.create(&create_request).unwrap();
+        let game_root = PathBuf::from(&created.game_root);
+        let initial_manifest = read_instance_manifest(&game_root).unwrap();
+        let user_files = [
+            ("saves/world/level.dat", b"world-save".as_slice()),
+            ("config/client.toml", b"client-config".as_slice()),
+            ("mods/example.jar", b"mod-jar".as_slice()),
+        ];
+        for (relative, bytes) in user_files {
+            let path = game_root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        write_complete_runtime(&install_root, "1.21.1");
+        let shared_cache = install_root.join("libraries/shared-cache.jar");
+        fs::write(&shared_cache, b"shared-cache").unwrap();
+
+        let modded = manager.active_view().unwrap();
+        assert_eq!(modded.isolation, IsolationMode::Modded);
+        assert_eq!(modded.install_state, InstanceInstallState::Ready);
+        assert_eq!(modded.isolation_options, vec![IsolationMode::Full]);
+
+        let full = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap();
+        let private_runtime = game_root.join(".runtime");
+        assert_eq!(full.isolation, IsolationMode::Full);
+        assert_eq!(full.game_root, created.game_root);
+        assert_eq!(full.runtime_root, private_runtime.to_string_lossy());
+        assert_eq!(full.install_state, InstanceInstallState::Missing);
+        assert_eq!(full.isolation_options, vec![IsolationMode::Modded]);
+        assert_eq!(fs::read(&shared_cache).unwrap(), b"shared-cache");
+        for (relative, bytes) in user_files {
+            assert_eq!(fs::read(game_root.join(relative)).unwrap(), bytes);
+        }
+        let full_manifest = read_instance_manifest(&game_root).unwrap();
+        assert_eq!(full_manifest.isolation, IsolationMode::Full);
+        assert_eq!(full_manifest.created_at, initial_manifest.created_at);
+        assert_eq!(
+            full_manifest.managed_files_version,
+            initial_manifest.managed_files_version
+        );
+        assert_eq!(full_manifest.account, initial_manifest.account);
+        assert_eq!(full_manifest.java, initial_manifest.java);
+        assert_eq!(full_manifest.memory_mb, 6144);
+        assert_eq!(full_manifest.jvm_args, vec!["-XX:+UseG1GC"]);
+        assert_eq!(full_manifest.game_args, vec!["--demo"]);
+
+        write_complete_runtime(&private_runtime, "1.21.1");
+        let private_cache = private_runtime.join("libraries/private-cache.jar");
+        fs::write(&private_cache, b"private-cache").unwrap();
+        assert_eq!(
+            manager.active_view().unwrap().install_state,
+            InstanceInstallState::Ready
+        );
+
+        drop(manager);
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let reloaded_full = manager.active_view().unwrap();
+        assert_eq!(reloaded_full.isolation, IsolationMode::Full);
+        assert_eq!(reloaded_full.game_root, created.game_root);
+        assert_eq!(
+            reloaded_full.runtime_root,
+            private_runtime.to_string_lossy()
+        );
+        assert_eq!(reloaded_full.install_state, InstanceInstallState::Ready);
+        assert_eq!(reloaded_full.isolation_options, vec![IsolationMode::Modded]);
+
+        let switched_back = manager
+            .update_isolation(&created.id, IsolationMode::Full, IsolationMode::Modded)
+            .unwrap();
+        assert_eq!(switched_back.isolation, IsolationMode::Modded);
+        assert_eq!(switched_back.game_root, created.game_root);
+        assert_eq!(switched_back.runtime_root, install_root.to_string_lossy());
+        assert_eq!(switched_back.install_state, InstanceInstallState::Ready);
+        assert_eq!(switched_back.isolation_options, vec![IsolationMode::Full]);
+        for (relative, bytes) in user_files {
+            assert_eq!(fs::read(game_root.join(relative)).unwrap(), bytes);
+        }
+        assert_eq!(fs::read(&shared_cache).unwrap(), b"shared-cache");
+        assert_eq!(fs::read(&private_cache).unwrap(), b"private-cache");
+        assert!(private_runtime.join("versions/1.21.1/1.21.1.jar").is_file());
+
+        drop(manager);
+        let reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
+        let view = reloaded.active_view().unwrap();
+        assert_eq!(view.isolation, IsolationMode::Modded);
+        assert_eq!(
+            view.runtime_root,
+            temporary.install_root().to_string_lossy()
+        );
+        assert_eq!(view.isolation_options, vec![IsolationMode::Full]);
+    }
+
+    #[test]
+    fn switching_to_a_missing_runtime_reports_missing_until_files_exist() {
+        let temporary = TemporaryDirectory::new("isolation-missing-runtime");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let mut create_request = request("缺少运行库", "missing.example.com:25565");
+        create_request.isolation = IsolationMode::Full;
+        let created = manager.create(&create_request).unwrap();
+        let private_runtime = PathBuf::from(&created.runtime_root);
+        write_complete_runtime(&private_runtime, "1.21.1");
+        assert_eq!(
+            manager.active_view().unwrap().install_state,
+            InstanceInstallState::Ready
+        );
+
+        let modded = manager
+            .update_isolation(&created.id, IsolationMode::Full, IsolationMode::Modded)
+            .unwrap();
+        assert_eq!(modded.runtime_root, install_root.to_string_lossy());
+        assert_eq!(modded.install_state, InstanceInstallState::Missing);
+        assert!(modded.installed_version_id.is_none());
+        assert!(private_runtime.join("versions/1.21.1/1.21.1.jar").is_file());
+
+        let shared_paths = launcher_core::GamePaths::new(install_root.clone());
+        shared_paths.ensure().unwrap();
+        fs::create_dir_all(shared_paths.version_dir("1.21.1")).unwrap();
+        fs::write(
+            shared_paths.version_json("1.21.1"),
+            serde_json::to_vec(&serde_json::json!({"id": "1.21.1"})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manager.active_view().unwrap().install_state,
+            InstanceInstallState::NeedsRepair
+        );
+
+        write_complete_runtime(&install_root, "1.21.1");
+        assert_eq!(
+            manager.active_view().unwrap().install_state,
+            InstanceInstallState::Ready
+        );
+        let full = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap();
+        assert_eq!(full.install_state, InstanceInstallState::Ready);
+        assert_eq!(full.runtime_root, private_runtime.to_string_lossy());
+    }
+
+    #[test]
+    fn isolation_updates_reject_default_shared_stale_and_inactive_requests() {
+        let temporary = TemporaryDirectory::new("isolation-rejections");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+
+        let error = manager
+            .update_isolation("default", IsolationMode::Shared, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("默认实例"));
+        manager.switch("default").unwrap();
+
+        let mut shared_request = request("共享实例", "shared.example.com:25565");
+        shared_request.isolation = IsolationMode::Shared;
+        let shared = manager.create(&shared_request).unwrap();
+        assert!(shared.isolation_options.is_empty());
+        let error = manager
+            .update_isolation(&shared.id, IsolationMode::Shared, IsolationMode::Modded)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("shared"));
+
+        let mut modded_request = request("独立实例", "modded.example.com:25565");
+        modded_request.isolation = IsolationMode::Modded;
+        let modded = manager.create(&modded_request).unwrap();
+        let error = manager
+            .update_isolation(&modded.id, IsolationMode::Modded, IsolationMode::Shared)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("shared"));
+
+        let stale = manager
+            .update_isolation(&modded.id, IsolationMode::Full, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{stale:#}").contains("已变化"));
+        let same = manager
+            .update_isolation(&modded.id, IsolationMode::Modded, IsolationMode::Modded)
+            .unwrap_err();
+        assert!(format!("{same:#}").contains("已经处于"));
+
+        manager.switch("default").unwrap();
+        let inactive = manager
+            .update_isolation(&modded.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        let inactive_message = format!("{inactive:#}");
+        assert!(inactive_message.contains("当前实例"));
+        assert!(inactive_message.contains("不是当前实例"));
+        assert_eq!(
+            read_instance_manifest(&instance_dir(&manager, &modded.id))
+                .unwrap()
+                .isolation,
+            IsolationMode::Modded
+        );
+        assert_eq!(
+            manager
+                .list()
+                .instances
+                .into_iter()
+                .find(|instance| instance.id == shared.id)
+                .unwrap()
+                .isolation,
+            IsolationMode::Shared
+        );
+    }
+
+    #[test]
+    fn isolation_update_rolls_back_manifest_and_memory_when_index_write_fails() {
+        let temporary = TemporaryDirectory::new("isolation-rollback");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let mut create_request = request("写入失败", "rollback.example.com:25565");
+        create_request.isolation = IsolationMode::Modded;
+        create_request.memory_mb = Some(5120);
+        let created = manager.create(&create_request).unwrap();
+        let instance_root = instance_dir(&manager, &created.id);
+        let manifest_path = instance_root.join(INSTANCE_MANIFEST_RELATIVE_PATH);
+        let previous_manifest = read_instance_manifest(&instance_root).unwrap();
+        let store_path = temporary.0.join("instances.json");
+        let previous_index = fs::read(&store_path).unwrap();
+        fs::remove_file(&store_path).unwrap();
+        fs::create_dir(&store_path).unwrap();
+
+        let error = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("保存实例索引失败"));
+        assert!(message.contains("已回滚"));
+        assert_eq!(
+            manager.active_view().unwrap().isolation,
+            IsolationMode::Modded
+        );
+        assert_eq!(
+            manager.active_view().unwrap().isolation_options,
+            vec![IsolationMode::Full]
+        );
+        assert_eq!(
+            read_instance_manifest(&instance_root).unwrap(),
+            previous_manifest
+        );
+        assert!(manifest_path.is_file());
+        assert!(!instance_root.join(".runtime").exists());
+
+        fs::remove_dir(&store_path).unwrap();
+        fs::write(&store_path, previous_index).unwrap();
+        drop(manager);
+        let reloaded =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let view = reloaded.active_view().unwrap();
+        assert_eq!(view.isolation, IsolationMode::Modded);
+        assert_eq!(view.memory_mb, 5120);
+        assert_eq!(view.isolation_options, vec![IsolationMode::Full]);
+    }
+
+    #[test]
+    fn isolation_failed_rollback_keeps_last_written_state_and_blocks_further_changes() {
+        let temporary = TemporaryDirectory::new("isolation-rollback-failure");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let created = manager
+            .create(&request("回滚失败", "rollback-failure.example.com:25565"))
+            .unwrap();
+        let instance_root = instance_dir(&manager, &created.id);
+        let previous_manifest = read_instance_manifest(&instance_root).unwrap();
+        let mut attempted_manifest = previous_manifest.clone();
+        attempted_manifest.isolation = IsolationMode::Full;
+        attempted_manifest.touch();
+        write_instance_manifest(&instance_root, &attempted_manifest).unwrap();
+        manager
+            .manifests
+            .insert(created.id.clone(), attempted_manifest.clone());
+
+        let manifest_dir = instance_root.join(".mossbridge");
+        fs::rename(&manifest_dir, instance_root.join(".mossbridge-saved")).unwrap();
+        fs::write(&manifest_dir, b"blocked").unwrap();
+
+        let error = manager
+            .rollback_isolation_after_index_failure(
+                &created.id,
+                &instance_root,
+                &previous_manifest,
+                IsolationMode::Full,
+                anyhow::anyhow!("模拟索引写入失败"),
+            )
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("索引写入失败"));
+        assert!(message.contains("回滚实例清单失败"));
+        assert!(message.contains("阻止后续修改"));
+
+        let view = manager.active_view().unwrap();
+        assert_eq!(view.isolation, IsolationMode::Full);
+        assert!(view.isolation_options.is_empty());
+        assert!(view.manifest_error.is_some());
+        assert_eq!(
+            manager.manifests.get(&created.id).unwrap(),
+            &attempted_manifest
+        );
+        assert!(manager.immutable_manifests.contains(&created.id));
+    }
+
+    #[test]
+    fn isolation_switch_preserves_interrupted_install_marker() {
+        let temporary = TemporaryDirectory::new("isolation-interrupted-install");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let created = manager
+            .create(&request("中断安装", "interrupted.example.com:25565"))
+            .unwrap();
+        let instance_root = instance_dir(&manager, &created.id);
+        launcher_core::interrupt_game_install(&instance_root, &created.id).unwrap();
+        let marker = instance_root.join(launcher_core::GAME_INSTALL_STATE_RELATIVE_PATH);
+        let marker_bytes = fs::read(&marker).unwrap();
+        assert_eq!(
+            manager.active_view().unwrap().install_state,
+            InstanceInstallState::Interrupted
+        );
+
+        let full = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap();
+        assert_eq!(full.install_state, InstanceInstallState::Interrupted);
+        assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+        assert_eq!(full.isolation_options, vec![IsolationMode::Modded]);
+
+        drop(manager);
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let reloaded = manager.active_view().unwrap();
+        assert_eq!(reloaded.isolation, IsolationMode::Full);
+        assert_eq!(reloaded.install_state, InstanceInstallState::Interrupted);
+        assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+
+        let modded = manager
+            .update_isolation(&created.id, IsolationMode::Full, IsolationMode::Modded)
+            .unwrap();
+        assert_eq!(modded.install_state, InstanceInstallState::Interrupted);
+        assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+    }
+
+    #[test]
+    fn isolation_switch_rejects_pending_transactions_and_preserves_evidence() {
+        let temporary = TemporaryDirectory::new("isolation-pending-transaction");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let created = manager
+            .create(&request("未完成事务", "transaction.example.com:25565"))
+            .unwrap();
+        let instance_root = instance_dir(&manager, &created.id);
+
+        let shared_workspace = install_root.join(".mossbridge-tx/crashed-shared");
+        fs::create_dir_all(&shared_workspace).unwrap();
+        fs::write(shared_workspace.join("journal.json"), b"{broken").unwrap();
+        assert!(manager.active_view().unwrap().isolation_options.is_empty());
+        let error = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("未完成事务"));
+        assert!(shared_workspace.join("journal.json").is_file());
+        assert_eq!(
+            read_instance_manifest(&instance_root).unwrap().isolation,
+            IsolationMode::Modded
+        );
+        fs::remove_dir_all(&shared_workspace).unwrap();
+
+        let private_workspace = instance_root.join(".runtime/.mossbridge-tx/crashed-private");
+        fs::create_dir_all(&private_workspace).unwrap();
+        fs::write(private_workspace.join("journal.json"), b"{broken").unwrap();
+        assert!(manager.active_view().unwrap().isolation_options.is_empty());
+        let error = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("未完成事务"));
+        assert!(private_workspace.join("journal.json").is_file());
+        fs::remove_dir_all(&private_workspace).unwrap();
+
+        let full = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap();
+        assert_eq!(full.isolation, IsolationMode::Full);
+    }
+
+    #[test]
+    fn isolation_switch_rejects_corrupted_manifest_without_overwriting_it() {
+        let temporary = TemporaryDirectory::new("isolation-corrupt-manifest");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let created = manager
+            .create(&request("损坏清单", "corrupt.example.com:25565"))
+            .unwrap();
+        let instance_root = instance_dir(&manager, &created.id);
+        let manifest_path = instance_root.join(INSTANCE_MANIFEST_RELATIVE_PATH);
+        let corrupted = b"{not valid manifest".as_slice();
+        fs::write(&manifest_path, corrupted).unwrap();
+
+        assert!(manager.active_view().unwrap().isolation_options.is_empty());
+        let error = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("实例清单"));
+        assert!(message.contains("损坏"));
+        assert_eq!(fs::read(&manifest_path).unwrap(), corrupted);
+        assert_eq!(
+            manager.active_view().unwrap().isolation,
+            IsolationMode::Modded
+        );
+    }
+
+    #[test]
     fn default_instance_manifest_is_repaired_to_shared() {
         let temporary = TemporaryDirectory::new("default-shared-manifest");
         let install_root = temporary.install_root();
@@ -4356,5 +5204,38 @@ mod tests {
                 .is_file(),
             "recovery must not follow a junction into its target"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolation_switch_rejects_reparse_point_runtime_directory() {
+        let temporary = TemporaryDirectory::new("isolation-runtime-junction");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let created = manager
+            .create(&request("重解析点", "junction.example.com:25565"))
+            .unwrap();
+        let instance_root = instance_dir(&manager, &created.id);
+        let outside = temporary.0.join("outside-runtime");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+        let runtime_link = instance_root.join(".runtime");
+        if !create_directory_junction(&runtime_link, &outside) {
+            eprintln!("skipping isolation junction test: could not create a directory junction");
+            return;
+        }
+
+        assert!(manager.active_view().unwrap().isolation_options.is_empty());
+        let error = manager
+            .update_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("重解析点") || message.contains("符号链接"));
+        assert_eq!(
+            read_instance_manifest(&instance_root).unwrap().isolation,
+            IsolationMode::Modded
+        );
+        assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(), b"keep");
+        fs::remove_dir(&runtime_link).unwrap();
     }
 }

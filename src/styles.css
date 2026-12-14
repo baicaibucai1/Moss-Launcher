@@ -1116,36 +1116,6 @@ a {
   box-shadow: 0 1px 5px #0001;
 }
 
-.memory-device {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-2);
-}
-
-.memory-device > span {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.46);
-}
-
-.memory-device > span > span {
-  color: var(--muted);
-  font-size: var(--font-xs);
-}
-
-.memory-device strong {
-  overflow: hidden;
-  color: var(--text-soft);
-  font-size: var(--font-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .settings-subsection-heading {
   display: flex;
   margin-top: 26px;
@@ -2627,24 +2597,6 @@ a {
   font-size: var(--font-xs);
 }
 
-.memory-auto-note {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: 10px 12px;
-  color: var(--muted);
-  font-size: var(--font-sm);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.58);
-}
-
-.memory-auto-note strong {
-  color: var(--accent-strong);
-  font-size: var(--font-md);
-}
-
 .settings-status-row {
   display: flex;
   flex-wrap: wrap;
@@ -3729,6 +3681,16 @@ a {
   gap: var(--space-3);
 }
 
+.plan-summary .recovery-issue-list li {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.plan-summary .recovery-issue-list li + li {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
 .plan-section h3 {
   margin: 0 0 4px;
   font-size: var(--font-sm);
@@ -3751,6 +3713,8 @@ a {
 
 .plan-section li {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   justify-content: space-between;
   gap: var(--space-2);
   border-bottom: 1px solid var(--border);
@@ -3759,7 +3723,6 @@ a {
 
 .plan-section li small {
   color: var(--muted);
-  white-space: nowrap;
 }
 
 .plan-total {

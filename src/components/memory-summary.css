@@ -1,0 +1,17 @@
+.memory-summary dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  padding: 16px 0;
+  border-radius: 12px;
+  background: var(--surface-soft);
+  font-variant-numeric: tabular-nums;
+}
+.memory-summary dl > div { text-align: center; }
+.memory-summary dl > div + div { border-left: 1px solid var(--border); }
+.memory-summary dt, .memory-caption, .memory-caution { font-size: 13px; color: var(--muted); }
+.memory-summary dd { font-size: clamp(16px, 3.9vw, 24px); font-weight: 650; margin: 5px 0 0; }
+.memory-summary output { color: #cd4300; }
+.memory-caption { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; }
+.memory-caption span:last-child { margin-left: auto; }
+.memory-caution { color: #a34108; margin-top: 8px; }

@@ -172,6 +172,35 @@ impl AppState {
             .update_server_for_with_auto_join(id, server, auto_join)
     }
 
+    pub(crate) fn update_instance_isolation(
+        &self,
+        instance_id: &str,
+        expected_isolation: launcher_core::IsolationMode,
+        isolation: launcher_core::IsolationMode,
+    ) -> anyhow::Result<instances::InstanceView> {
+        let _busy = BusyGuard::acquire(self).context(
+            "已有运行中的游戏或任务，或启动器正在退出，请等待当前操作结束后再切换隔离模式",
+        )?;
+        let _gate = self
+            .busy_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut instances = self
+            .instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("实例状态锁已损坏，无法切换隔离模式"))?;
+        if self.exit_requested.load(Ordering::Acquire) {
+            anyhow::bail!("启动器正在退出，已取消切换实例隔离模式");
+        }
+        if self.tasks.has_active_tasks() {
+            anyhow::bail!("仍有任务正在进行，请等待任务结束后再切换隔离模式");
+        }
+        if self.active_launch()?.is_some() {
+            anyhow::bail!("游戏中正在运行，请先退出游戏再切换隔离模式");
+        }
+        instances.update_isolation(instance_id, expected_isolation, isolation)
+    }
+
     pub(crate) fn remove_instance(&self, id: &str, fallback_active: &str) -> anyhow::Result<()> {
         self.instances
             .write()
@@ -589,6 +618,7 @@ pub fn run() {
             commands::switch_instance,
             commands::create_instance,
             commands::update_instance_server,
+            commands::update_instance_isolation,
             commands::rename_instance,
             commands::copy_instance,
             commands::delete_instance,
@@ -933,8 +963,8 @@ mod tests {
         ActiveLaunch, AppState, acquire_launcher_instance_lock, process_creation_time,
         process_is_alive, resolve_default_data_root,
     };
-    use crate::instances::{DEFAULT_SERVER_ADDRESS, InstanceManager};
-    use launcher_core::ServerAccountStore;
+    use crate::instances::{CreateInstanceRequest, DEFAULT_SERVER_ADDRESS, InstanceManager};
+    use launcher_core::{InstanceJavaConfig, IsolationMode, ServerAccountStore};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
@@ -1023,6 +1053,85 @@ mod tests {
         prepare.cancel();
         assert_eq!(state.active_instance().unwrap().name, "renamed");
         state.rename_instance(&id, "idle").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn instance_isolation_update_rejects_busy_task_game_and_exit_states() {
+        let root = temporary_app_data("isolation-task-gate");
+        let install_root = root.join("minecraft");
+        fs::create_dir_all(&install_root).unwrap();
+        let manager = InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let accounts = ServerAccountStore::load(root.join("accounts.json")).unwrap();
+        let state = AppState::new(install_root, root.join("java"), manager, accounts);
+        let created = state
+            .create_instance(&CreateInstanceRequest {
+                name: "隔离门禁".to_string(),
+                server: "isolation.example.com:25565".to_string(),
+                auto_join: true,
+                minecraft_version: Some("1.21.1".to_string()),
+                loader: None,
+                account: None,
+                java: InstanceJavaConfig::default(),
+                memory_mb: None,
+                jvm_args: Vec::new(),
+                game_args: Vec::new(),
+                isolation: IsolationMode::Modded,
+            })
+            .unwrap();
+
+        {
+            let _busy = super::BusyGuard::acquire(&state).unwrap();
+            let error = state
+                .update_instance_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("任务"));
+        }
+
+        let task = super::tasks::AppTask::begin(&state, "game-install").unwrap();
+        let error = state
+            .update_instance_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("任务"));
+        assert_eq!(
+            state.active_instance().unwrap().isolation,
+            IsolationMode::Modded
+        );
+        task.cancel();
+
+        let pid = std::process::id();
+        state
+            .set_active_launch(ActiveLaunch {
+                pid,
+                instance_id: created.id.clone(),
+                instance_name: created.name.clone(),
+                started_at: 1,
+                process_created_at_100ns: super::process_creation_time(pid),
+            })
+            .unwrap();
+        let error = state
+            .update_instance_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("游戏"));
+        assert_eq!(
+            state.active_instance().unwrap().isolation,
+            IsolationMode::Modded
+        );
+        state.clear_active_launch(pid).unwrap();
+
+        assert!(state.begin_exit(false));
+        let error = state
+            .update_instance_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("退出"));
+        state.exit_requested.store(false, Ordering::Release);
+
+        let updated = state
+            .update_instance_isolation(&created.id, IsolationMode::Modded, IsolationMode::Full)
+            .unwrap();
+        assert_eq!(updated.isolation, IsolationMode::Full);
+        assert_eq!(updated.isolation_options, vec![IsolationMode::Modded]);
+        assert!(!state.busy.load(Ordering::Acquire));
         fs::remove_dir_all(root).unwrap();
     }
 

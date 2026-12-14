@@ -11,6 +11,7 @@ import {
 import { Field, KeyValueList, Modal, Notice } from "../components/Primitives";
 import { LaunchNotices } from "../components/LaunchNotices";
 import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
+import { InstanceSettingsDialog } from "../components/InstanceSettingsDialog";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { WorldPostcard } from "../components/WorldPostcard";
 import { OnlinePlayers } from "../components/OnlinePlayers";
@@ -32,7 +33,7 @@ export function OverviewPage({ controller, onNavigate }: {
     handleLaunch, handleSync, handleSwitchInstance, refreshServerStatus,
     refreshServerSync, updateSettings,
   } = controller;
-  const [dialog, setDialog] = useState<"switch" | "details" | "mods" | "cover" | null>(null);
+  const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "cover" | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [homeRefresh, setHomeRefresh] = useState(0);
   useEffect(() => {
@@ -55,7 +56,7 @@ export function OverviewPage({ controller, onNavigate }: {
   const autoJoin = hasServer
     ? (serverSync.data?.autoJoin ?? activeInstance?.autoJoin ?? status?.instanceAutoJoin)
     : false;
-  const memory = resolveMemoryMb(settings, systemMemory?.totalMb, systemMemory?.availableMb);
+  const memory = resolveMemoryMb(controller.launchPreferences, systemMemory?.totalMb, systemMemory?.availableMb);
   const missingName = !serverAccount && !accountStatus.profile && !settings.username.trim();
   const locked = derived.instanceActionsLocked || previewing;
   const needsUpdate = hasServer && serverSync.phase === "update";
@@ -175,7 +176,7 @@ export function OverviewPage({ controller, onNavigate }: {
 
       <footer className="world-footer">
         <nav aria-label="实例快捷操作">
-          <button type="button" onClick={() => onNavigate("instances")}><LayersIcon />实例管理</button>
+          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("manage")}><LayersIcon />实例管理</button>
           <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("mods")}><PackageIcon />Mod 列表</button>
         </nav>
         <button type="button" title="查看下载任务" onClick={() => onNavigate("activity")}>
@@ -183,13 +184,16 @@ export function OverviewPage({ controller, onNavigate }: {
         </button>
       </footer>
 
+      {dialog === "manage" && activeInstance && (
+        <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance} onClose={() => setDialog(null)} />
+      )}
       {dialog === "mods" && activeInstance && (
         <InstanceModsDialog instance={activeInstance} open onClose={() => setDialog(null)} />
       )}
       <Modal open={dialog === "switch"} onClose={() => setDialog(null)} title="切换实例" size="small"
         footer={<>
           {activeInstance && <button type="button" className="text-button" onClick={() => setDialog("cover")}>编辑当前首页</button>}
-          <button type="button" className="button" onClick={() => onNavigate("instances")}>管理实例</button>
+          <button type="button" className="button" onClick={() => onNavigate("instances")}>实例列表</button>
         </>}>
         {instances.length === 0 && <p>还没有实例，可以从整合包创建。</p>}
         {dialog === "switch" && instances.map((instance) => (
@@ -222,7 +226,7 @@ export function OverviewPage({ controller, onNavigate }: {
         <KeyValueList items={[
           { label: "服务器版本", value: serverStatus.data?.versionName ?? "—" },
           { label: "启动行为", value: autoJoin === false ? "进入主界面" : "自动进入服务器" },
-          { label: "运行内存", value: `${settings.memoryMode === "auto" ? "自动" : "手动"} · ${formatMemoryMb(memory)}` },
+          { label: "运行内存", value: `${controller.launchPreferences.memoryMode === "auto" ? "自动" : "手动"} · ${formatMemoryMb(memory)}` },
           { label: "Java", value: status?.javaVersion ?? status?.javaPath ?? "—", title: status?.javaPath ?? undefined },
           { label: "实例目录", value: activeInstance?.gameRoot ?? status?.dataRoot ?? "—" },
           { label: "共享文件", value: status?.installRoot ?? "—" },

@@ -26,6 +26,7 @@ export interface LauncherStatus {
 }
 
 export interface SystemMemory {
+  installedMb: number | null;
   totalMb: number;
   availableMb: number;
 }
@@ -70,6 +71,7 @@ export interface GameInstance {
   jvmArgs: string[];
   gameArgs: string[];
   isolation: "shared" | "modded" | "full";
+  isolationOptions?: GameInstance["isolation"][];
   managedFilesVersion: number;
   installState:
     | "missing"
@@ -695,8 +697,9 @@ const demoStatus: LauncherStatus = {
 };
 
 const demoSystemMemory: SystemMemory = {
-  totalMb: 16 * 1024,
-  availableMb: 10 * 1024,
+  installedMb: 32 * 1024,
+  totalMb: 32524,
+  availableMb: 7680,
 };
 
 const demoServerSyncPlan: ServerSyncPlan = {
@@ -766,21 +769,122 @@ const demoBase: GameInstance = {
   installedVersionId: "neoforge-21.1.268",
 };
 
-const demoInstances: InstanceList = {
+function cloneGameInstance(instance: GameInstance): GameInstance {
+  return {
+    ...instance,
+    loader: instance.loader ? { ...instance.loader } : null,
+    java: { ...instance.java },
+    jvmArgs: [...instance.jvmArgs],
+    gameArgs: [...instance.gameArgs],
+    isolationOptions: instance.isolationOptions ? [...instance.isolationOptions] : undefined,
+  };
+}
+
+function cloneInstanceList(list: InstanceList): InstanceList {
+  return {
+    ...list,
+    instances: list.instances.map(cloneGameInstance),
+    recoveryIssues: list.recoveryIssues?.map((issue) => ({ ...issue })),
+  };
+}
+
+const initialDemoInstances: InstanceList = {
   activeId: demoBase.id,
   installRoot: demoStatus.installRoot,
   instances: [
-    demoBase,
-    {
+    cloneGameInstance({ ...demoBase, isolationOptions: ["full"] }),
+    cloneGameInstance({
       ...demoBase, id: "preview-valley", name: "河谷建筑社", server: "valley.example.com:25565",
       minecraftVersion: "1.20.4", loader: { kind: "fabric", version: "0.15.7" }, active: false,
-    },
-    {
+      isolationOptions: ["full"],
+    }),
+    cloneGameInstance({
       ...demoBase, id: "preview-birch", name: "白桦原野", server: "birch.example.com:25565",
       minecraftVersion: "1.21.4", loader: null, active: false,
-    },
+      isolationOptions: ["full"],
+    }),
   ],
 };
+
+const PREVIEW_HISTORY_KEY = "mossbridgePreviewState";
+
+function readPreviewInstances(): InstanceList {
+  const fallback = cloneInstanceList(initialDemoInstances);
+  if (typeof window === "undefined") {
+    return fallback;
+  }
+  try {
+    const state = window.history.state as
+      | Record<string, unknown>
+      | null
+      | undefined;
+    const stored = state?.[PREVIEW_HISTORY_KEY] as
+      | Partial<InstanceList>
+      | undefined;
+    if (
+      !stored ||
+      typeof stored.activeId !== "string" ||
+      typeof stored.installRoot !== "string" ||
+      !Array.isArray(stored.instances)
+    ) {
+      return fallback;
+    }
+    const expectedIds = new Set(
+      initialDemoInstances.instances.map((instance) => instance.id),
+    );
+    if (
+      stored.instances.length !== expectedIds.size ||
+      !stored.instances.every(
+        (instance) =>
+          instance &&
+          typeof instance.id === "string" &&
+          expectedIds.has(instance.id) &&
+          typeof instance.gameRoot === "string" &&
+          typeof instance.runtimeRoot === "string" &&
+          (instance.isolation === "shared" ||
+            instance.isolation === "modded" ||
+            instance.isolation === "full"),
+      )
+    ) {
+      return fallback;
+    }
+    const loaded = cloneInstanceList(stored as InstanceList);
+    if (!loaded.instances.some((instance) => instance.id === loaded.activeId)) {
+      return fallback;
+    }
+    loaded.instances = loaded.instances.map((instance) => ({
+      ...instance,
+      active: instance.id === loaded.activeId,
+    }));
+    return loaded;
+  } catch {
+    return fallback;
+  }
+}
+
+function rememberPreviewInstances() {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    const currentState =
+      window.history.state &&
+      typeof window.history.state === "object" &&
+      !Array.isArray(window.history.state)
+        ? (window.history.state as Record<string, unknown>)
+        : {};
+    window.history.replaceState(
+      {
+        ...currentState,
+        [PREVIEW_HISTORY_KEY]: cloneInstanceList(previewInstances),
+      },
+      "",
+      window.location.href,
+    );
+  } catch {}
+}
+
+let previewInstances = readPreviewInstances();
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
@@ -788,7 +892,24 @@ export function isTauriRuntime(): boolean {
 
 export async function getLauncherStatus(): Promise<LauncherStatus> {
   if (!isTauriRuntime()) {
-    return demoStatus;
+    const active =
+      previewInstances.instances.find(
+        (instance) => instance.id === previewInstances.activeId,
+      ) ?? previewInstances.instances[0];
+    return {
+      ...demoStatus,
+      ...(active
+        ? {
+            instanceId: active.id,
+            instanceName: active.name,
+            instanceServer: active.server,
+            instanceAutoJoin: active.autoJoin,
+            gameVersion: active.minecraftVersion ?? demoStatus.gameVersion,
+            dataRoot: active.gameRoot,
+            installRoot: previewInstances.installRoot,
+          }
+        : {}),
+    };
   }
 
   return invoke<LauncherStatus>("get_launcher_status");
@@ -1054,7 +1175,7 @@ export async function getServerAccountSkin(
 
 export async function getInstances(): Promise<InstanceList> {
   if (!isTauriRuntime()) {
-    return demoInstances;
+    return cloneInstanceList(previewInstances);
   }
 
   return invoke<InstanceList>("get_instances");
@@ -1088,9 +1209,19 @@ export async function clearCurseForgeApiKey(): Promise<CurseForgeKeyStatus> {
 
 export async function switchInstance(id: string): Promise<GameInstance> {
   if (!isTauriRuntime()) {
-    const next = demoInstances.instances.find((item) => item.id === id);
+    const next = previewInstances.instances.find((item) => item.id === id);
     if (!next) throw new Error("示例实例不存在");
-    return { ...next, active: true };
+    previewInstances = {
+      ...previewInstances,
+      activeId: next.id,
+      instances: previewInstances.instances.map((item) =>
+        cloneGameInstance({ ...item, active: item.id === next.id }),
+      ),
+    };
+    rememberPreviewInstances();
+    return cloneGameInstance(
+      previewInstances.instances.find((item) => item.id === id)!,
+    );
   }
 
   return invoke<GameInstance>("switch_instance", { id });
@@ -1328,16 +1459,70 @@ export async function installModrinth(
   });
 }
 
+export async function updateInstanceIsolation(instance: GameInstance, isolation: GameInstance["isolation"]): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    const current = previewInstances.instances.find(
+      (item) => item.id === instance.id,
+    );
+    if (!current) throw new Error("示例实例不存在");
+    if (previewInstances.activeId !== instance.id) {
+      throw new Error("只能修改当前实例的隔离模式。");
+    }
+    if (current.isolation !== instance.isolation) {
+      throw new Error("实例隔离模式已变化，请重新读取实例状态后重试。");
+    }
+    if (isolation !== current.isolation) {
+      if (isolation === "shared") {
+        throw new Error("网页预览仅支持在标准隔离与完全隔离之间切换。");
+      }
+      const updated = cloneGameInstance({
+        ...current,
+        isolation,
+        runtimeRoot:
+          isolation === "full"
+            ? current.gameRoot + "/.runtime"
+            : previewInstances.installRoot,
+        isolationOptions: isolation === "full" ? ["modded"] : ["full"],
+      });
+      previewInstances = {
+        ...previewInstances,
+        instances: previewInstances.instances.map((item) =>
+          item.id === updated.id ? updated : cloneGameInstance(item),
+        ),
+      };
+      rememberPreviewInstances();
+      return cloneGameInstance(updated);
+    }
+    return cloneGameInstance(current);
+  }
+  return invoke<GameInstance>("update_instance_isolation", {
+    instanceId: instance.id, expectedIsolation: instance.isolation, isolation,
+  });
+}
+
 export async function updateInstanceServer(
   instanceId: string,
   server: string,
   autoJoin?: boolean,
 ): Promise<GameInstance> {
   if (!isTauriRuntime()) {
-    return {
-      ...demoInstances.instances[0],
+    const current = previewInstances.instances.find(
+      (item) => item.id === instanceId,
+    );
+    if (!current) throw new Error("示例实例不存在");
+    const updated = cloneGameInstance({
+      ...current,
       server,
+      autoJoin: autoJoin ?? current.autoJoin,
+    });
+    previewInstances = {
+      ...previewInstances,
+      instances: previewInstances.instances.map((item) =>
+        item.id === updated.id ? updated : cloneGameInstance(item),
+      ),
     };
+    rememberPreviewInstances();
+    return cloneGameInstance(updated);
   }
 
   return invoke<GameInstance>("update_instance_server", {
@@ -1352,11 +1537,19 @@ export async function renameInstance(
   name: string,
 ): Promise<GameInstance> {
   if (!isTauriRuntime()) {
-    const instance = demoInstances.instances.find((item) => item.id === id);
+    const instance = previewInstances.instances.find((item) => item.id === id);
     if (!instance) {
       throw new Error("Instance not found");
     }
-    return { ...instance, name };
+    const updated = cloneGameInstance({ ...instance, name });
+    previewInstances = {
+      ...previewInstances,
+      instances: previewInstances.instances.map((item) =>
+        item.id === updated.id ? updated : cloneGameInstance(item),
+      ),
+    };
+    rememberPreviewInstances();
+    return cloneGameInstance(updated);
   }
   return invoke<GameInstance>("rename_instance", { id, name });
 }
@@ -1366,16 +1559,16 @@ export async function copyInstance(
   name: string,
 ): Promise<GameInstance> {
   if (!isTauriRuntime()) {
-    const instance = demoInstances.instances.find((item) => item.id === id);
+    const instance = previewInstances.instances.find((item) => item.id === id);
     if (!instance) {
       throw new Error("Instance not found");
     }
-    return {
+    return cloneGameInstance({
       ...instance,
       id: `${id}-copy`,
       name,
       active: false,
-    };
+    });
   }
   return invoke<GameInstance>("copy_instance", { id, name });
 }

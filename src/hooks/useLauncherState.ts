@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
@@ -29,6 +29,7 @@ import {
   subscribeToLauncherEvents,
   switchInstance,
   updateInstanceServer,
+  updateInstanceIsolation,
   type AccountStatus,
   type ActiveLaunch,
   type CreateInstanceRequest,
@@ -59,6 +60,22 @@ import {
   persistSettings,
   resolveMemoryMb,
 } from "../lib/settings";
+import {
+  effectivePreferences,
+  isolationLabels,
+  normalizePreferences,
+  preferencesEqual,
+  preferencesSnapshot,
+  readPreferences,
+  readPreferencesSnapshot,
+  writePreferences,
+  writePreferencesSnapshot,
+  type InstancePreferencePart,
+  type InstancePreferences,
+  type InstancePreferencesSaveResult,
+  type InstanceStateRefreshResult,
+  type StoredPreferencesSnapshot,
+} from "../lib/instancePreferences";
 import { isTerminalTask, sortTasks } from "../lib/tasks";
 import type {
   ActivityEntry,
@@ -139,6 +156,39 @@ function withActiveInstance(
   };
 }
 
+function withUpdatedInstance(
+  list: InstanceList,
+  next: GameInstance,
+): InstanceList {
+  const exists = list.instances.some((instance) => instance.id === next.id);
+  return {
+    ...list,
+    instances: exists
+      ? list.instances.map((instance) =>
+          instance.id === next.id ? { ...instance, ...next } : instance,
+        )
+      : [...list.instances, next],
+  };
+}
+
+function errorDetail(error: unknown): string {
+  const message = errorMessage(error);
+  if (error && typeof error === "object" && "name" in error) {
+    const name = String((error as { name?: unknown }).name ?? "");
+    if (name && name !== "Error" && !message.includes(name)) {
+      return `${name}：${message}`;
+    }
+  }
+  return message;
+}
+
+interface BackendRefreshResult {
+  listRefreshed: boolean;
+  statusRefreshed: boolean;
+  errors: string[];
+  instance?: GameInstance;
+}
+
 function phaseFromStage(stage: StageKind): GamePhase | null {
   if (stage === "running") {
     return "running";
@@ -217,6 +267,14 @@ export interface LauncherController {
   serverSync: ServerSyncState;
   instanceList: InstanceList | null;
   activeInstance: GameInstance | null;
+  instancePreferences: InstancePreferences;
+  launchPreferences: ReturnType<typeof effectivePreferences>;
+  saveInstancePreferences: (
+    id: string,
+    prefs: InstancePreferences,
+    isolation: GameInstance["isolation"],
+  ) => Promise<InstancePreferencesSaveResult>;
+  refreshInstanceState: (id: string) => Promise<InstanceStateRefreshResult>;
   instanceBusy: boolean;
   instanceError: string | null;
   clearInstanceError: () => void;
@@ -326,6 +384,7 @@ export function useLauncherState(): LauncherController {
   const statusAddress = useRef("");
   const syncAddress = useRef("");
   const instanceOperationActive = useRef(false);
+  const saveInFlightRef = useRef(false);
   const javaInstallActive = useRef(false);
   const activeTaskIdRef = useRef<string | null>(null);
   const terminalTaskIdsRef = useRef<Set<string>>(new Set());
@@ -342,6 +401,10 @@ export function useLauncherState(): LauncherController {
     instanceList?.instances.find(
       (instance) => instance.id === instanceList.activeId,
     ) ?? null;
+  const [preferenceRevision, setPreferenceRevision] = useState(0);
+  const activeId = activeInstance?.id;
+  const instancePreferences = useMemo(() => activeId ? readPreferences(activeId) : {}, [activeId, preferenceRevision]);
+  const launchPreferences = useMemo(() => effectivePreferences(settings, instancePreferences), [settings, instancePreferences]);
   const matchingAccounts = activeServerAddress
     ? serverAccounts.accounts.filter(
         (account) =>
@@ -662,10 +725,15 @@ export function useLauncherState(): LauncherController {
         .catch(() => undefined);
     };
     refreshSystemMemory();
-    const timer = window.setInterval(refreshSystemMemory, 60_000);
+    const refreshVisibleMemory = () => {
+      if (!document.hidden) refreshSystemMemory();
+    };
+    const timer = window.setInterval(refreshVisibleMemory, 5_000);
+    document.addEventListener("visibilitychange", refreshVisibleMemory);
 
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", refreshVisibleMemory);
       window.clearInterval(timer);
     };
   }, []);
@@ -1141,7 +1209,7 @@ export function useLauncherState(): LauncherController {
 
   const handleSwitchInstance = useCallback(
     async (id: string): Promise<boolean> => {
-      if (instanceBusy || serverAddressPending) {
+      if (instanceBusy || instanceOperationActive.current || serverAddressPending) {
         return false;
       }
       if (id === activeInstance?.id) {
@@ -1532,6 +1600,7 @@ export function useLauncherState(): LauncherController {
       const wasActive = activeInstance?.id === id;
       try {
         await deleteInstance(id);
+        try { writePreferences(id, {}); } catch { /* Local storage may be unavailable. */ }
         const list = await getInstances();
         setInstanceList(list);
         if (wasActive) {
@@ -1666,16 +1735,16 @@ export function useLauncherState(): LauncherController {
       const result = await launchGame({
         username,
         memoryMb: resolveMemoryMb(
-          settings,
+          launchPreferences,
           systemMemory?.totalMb,
           systemMemory?.availableMb,
         ),
         server: activeServerAddress || null,
-        width: 1280,
-        height: 720,
-        language: settings.language,
-        mouseSensitivity: settings.mouseSensitivity,
-        masterVolume: settings.masterVolume,
+        width: launchPreferences.width,
+        height: launchPreferences.height,
+        language: launchPreferences.language,
+        mouseSensitivity: launchPreferences.mouseSensitivity,
+        masterVolume: launchPreferences.masterVolume,
         clientId: settings.oauthClientId.trim() || null,
       });
       launchInFlightRef.current = false;
@@ -1720,6 +1789,7 @@ export function useLauncherState(): LauncherController {
     serverSync.phase,
     serverAccount?.account.playerName,
     settings,
+    launchPreferences,
     systemMemory,
     tauriRuntime,
   ]);
@@ -1920,6 +1990,565 @@ export function useLauncherState(): LauncherController {
     busy !== null ||
     phase !== "idle" ||
     serverAddressPending;
+  async function refreshBackendStateUnlocked(
+    id: string,
+    fallback?: GameInstance,
+  ): Promise<BackendRefreshResult> {
+    const errors: string[] = [];
+    let listRefreshed = false;
+    let statusRefreshed = false;
+    let instance: GameInstance | undefined = fallback;
+    const [listResult, statusResult] = await Promise.allSettled([
+      getInstances(),
+      getLauncherStatus(),
+    ]);
+
+    if (listResult.status === "fulfilled") {
+      setInstanceList(listResult.value);
+      listRefreshed = true;
+      instance = listResult.value.instances.find((item) => item.id === id);
+      if (!instance) {
+        errors.push("刷新后的实例列表中未找到当前实例");
+      }
+    } else {
+      errors.push(`实例列表刷新失败：${errorDetail(listResult.reason)}`);
+    }
+
+    if (statusResult.status === "fulfilled") {
+      setStatus(statusResult.value);
+      statusRefreshed = true;
+    } else {
+      errors.push(`启动器状态刷新失败：${errorDetail(statusResult.reason)}`);
+    }
+
+    return { listRefreshed, statusRefreshed, errors, instance };
+  }
+
+  async function reconcileInstanceListUnlocked(
+    id: string,
+  ): Promise<
+    | { ok: true; instance: GameInstance }
+    | { ok: false; error: string }
+  > {
+    try {
+      const list = await getInstances();
+      setInstanceList(list);
+      const instance = list.instances.find((item) => item.id === id);
+      if (!instance) {
+        return { ok: false, error: "刷新后的实例列表中未找到当前实例" };
+      }
+      return { ok: true, instance };
+    } catch (reason) {
+      return { ok: false, error: errorDetail(reason) };
+    }
+  }
+
+  async function refreshLauncherStatusUnlocked(): Promise<
+    { ok: true } | { ok: false; error: string }
+  > {
+    try {
+      setStatus(await getLauncherStatus());
+      return { ok: true };
+    } catch (reason) {
+      return { ok: false, error: errorDetail(reason) };
+    }
+  }
+
+  async function refreshInstanceState(
+    id: string,
+  ): Promise<InstanceStateRefreshResult> {
+    if (saveInFlightRef.current || instanceOperationActive.current) {
+      return { ok: false, error: "当前有实例操作正在进行，请稍后重试。" };
+    }
+    if (activeInstance?.id !== id) {
+      return { ok: false, error: "当前实例已切换，请重新打开实例管理。" };
+    }
+    if (busy || phase !== "idle" || serverAddressPending) {
+      return { ok: false, error: "游戏运行或任务进行中时无法刷新实例状态。" };
+    }
+
+    instanceOperationActive.current = true;
+    setInstanceBusy(true);
+    try {
+      const refreshed = await refreshBackendStateUnlocked(id, activeInstance);
+      let preferences: InstancePreferences | undefined;
+      try {
+        preferences = readPreferencesSnapshot(id).preferences;
+        setPreferenceRevision((value) => value + 1);
+      } catch {}
+      if (refreshed.errors.length > 0) {
+        return {
+          ok: false,
+          error: refreshed.errors.join("；"),
+          instance: refreshed.instance,
+          preferences,
+        };
+      }
+      return {
+        ok: true,
+        instance: refreshed.instance,
+        preferences,
+      };
+    } finally {
+      instanceOperationActive.current = false;
+      setInstanceBusy(false);
+    }
+  }
+
+  async function saveInstancePreferences(
+    id: string,
+    prefs: InstancePreferences,
+    isolation: GameInstance["isolation"],
+  ): Promise<InstancePreferencesSaveResult> {
+    if (saveInFlightRef.current) {
+      return {
+        status: "failed",
+        title: "正在保存实例设置",
+        message: "当前保存尚未结束，请勿重复提交。",
+        saved: [],
+        pending: [],
+      };
+    }
+    if (activeInstance?.id !== id) {
+      return {
+        status: "failed",
+        title: "无法保存实例设置",
+        message: "当前实例已切换，请重新打开实例管理后再保存。",
+        saved: [],
+        pending: [],
+      };
+    }
+    if (instanceActionsLocked || instanceOperationActive.current) {
+      return {
+        status: "failed",
+        title: "无法保存实例设置",
+        message: "实例操作或游戏任务正在进行，请稍后重试。",
+        saved: [],
+        pending: [],
+      };
+    }
+
+    const target = activeInstance;
+    const requestedPrefs = normalizePreferences(prefs);
+    const isolationChanged = isolation !== target.isolation;
+    if (
+      isolation !== "shared" &&
+      isolation !== "modded" &&
+      isolation !== "full"
+    ) {
+      return {
+        status: "rejected",
+        title: "实例隔离修改被拒绝",
+        message: "当前实例不支持该隔离模式。",
+        saved: [],
+        pending: ["isolation"],
+      };
+    }
+    if (
+      isolationChanged &&
+      tauriRuntime &&
+      !target.isolationOptions?.includes(isolation)
+    ) {
+      return {
+        status: "rejected",
+        title: "实例隔离修改被拒绝",
+        message: "当前实例不支持切换到该隔离模式。",
+        saved: [],
+        pending: ["isolation"],
+      };
+    }
+    if (
+      isolationChanged &&
+      !tauriRuntime &&
+      isolation === "shared"
+    ) {
+      return {
+        status: "rejected",
+        title: "实例隔离修改被拒绝",
+        message: "网页预览仅支持在标准隔离与完全隔离之间切换。",
+        saved: [],
+        pending: ["isolation"],
+      };
+    }
+
+    let baselineSnapshot: StoredPreferencesSnapshot | null = null;
+    let baselineReadError: unknown;
+    try {
+      baselineSnapshot = readPreferencesSnapshot(id);
+    } catch (reason) {
+      baselineReadError = reason;
+    }
+    const baselinePrefs =
+      baselineSnapshot?.preferences ?? normalizePreferences(instancePreferences);
+    const prefsChanged = !preferencesEqual(requestedPrefs, baselinePrefs);
+    if (!prefsChanged && !isolationChanged) {
+      return { status: "saved", saved: [], pending: [] };
+    }
+
+    const requestedParts: InstancePreferencePart[] = [];
+    if (prefsChanged) requestedParts.push("preferences");
+    if (isolationChanged) requestedParts.push("isolation");
+
+    saveInFlightRef.current = true;
+    instanceOperationActive.current = true;
+    setInstanceBusy(true);
+
+    try {
+      const savedParts = (): InstancePreferencePart[] => [
+        ...(prefsChanged ? (["preferences"] as const) : []),
+        ...(isolationChanged ? (["isolation"] as const) : []),
+      ];
+      const saveFailure = (
+        message: string,
+        pending: InstancePreferencePart[] = requestedParts,
+        overrides: Partial<InstancePreferencesSaveResult> = {},
+      ): InstancePreferencesSaveResult => ({
+        status: "failed",
+        title: "无法保存实例设置",
+        message,
+        saved: [],
+        pending,
+        ...overrides,
+      });
+      const readActualPreferences = ():
+        | { ok: true; snapshot: StoredPreferencesSnapshot }
+        | { ok: false; error: unknown } => {
+        try {
+          return { ok: true, snapshot: readPreferencesSnapshot(id) };
+        } catch (reason) {
+          return { ok: false, error: reason };
+        }
+      };
+      const restoreBaselinePreferences = ():
+        | { restored: true }
+        | {
+            restored: false;
+            error: unknown;
+            actual?: InstancePreferences;
+            actualError?: unknown;
+          } => {
+        if (!baselineSnapshot) {
+          return {
+            restored: false,
+            error: baselineReadError ?? new Error("缺少原偏好快照"),
+          };
+        }
+        try {
+          writePreferencesSnapshot(id, baselineSnapshot);
+        } catch (reason) {
+          const actual = readActualPreferences();
+          if (actual.ok) {
+            setPreferenceRevision((value) => value + 1);
+            return {
+              restored: false,
+              error: reason,
+              actual: actual.snapshot.preferences,
+            };
+          }
+          return {
+            restored: false,
+            error: reason,
+            actualError: actual.error,
+          };
+        }
+        setPreferenceRevision((value) => value + 1);
+        return { restored: true };
+      };
+      const rollbackFailure = (
+        context: "rejected" | "unconfirmed" | "contradiction",
+        cause: string,
+        rollback: Extract<
+          ReturnType<typeof restoreBaselinePreferences>,
+          { restored: false }
+        >,
+      ): InstancePreferencesSaveResult => {
+        const actualKnown = rollback.actual !== undefined;
+        const actualRequested =
+          actualKnown &&
+          preferencesEqual(rollback.actual as InstancePreferences, requestedPrefs);
+        const actualBaseline =
+          actualKnown &&
+          preferencesEqual(
+            rollback.actual as InstancePreferences,
+            baselinePrefs,
+          );
+        const rollbackMessage = `恢复原启动偏好失败：${errorDetail(rollback.error)}${
+          rollback.actualError !== undefined
+            ? `；重新读取偏好也失败：${errorDetail(rollback.actualError)}`
+            : actualKnown
+              ? `；重新读取到的偏好为${
+                  actualRequested
+                    ? "本次目标值"
+                    : actualBaseline
+                      ? "原值"
+                      : "其他状态"
+                }`
+              : ""
+        }`;
+
+        if (actualRequested) {
+          const isolationDescription =
+            context === "rejected"
+              ? "实例隔离修改被拒绝，仍保持原模式"
+              : context === "contradiction"
+                ? "重新读取实例后发现隔离模式未改变"
+                : "实例隔离修改结果尚未确认";
+          return {
+            status: "partial",
+            title: "设置仅部分保存",
+            message: `启动偏好已保存，但${isolationDescription}，需要重试保存实例隔离。原因：${cause}；${rollbackMessage}。`,
+            saved: ["preferences"],
+            pending: ["isolation"],
+            canRetryRefresh: context === "unconfirmed",
+          };
+        }
+
+        if (actualBaseline) {
+          if (context === "unconfirmed") {
+            return saveFailure(
+              `实例隔离修改结果尚未确认，且重新读取实例状态失败；启动偏好已恢复为原值。保存错误：${cause}；刷新错误：${rollbackMessage}。请重试刷新后再保存。`,
+              ["isolation"],
+              {
+                title: "无法确认实例隔离是否保存",
+                canRetryRefresh: true,
+              },
+            );
+          }
+          return {
+            status: context === "rejected" ? "rejected" : "failed",
+            title:
+              context === "rejected"
+                ? "实例隔离修改被拒绝"
+                : "实例隔离修改未生效",
+            message: `${context === "rejected" ? "隔离命令被拒绝" : "重新读取实例后发现隔离模式未改变"}，启动偏好经重新读取确认仍为原值。原因：${cause}；${rollbackMessage}。`,
+            saved: [],
+            pending: requestedParts,
+          };
+        }
+
+        return {
+          status: "partial",
+          title: "设置状态需要重试",
+          message: `启动偏好未恢复为原值，且实际偏好${
+            actualKnown ? "与本次目标不一致" : "无法重新读取"
+          }。实例隔离${
+            context === "rejected"
+              ? "被拒绝"
+              : context === "contradiction"
+                ? "未生效"
+                : "结果尚未确认"
+          }。原因：${cause}；${rollbackMessage}。请重试刷新并保存。`,
+          saved: [],
+          pending: requestedParts,
+          canRetryRefresh: true,
+        };
+      };
+
+      if (prefsChanged) {
+        if (!baselineSnapshot) {
+          return saveFailure(
+            `读取现有启动偏好失败，未修改实例隔离：${errorDetail(baselineReadError)}`,
+          );
+        }
+        const desiredSnapshot = preferencesSnapshot(requestedPrefs);
+        const storageAction =
+          desiredSnapshot.raw === null ? "删除实例偏好" : "写入实例偏好";
+        try {
+          writePreferencesSnapshot(id, desiredSnapshot);
+        } catch (reason) {
+          const actual = readActualPreferences();
+          const actualKnown = actual.ok;
+          const actualRequested =
+            actual.ok &&
+            preferencesEqual(actual.snapshot.preferences, requestedPrefs);
+          if (actualKnown) {
+            setPreferenceRevision((value) => value + 1);
+          }
+          if (actualRequested) {
+            if (isolationChanged) {
+              return {
+                status: "partial",
+                title: "设置仅部分保存",
+                message: `重新读取确认启动偏好已写入，但保存操作返回异常；实例隔离尚未修改，需要重试保存。原因：${errorDetail(reason)}。`,
+                saved: ["preferences"],
+                pending: ["isolation"],
+              };
+            }
+            return {
+              status: "saved_with_warning",
+              title: "设置已保存，但偏好回执异常",
+              message: `重新读取确认启动偏好已写入，但保存操作返回异常：${errorDetail(reason)}。`,
+              saved: ["preferences"],
+              pending: [],
+            };
+          }
+          return saveFailure(
+            `${storageAction}失败，实例隔离未修改。原因：${errorDetail(reason)}${
+              actual.ok
+                ? ""
+                : `；重新读取启动偏好也失败：${errorDetail(actual.error)}`
+            }`,
+          );
+        }
+      }
+
+      if (!isolationChanged) {
+        setPreferenceRevision((value) => value + 1);
+        return { status: "saved", saved: ["preferences"], pending: [] };
+      }
+
+      let updated: GameInstance | null = null;
+      let commandError: unknown;
+      try {
+        updated = await updateInstanceIsolation(target, isolation);
+      } catch (reason) {
+        commandError = reason;
+      }
+
+      if (!updated) {
+        const reason = errorDetail(commandError);
+        const reconciled = await reconcileInstanceListUnlocked(id);
+        if (reconciled.ok) {
+          const actualIsolation = reconciled.instance.isolation;
+          if (actualIsolation === isolation) {
+            if (prefsChanged) {
+              setPreferenceRevision((value) => value + 1);
+            }
+            const statusRefresh = await refreshLauncherStatusUnlocked();
+            if (!statusRefresh.ok) {
+              return {
+                status: "refresh_failed",
+                title: "设置已保存，但状态刷新失败",
+                message: `已通过重新读取实例列表确认实例隔离已切换为「${isolationLabels[isolation].label}」${
+                  prefsChanged ? "，启动偏好也已保存" : ""
+                }。隔离命令返回异常：${reason}；启动器状态刷新失败：${statusRefresh.error}。可重试刷新或重新打开实例管理。`,
+                saved: savedParts(),
+                pending: [],
+                canRetryRefresh: true,
+              };
+            }
+            return {
+              status: "saved_with_warning",
+              title: "设置已保存，但隔离命令回执异常",
+              message: `已重新读取实例列表，确认实例隔离已切换为「${isolationLabels[isolation].label}」${
+                prefsChanged ? "，启动偏好也已保存" : ""
+              }。隔离命令返回异常：${reason}。`,
+              saved: savedParts(),
+              pending: [],
+            };
+          }
+
+          if (!prefsChanged) {
+            return {
+              status: "rejected",
+              title: "实例隔离修改被拒绝",
+              message: `实例隔离修改被拒绝，当前仍为「${isolationLabels[actualIsolation].label}」。原因：${reason}。`,
+              saved: [],
+              pending: ["isolation"],
+            };
+          }
+          const rollback = restoreBaselinePreferences();
+          if (rollback.restored) {
+            return {
+              status: "rejected",
+              title: "实例隔离修改被拒绝",
+              message: `实例隔离修改被拒绝，当前仍为「${isolationLabels[actualIsolation].label}」；启动偏好已恢复为原值。原因：${reason}。`,
+              saved: [],
+              pending: requestedParts,
+            };
+          }
+          return rollbackFailure("rejected", reason, rollback);
+        }
+
+        if (!prefsChanged) {
+          return {
+            status: "failed",
+            title: "无法确认实例隔离是否保存",
+            message: `实例隔离修改失败，且重新读取实例状态失败：${reason}；${reconciled.error}。请重试刷新后再保存。`,
+            saved: [],
+            pending: ["isolation"],
+            canRetryRefresh: true,
+          };
+        }
+        const rollback = restoreBaselinePreferences();
+        if (rollback.restored) {
+          return {
+            status: "failed",
+            title: "无法确认实例隔离是否保存",
+            message: `隔离命令返回异常（${reason}），且重新读取实例状态失败（${reconciled.error}）；启动偏好已恢复为原值。请重试刷新后再保存。`,
+            saved: [],
+            pending: requestedParts,
+            canRetryRefresh: true,
+          };
+        }
+        return rollbackFailure(
+          "unconfirmed",
+          `${reason}；实例列表刷新失败：${reconciled.error}`,
+          rollback,
+        );
+      }
+
+      setInstanceList((current) =>
+        current ? withUpdatedInstance(current, updated) : current,
+      );
+      const refreshed = await refreshBackendStateUnlocked(id, updated);
+      const authoritativeInstance = refreshed.listRefreshed
+        ? refreshed.instance
+        : undefined;
+      if (
+        authoritativeInstance &&
+        authoritativeInstance.isolation !== isolation
+      ) {
+        const reason = `重新读取后隔离仍为「${isolationLabels[authoritativeInstance.isolation].label}」`;
+        if (!prefsChanged) {
+          return {
+            status: "failed",
+            title: "实例隔离修改未生效",
+            message: `${reason}，实例隔离修改未生效。`,
+            saved: [],
+            pending: ["isolation"],
+          };
+        }
+        const rollback = restoreBaselinePreferences();
+        if (rollback.restored) {
+          return {
+            status: "failed",
+            title: "实例隔离修改未生效",
+            message: `${reason}，实例隔离修改未生效；启动偏好已恢复为原值。`,
+            saved: [],
+            pending: requestedParts,
+          };
+        }
+        return rollbackFailure("contradiction", reason, rollback);
+      }
+
+      if (refreshed.errors.length > 0) {
+        if (prefsChanged) {
+          setPreferenceRevision((value) => value + 1);
+        }
+        return {
+          status: "refresh_failed",
+          title: "设置已保存，但状态刷新失败",
+          message: `已保存：${savedParts()
+            .map((part) => (part === "preferences" ? "启动偏好" : "实例隔离"))
+            .join("、")}。刷新状态失败：${refreshed.errors.join("；")}。设置本身已提交，可重试刷新或重新打开实例管理。`,
+          saved: savedParts(),
+          pending: [],
+          canRetryRefresh: true,
+        };
+      }
+
+      if (prefsChanged) {
+        setPreferenceRevision((value) => value + 1);
+      }
+      return { status: "saved", saved: savedParts(), pending: [] };
+    } finally {
+      saveInFlightRef.current = false;
+      instanceOperationActive.current = false;
+      setInstanceBusy(false);
+    }
+  }
+
   const syncBlocked =
     activeServerAddress.length > 0 &&
     (serverAddressPending ||
@@ -1974,6 +2603,10 @@ export function useLauncherState(): LauncherController {
     serverSync,
     instanceList,
     activeInstance,
+    instancePreferences,
+    launchPreferences,
+    saveInstancePreferences,
+    refreshInstanceState,
     instanceBusy,
     instanceError,
     clearInstanceError,

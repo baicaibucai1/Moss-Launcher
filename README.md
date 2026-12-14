@@ -1,21 +1,74 @@
 # Mossbridge
 
-面向 Windows 的 Minecraft Java 版启动器，常规启动器能力与服务器接入/CLI 能力并行发展。
+面向 Windows 10 / 11 x64 的 Minecraft Java 版启动器。你可以为单人存档、模组整合包和朋友的服务器分别建立实例，独立设置游戏版本、加载器、内存和游戏偏好。
 
-## 当前状态
+**源码版本 0.1.4** · [下载公开发行版](https://github.com/baicaibucai1/Mossbridge/releases/latest) · [快速开始](#快速开始) · [程序截图](#程序截图) · [项目结构](#项目结构) · [开发与构建](#开发与构建)
 
-- 阶段：S1 原版启动、S2 Java 检测与自动安装、S3 包体识别与导入、S5 四类加载器运行时已完成；S4 微软登录已实现，等待 Azure client ID 做真实联调，Tauri 2 安装版 UI 已可运行
-- 平台：Windows 10/11 x64（V1）
-- 技术路线：Tauri 2 + Rust Core + React/TypeScript
-- 首个启动目标：Minecraft 1.21.1（Java 21）
-- 产品性质：非盈利、朋友私服使用
-- 当前能力：官方 Minecraft 版本目录及缓存、正式版/历史/快照筛选、五种游戏环境创建、稳定 loader 推荐、多实例已安装状态、断后手动重试、按目标 Java 版本检测和便携安装、Mojang 资产与库校验复用、本地模组管理和 Modrinth 依赖事务安装；服务器账户、服务发现、整合包和同步 CLI 仍为可选能力。Forge/NeoForge 依赖目标 loader 官方 Java 兼容性。
-- 当前源码版本为 **0.1.4**，本地构建与[公开发行版](https://github.com/baicaibucai1/Mossbridge/releases/latest)可能不同。
-- 最后更新于 2026-12-14
+![Mossbridge 首页，显示松林生存服、游戏版本、在线人数与启动入口](docs/screenshots/home.jpg)
+
+## 快速开始
+
+1. 从公开发行版下载 Windows x64 安装包。源码中的功能可能晚于已发布的安装包。
+2. 打开顶部「实例列表」，选择「创建实例 → 下载游戏」。先选择 Minecraft 版本，再按需选择 Fabric、Forge 或 NeoForge。单人游戏可留空服务器地址。
+3. 检查 Java 和隔离选项，点击「创建并安装」。例如 Minecraft 1.21.1 需要 Java 21。若下载中断，在原实例点击「安装 / 修复」可复用已校验的文件。
+4. 回到首页，点击「实例管理」调整当前实例，或打开「Mod 列表」查看已安装模组。确认账户与运行环境后启动游戏。
+
+## 程序截图
+
+以下截图来自同一套 React 界面的 Web 预览，使用示例实例、服务器和内存数据。点击图片可看原图。桌面版通过 Tauri 读取系统信息、管理本地文件和启动游戏。
+
+| [实例列表](docs/screenshots/instances.jpg) · 管理全部游戏环境 | [Mod 列表](docs/screenshots/mods.jpg) · 按版本与加载器筛选 |
+| --- | --- |
+| [![三个独立实例及其管理操作](docs/screenshots/instances.jpg)](docs/screenshots/instances.jpg) | [![Modrinth 搜索结果和 Sodium 的兼容版本](docs/screenshots/mods.jpg)](docs/screenshots/mods.jpg) |
+| **运行内存** · 查看物理内存、可用量和游戏分配 | **实例隔离** · 选择运行库与资源的存放位置 |
+| [![当前实例的内存分配与建议值](docs/screenshots/memory.jpg)](docs/screenshots/memory.jpg) | [![标准隔离、完全隔离和共享目录](docs/screenshots/isolation.jpg)](docs/screenshots/isolation.jpg) |
+
+## 当前实例管理
+
+首页底部的「实例管理」只编辑当前实例。顶部「实例列表」用于创建、切换、重命名、复制、导出和删除实例。
+
+- **运行内存**可跟随全局设置、自动分配或手动指定。物理内存是电脑安装的容量；当前可用是 Windows 还能分配的物理内存；游戏分配是下次启动的 Java 最大堆内存。手动范围为 512 MB 到 16 GB。推荐值会结合系统可管理的总量和当前可用量计算。
+- **游戏偏好**可单独设置游戏语言、启动窗口分辨率、主音量和鼠标灵敏度。按实例 ID 保存在本机，恢复全局偏好不会切换目录。
+- **实例隔离**决定哪些文件共用。非默认的独立实例可在标准隔离与完全隔离之间切换，游戏目录保持不变。切换后如果缺少运行文件，点击「安装 / 修复」。游戏运行或其他任务进行中时请等待任务结束。
+
+| 隔离模式 | 存档、模组、配置 | 游戏版本、运行库、资源 |
+| --- | --- | --- |
+| 标准隔离 | 实例独立 | 共享缓存 |
+| 完全隔离 | 实例独立 | 实例内的 `.runtime` 目录 |
+| 共享目录 | 与默认实例共用 | 共享缓存 |
+
+默认实例固定使用共享目录。为避免混用存档，已有实例不能直接切入或切出共享目录。
+
+### 模组安装遇到版本冲突
+
+在「Mod 列表 → 获取模组」中选择兼容版本，查看安装计划。即使 Minecraft 和加载器都匹配，模组也可能指定某个依赖的确切版本。如果替换现有版本需要额外授权，启动器会停止安装。请核对依赖版本，优先选择与现有模组兼容的发行版，或新建独立实例测试。
+
+## 项目结构
+
+下图展示桌面端、命令行工具和共享 Rust 模块的主要依赖关系。单人游戏不需要部署服务端。
+
+```mermaid
+flowchart TD
+    UI["React / TypeScript · src"] -->|Tauri IPC| Desktop["桌面命令、实例与窗口 · src-tauri"]
+    Desktop --> Core["客户端核心 · launcher-core"]
+    ClientCLI["客户端工具 · launcher-cli"] --> Core
+    Core --> Local["Java、下载校验、模组与游戏启动"]
+    Core --> Protocol["共享数据结构与校验 · mossbridge-protocol"]
+    Desktop --> Protocol
+    ClientCLI --> Protocol
+    ServerCLI["私服工具 · server-cli"] --> ServerCore["服务发现与准入 · server-core"]
+    ServerCore --> Protocol
+    ServerCLI --> Protocol
+    Core -.->|可选的私服同步| ServerCLI
+```
+
+- [桌面界面](src/) 和 [Tauri 命令](src-tauri/src/) 负责用户操作、实例状态和系统集成。
+- [客户端核心](crates/launcher-core/)、[服务端核心](crates/server-core/) 和 [协议库](crates/mossbridge-protocol/) 组成共享的 Rust 工作区。
+- [客户端 CLI](tools/launcher-cli/) 用于调试和自动化，[服务端 CLI](tools/server-cli/) 用于生成清单、发布文件和管理账户。[NeoForge 登录桥](server-bridge/) 单独使用 Gradle 构建。
 
 ## 0.1.4 游玩测试
 
-1. 打开「实例列表 → 新建实例 → 下载游戏」，选择 Minecraft 1.21.1 和原版，留空服务器地址。首次下载需要联网，按提示选择或安装 Java 21。
+1. 打开「实例列表 → 创建实例 → 下载游戏」，选择 Minecraft 1.21.1 和原版，留空服务器地址。首次下载需要联网，按提示选择或安装 Java 21。
 2. 启动游戏，创建一个临时单人世界，保存退出。重新打开同一实例，确认世界和设置仍在。
 3. 另建一个 Fabric 实例，在模组管理中从 Modrinth 安装兼容的模组，检查依赖后启动。使用新世界测试，避免用不同加载器打开已有存档。
 
@@ -23,13 +76,9 @@
 
 如遇失败，请记录实例名称、游戏与加载器版本、Java 主版本和失败步骤。先查看活动页的任务结果，进入游戏后再崩溃可查看实例目录的 `logs/latest.log` 和 `crash-reports/`。分享前请删去令牌、私服地址、聊天记录和个人路径。
 
-## 产品原则
-
-启动器优先服务私人服务器和朋友群体，但通用启动器基础必须保持可用：Java、原版版本、加载器、实例、整合包和启动流程不能因服务器功能而被削减。服务器同步、账户、协议和 CLI 是主要差异化方向，并应复用同一套核心安装、下载、完整性和任务基础设施。
-
 ## 常规游戏创建
 
-在「实例列表 → 新建实例 → 下载游戏」中，先选 Minecraft 版本，再从卡片总览选择加载器。默认安装原版。点 Forge、NeoForge 或 Fabric 会选中该加载器并列出兼容版本，点具体版本返回总览。一次只能使用一种加载器，点击「恢复原版」可取消选择。Java、隔离模式和服务器各自有独立卡片。实例名留空时会跟随所选版本自动生成。
+在「实例列表 → 创建实例 → 下载游戏」中，先选 Minecraft 版本，再从卡片总览选择加载器。默认安装原版。点 Forge、NeoForge 或 Fabric 会选中该加载器并列出兼容版本，点具体版本返回总览。一次只能使用一种加载器，点击「恢复原版」可取消选择。Java、隔离模式和服务器各自有独立卡片。实例名留空时会跟随所选版本自动生成。
 
 NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`，`26.1` 对应 `26.1.0.x`，`26.1.1` 对应 `26.1.1.x`。如果目录中只有测试版，选择页会明确提示。切换游戏版本会重新选择兼容的加载器版本。
 
@@ -43,9 +92,9 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 
 策略覆盖 Minecraft 版本清单、版本元数据、客户端、官方运行库和资源文件。BMCLAPI 是第三方镜像。下载文件仍按清单和元数据中的摘要校验。资源或运行库切换来源成功后，同类文件优先使用成功的来源。加载器目录与安装器、Java、Modrinth、私服和账户请求各自独立。
 
-从「实例列表 → 新建实例 → 下载游戏」选择版本和加载器。默认显示正式版，可搜索 Mojang 官方版本、切换「快照与 Beta / Alpha」或显示全部历史版本；本地版本标记为「已安装」。新实例名称可留空并自动按 Minecraft 版本及加载器命名。服务器地址可留空；自动加入是独立选项，不会因填写地址而自动勾选。加载器从官方目录按 Minecraft 版本筛选，优先推荐稳定版；无兼容版本和目录错误会显示原因，换游戏版本后重新查询。Java 需求从版本元数据读取。若本地缺少适合 Java，会提示下载 Temurin；Forge/NeoForge 也可以先安装游戏，再补 Java 并在实例页点「安装 / 修复」。创建窗口和任务页会显示阶段、进度和实时下载速度。下载资源时可以修改实例名并点击「保存名称」。取消后保留已校验的文件，可在原实例上点「安装 / 修复」继续。已安装的 Modrinth 搜索、依赖解析和事务安装仍可从实例页按版本与加载器自行管理，不强制捆绑额外模组。
+从「实例列表 → 创建实例 → 下载游戏」选择版本和加载器。默认显示正式版，可搜索 Mojang 官方版本、切换「快照与 Beta / Alpha」或显示全部历史版本；本地版本标记为「已安装」。新实例名称可留空并自动按 Minecraft 版本及加载器命名。服务器地址可留空；自动加入是独立选项，不会因填写地址而自动勾选。加载器从官方目录按 Minecraft 版本筛选，优先推荐稳定版；无兼容版本和目录错误会显示原因，换游戏版本后重新查询。Java 需求从版本元数据读取。若本地缺少适合 Java，会提示下载 Temurin；Forge/NeoForge 也可以先安装游戏，再补 Java 并在实例页点「安装 / 修复」。创建窗口和任务页会显示阶段、进度和实时下载速度。下载资源时可以修改实例名并点击「保存名称」。取消后保留已校验的文件，可在原实例上点「安装 / 修复」继续。已安装的 Modrinth 搜索、依赖解析和事务安装仍可从实例页按版本与加载器自行管理，不强制捆绑额外模组。
 
-基础创建默认使用 4 GiB 标准隔离，沿用原有完整隔离选项。已有实例的重命名、复制、删除和整合包待安装回收策略保持不变；默认实例和用户数据不会因安装失败自动删除。Java 按客户端主版本与实例加载器 profile 选择。便携 Temurin 安装器支持 Windows x64；非 Windows 用户必须自行配置合适的 Java。尚未在本轮验证 snapshot、各个历史 Alpha/Beta、大量内存配置或长时间断网重试。
+新建游戏默认使用标准隔离，启动内存默认跟随全局设置。已有实例的重命名、复制、删除和整合包待安装回收策略保持不变；默认实例和用户数据不会因安装失败自动删除。Java 按客户端主版本与实例加载器 profile 选择。便携 Temurin 安装器支持 Windows x64；非 Windows 用户必须自行配置合适的 Java。尚未在本轮验证 snapshot、各个历史 Alpha/Beta、大量内存配置或长时间断网重试。
 
 本轮真实安装验证在 `.tmp/minecraft-smoke` 隔离目录完成：Minecraft 1.21.1 Vanilla、Fabric 0.20.1、Quilt 0.24.0、NeoForge 21.1.268 安装成功，Temurin Java 21 安装成功。Forge 52.1.20 已从官方目录选出，但其 Maven 安装器 SHA-256 endpoint 超时；现有安全策略拒绝退回 SHA-1，故 Forge 安装未完成。没有启动游戏，也没有更改原有游戏数据。浏览器预览不代表 Tauri 桌面运行时的全路径端到端安装测试。
 
@@ -75,7 +124,7 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 
 服主可以将 [松林小报示例](docs/home.html) 复制到 `mossbridge-server serve` 的发布目录，与 `manifest.json` 同级，文件名为 `home.html`。CLI 每次请求读取该文件，修改后无需重启。这个接口公开访问，请勿写入私密信息。使用反向代理时也需转发 `/v1/home`。
 
-两种网页均使用沙箱，支持 UTF-8 单文件 HTML（最多 1 MiB、5000 个元素）、内联 CSS、Base64 内嵌的 PNG、JPEG、WebP、GIF 图片和 `<details>` 折叠内容。脚本、表单、外部资源、页面跳转及嵌套网页均禁用。浏览器预览的松林实例使用本地示例，其他两个实例演示明信片回退。
+两种网页均使用沙箱，支持 UTF-8 单文件 HTML（最多 1 MiB、5000 个元素）、内联 CSS、Base64 内嵌的 PNG、JPEG、WebP、GIF 图片和 `<details>` 折叠内容。脚本、表单、外部资源、页面跳转及嵌套网页均禁用。浏览器预览默认展示三张示例明信片。
 
 ## 安装版
 
@@ -90,7 +139,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.4_x64-setup.exe'
 - `%APPDATA%\Mossbridge\minecraft`：默认实例的游戏目录，同时保存共享的 `versions`、`libraries`、`assets`。
 - `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的游戏目录；Modded 实例共享运行时缓存，Full 实例还会在此保存独立的 `.runtime`，Shared 实例只保存元数据并使用共享游戏根。
 - `%APPDATA%\Mossbridge\instances.json`：稳定实例 ID、显示名、目录和当前实例的索引。
-- `%APPDATA%\Mossbridge\instances\<instance-id>\.mossbridge\instance.json`：每实例 manifest，保存版本、加载器、服务器、隔离、Java/内存/参数和所有者修订；索引与 manifest 同时存在时以 manifest 为运行期设置权威来源。
+- `%APPDATA%\Mossbridge\instances\<instance-id>\.mossbridge\instance.json`：每实例 manifest，保存版本、加载器、服务器、隔离、Java/内存/参数和所有者修订；启动时的内存、语言、窗口与音量可由本机实例偏好覆盖。
 - `%APPDATA%\Mossbridge\java\runtime\temurin-<主版本>` 保存启动器管理的 Java，各主版本独立存放在游戏目录之外。
 
 顶部「实例列表」是本地游戏环境的统一入口。新建实例提供「下载游戏 / 导入整合包 / 从服务器获取」三种来源：下载游戏使用真实 Mojang 版本目录和动态加载器版本；导入整合包可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；从服务器获取复用现有 Mossbridge Server CLI 目录、密钥、校验和安装流程。普通实例可以不填服务器地址并直接启动到单人游戏主界面；服务器地址和自动加入分别管理。每个实例可以打开独立的模组管理，扫描 `mods/` 元数据、启用/禁用、添加本地 JAR，并通过 Modrinth 搜索、解析依赖和事务安装。Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。实例可以重命名、复制、删除和导出可重新导入的 `.mrpack`，默认不含存档和个人设置。空闲时关闭主窗口会隐藏到系统托盘。下载时可确认取消任务并等待清理后退出。游戏运行时，关闭窗口或从托盘选择退出会隐藏启动器，游戏继续运行。
