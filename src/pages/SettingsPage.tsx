@@ -1,6 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   clearCurseForgeApiKey,
+  getGameSource,
+  setGameSource,
+  type GameSource,
   setCurseForgeApiKey,
 } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
@@ -59,8 +62,8 @@ const GROUPS: Array<{
   },
   {
     id: "curseforge",
-    label: "整合包下载",
-    description: "CurseForge API key",
+    label: "下载设置",
+    description: "游戏下载源与 CurseForge",
     icon: KeyIcon,
   },
   {
@@ -108,6 +111,31 @@ export function SettingsPage({ controller }: { controller: LauncherController })
   } = controller;
 
   const [group, setGroup] = useState<SettingsGroup>("server");
+  const [source, setSource] = useState<GameSource>("auto");
+  const [sourceBusy, setSourceBusy] = useState(tauriRuntime);
+  const [sourceError, setSourceError] = useState("");
+  useEffect(() => {
+    if (!tauriRuntime) return;
+    let active = true;
+    getGameSource()
+      .then((saved) => { if (active) setSource(saved); })
+      .catch((error) => { if (active) setSourceError(errorMessage(error)); })
+      .finally(() => { if (active) setSourceBusy(false); });
+    return () => { active = false; };
+  }, [tauriRuntime]);
+
+  async function changeSource(next: GameSource) {
+    setSourceBusy(true);
+    setSourceError("");
+    try {
+      await setGameSource(next);
+      setSource(next);
+    } catch (error) {
+      setSourceError(errorMessage(error));
+    } finally {
+      setSourceBusy(false);
+    }
+  }
   const [curseforgeKey, setCurseforgeKey] = useState("");
   const [curseforgeBusy, setCurseforgeBusy] = useState<"save" | "clear" | null>(
     null,
@@ -328,6 +356,21 @@ export function SettingsPage({ controller }: { controller: LauncherController })
 
             {group === "curseforge" ? (
               <div className="settings-section">
+                <Field
+                  label="Minecraft 下载源"
+                  hint="用于版本清单、游戏本体、运行库和资源文件。自动模式优先使用官方源，失败时切换到国内镜像。加载器、Java 和模组仍使用各自的下载渠道。"
+                >
+                  <select
+                    value={source}
+                    disabled={!tauriRuntime || sourceBusy}
+                    onChange={(event) => void changeSource(event.target.value as GameSource)}
+                  >
+                    <option value="auto">自动选择（推荐）</option>
+                    <option value="bmclapi">国内镜像优先 · BMCLAPI（失败时使用官方源）</option>
+                    <option value="official">仅使用官方源 · Mojang</option>
+                  </select>
+                </Field>
+                {sourceError && <Notice tone="danger" title="下载源设置失败">{sourceError}</Notice>}
                 <div className="settings-status-row">
                   <StatusBadge
                     tone={curseforgeConfigured ? "success" : "warning"}

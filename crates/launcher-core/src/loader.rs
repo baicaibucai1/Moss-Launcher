@@ -172,11 +172,7 @@ where
     let loader_id = format!("neoforge-{loader_version}");
     let version_dir = paths.version_dir(&loader_id);
     let version_json = paths.version_json(&loader_id);
-    let patched_client = paths
-        .libraries_dir()
-        .join("net/neoforged/neoforge")
-        .join(loader_version)
-        .join(format!("neoforge-{loader_version}-client.jar"));
+    let patched_client = neoforge_client_path(paths, minecraft_version, loader_version);
 
     progress(LoaderInstallProgress {
         stage: "checking",
@@ -269,6 +265,24 @@ where
         installer_sha256: Some(installer_sha256),
         reused: false,
     })
+}
+
+fn neoforge_client_path(paths: &GamePaths, game: &str, loader: &str) -> std::path::PathBuf {
+    let base = paths.libraries_dir().join("net/neoforged");
+    if game
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|year| year >= 26)
+    {
+        base.join("minecraft-client-patched")
+            .join(loader)
+            .join(format!("minecraft-client-patched-{loader}.jar"))
+    } else {
+        base.join("neoforge")
+            .join(loader)
+            .join(format!("neoforge-{loader}-client.jar"))
+    }
 }
 
 pub fn install_forge<F>(
@@ -1012,6 +1026,16 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn neoforge_client_paths_follow_installer_artifacts() {
+        let paths = GamePaths::new(std::path::PathBuf::from("test"));
+        assert!(super::neoforge_client_path(&paths, "26.1.1", "26.1.1.15-beta").ends_with("net/neoforged/minecraft-client-patched/26.1.1.15-beta/minecraft-client-patched-26.1.1.15-beta.jar"));
+        assert!(
+            super::neoforge_client_path(&paths, "1.21.1", "21.1.268")
+                .ends_with("net/neoforged/neoforge/21.1.268/neoforge-21.1.268-client.jar")
+        );
+    }
 
     #[test]
     fn matches_fabric_and_quilt_loader_profiles() {

@@ -27,10 +27,11 @@ export function defaultCard(index: number): Postcard {
 }
 
 function preset(id: string): Postcard {
+  if (!id) return defaultCard(3);
   if (id === "default") return defaultCard(0);
   if (id === "preview-valley") return defaultCard(1);
   if (id === "preview-birch") return defaultCard(2);
-  return defaultCard(3);
+  return defaultCard(Array.from(id).reduce((hash, c) => (hash * 31 + c.charCodeAt(0)) >>> 0, 0) % 3);
 }
 
 function cardStore(id: string, change?: Postcard | null): Promise<Postcard | undefined> {

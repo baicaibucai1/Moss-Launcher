@@ -37,6 +37,7 @@ export function InstancesPage({
   onNavigate: (page: PageId) => void;
 }) {
   const {
+    activeTask,
     instanceList,
     activeInstance,
     instanceError,
@@ -68,6 +69,12 @@ export function InstancesPage({
     recoveryIssues.map((issue) => [issue.id, issue]),
   );
   const locked = controller.derived.instanceActionsLocked;
+  const activeInstallationTask = activeTask &&
+    !["completed", "failed", "cancelled"].includes(activeTask.status) &&
+    ["game-install", "prepare-game", "loader-install"].includes(activeTask.kind)
+      ? activeTask : null;
+  const renameDuringAssetDownload = controller.derived.canRenameDuringInstall;
+  const instanceControlsLocked = locked && !renameDuringAssetDownload;
 
   useEffect(() => {
     if (!tauriRuntime) {
@@ -212,8 +219,12 @@ export function InstancesPage({
       ) : null}
 
       {locked ? (
-        <Notice tone="warning" title="当前任务进行中">
-          游戏运行或任务进行中时不能切换实例。
+        <Notice tone="warning" title={activeInstallationTask ? "游戏正在下载或安装" : "当前任务进行中"}>
+          {renameDuringAssetDownload
+            ? "资源下载期间可以重命名实例。下载速度和进度可在下载任务页查看。"
+            : activeInstallationTask
+            ? "当前阶段暂时不能重命名实例。下载速度和进度可在下载任务页查看。"
+            : "游戏运行或任务进行中时不能切换实例。"}
         </Notice>
       ) : null}
 
@@ -369,7 +380,7 @@ export function InstancesPage({
                       <button
                         type="button"
                         className="text-button"
-                        disabled={!tauriRuntime}
+                        disabled={locked}
                         onClick={() => setModsTarget(instance)}
                       >
                         模组
@@ -388,7 +399,7 @@ export function InstancesPage({
                       <button
                         className="text-button"
                         type="button"
-                        disabled={locked || !tauriRuntime}
+                        disabled={instanceControlsLocked || !tauriRuntime}
                         onClick={() => openManage("rename", instance)}
                       >
                         重命名
@@ -457,6 +468,10 @@ export function InstancesPage({
           description={activeInstance.name}
           icon={<FolderIcon />}
           actions={
+            <>
+            <button type="button" className="text-button"
+              disabled={instanceControlsLocked || !tauriRuntime}
+              onClick={() => openManage("rename", activeInstance)}>重命名当前实例</button>
             <button
               className="text-button"
               type="button"
@@ -464,6 +479,7 @@ export function InstancesPage({
             >
               修改服务器地址
             </button>
+            </>
           }
         >
           <dl className="key-value-list">
@@ -557,6 +573,7 @@ export function InstancesPage({
               type="button"
               disabled={
                 manageBusy ||
+                (manageKind === "rename" ? instanceControlsLocked : locked) ||
                 (manageKind !== "delete" && !manageName.trim())
               }
               onClick={() => void submitManage()}
@@ -584,6 +601,13 @@ export function InstancesPage({
                   value={manageName}
                   maxLength={40}
                   disabled={manageBusy}
+                  autoFocus
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      void submitManage();
+                    }
+                  }}
                   onChange={(event) => setManageName(event.target.value)}
                 />
               </label>
@@ -592,6 +616,7 @@ export function InstancesPage({
                 仅会删除该实例自己的目录；共享游戏根或实例根之外的路径不会被删除。
               </Notice>
             )}
+            {instanceError && <Notice tone="danger" role="alert" title="操作失败">{instanceError}</Notice>}
             <dl className="key-value-list">
               <div className="key-value-row">
                 <dt>游戏根</dt>

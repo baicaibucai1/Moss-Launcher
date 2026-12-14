@@ -5,6 +5,7 @@ pub mod curseforge_key;
 pub mod diagnostic_preview;
 pub mod download;
 pub mod game_options;
+pub mod game_sources;
 pub mod http;
 pub mod instance;
 pub mod integrity;

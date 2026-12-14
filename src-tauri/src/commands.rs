@@ -394,9 +394,6 @@ pub fn rename_instance(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<InstanceView, String> {
-    let state = state.inner().clone();
-    let _busy = BusyGuard::acquire(&state)
-        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
     state
         .rename_instance(id.trim(), name.trim())
         .map_err(|error| format!("重命名实例失败: {error:#}"))
@@ -1512,7 +1509,7 @@ pub(crate) fn selected_instance_java_major(
     }
 
     launcher_core::safe_absolute_directory(&cache_dir)?;
-    let cache_path = cache_dir.join("minecraft-version-manifest.json");
+    let cache_path = cache_dir.join(launcher_core::game_sources::catalog_file());
     let client = http::client_with_timeout(std::time::Duration::from_secs(20))?;
     let catalog = launcher_core::version_catalog::load_version_catalog_in(
         &cache_dir,
@@ -1532,7 +1529,7 @@ pub(crate) fn selected_instance_java_major(
             .parent()
             .context("invalid version metadata path")?;
         launcher_core::safe_absolute_directory(parent)?;
-        http::download_if_needed(&client, &summary.url, &json_path, Some(&summary.sha1), None)?;
+        launcher_core::game_sources::download_metadata(&client, summary, &json_path)?;
     }
     let declared = launcher_core::version_catalog::read_java_major(&json_path)?;
     launcher_core::java::resolve_java_major(version, declared)

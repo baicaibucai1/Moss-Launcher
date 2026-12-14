@@ -213,6 +213,8 @@ impl TaskSnapshot {
 }
 
 struct TaskData {
+    // Fixed-size time buckets count actual network bytes, never cached files.
+    transfer: Option<TransferMeter>,
     status: TaskStatus,
     phase: String,
     completed_steps: u64,
@@ -223,6 +225,33 @@ struct TaskData {
     error: Option<TaskError>,
     started_at_ms: u64,
     finished_at_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct TransferMeter {
+    buckets: [(u64, u64); 8],
+}
+
+impl TransferMeter {
+    fn record(&mut self, elapsed_ms: u64, bytes: u64) {
+        let tick = elapsed_ms / 250;
+        let bucket = &mut self.buckets[(tick % 8) as usize];
+        if bucket.0 != tick {
+            *bucket = (tick, 0);
+        }
+        bucket.1 = bucket.1.saturating_add(bytes);
+    }
+
+    fn speed(&self, elapsed_ms: u64) -> u64 {
+        let tick = elapsed_ms / 250;
+        let bytes = self
+            .buckets
+            .iter()
+            .filter(|(t, _)| tick.saturating_sub(*t) < 8)
+            .map(|(_, bytes)| bytes)
+            .sum::<u64>();
+        bytes.saturating_mul(1000) / elapsed_ms.clamp(250, 2000)
+    }
 }
 
 struct TaskInner {
@@ -257,7 +286,11 @@ impl TaskInner {
             total_steps: data.total_steps,
             completed_bytes: data.completed_bytes,
             total_bytes: data.total_bytes,
-            speed_bps: data.speed_bps,
+            speed_bps: match &data.transfer {
+                Some(_) if data.status.is_terminal() => 0,
+                Some(meter) => meter.speed(self.started.elapsed().as_millis() as u64),
+                None => data.speed_bps,
+            },
             error: data.error.clone(),
             started_at_ms: data.started_at_ms,
             finished_at_ms: data.finished_at_ms,
@@ -437,7 +470,15 @@ impl TaskHandle {
 
     pub fn set_phase(&self, phase: impl Into<String>) {
         let phase = phase.into();
-        self.inner.update_active_data(|data| data.phase = phase);
+        self.inner.update_active_data(|data| {
+            if data.transfer.is_some() && data.phase != phase {
+                data.completed_steps = 0;
+                data.total_steps = 0;
+                data.completed_bytes = 0;
+                data.total_bytes = 0;
+            }
+            data.phase = phase;
+        });
     }
 
     pub fn set_steps(&self, completed: u64, total: u64) {
@@ -483,7 +524,14 @@ impl TaskContext {
     }
 
     pub fn cancel_token(&self) -> CancelToken {
-        self.task.inner.cancel.clone()
+        let mut token = self.task.inner.cancel.clone();
+        if matches!(
+            self.task.inner.kind.as_str(),
+            "game-install" | "prepare-game"
+        ) {
+            token.progress = Arc::downgrade(&self.task.inner);
+        }
+        token
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
@@ -589,12 +637,53 @@ impl Drop for TaskRun {
 #[derive(Clone)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
+    progress: std::sync::Weak<TaskInner>,
 }
 
 impl CancelToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            progress: std::sync::Weak::new(),
+        }
+    }
+
+    pub(crate) fn begin_stage(&self, phase: &str, total: usize) {
+        if let Some(task) = self.progress.upgrade() {
+            task.update_active_data(|data| {
+                if data.status == TaskStatus::Cancelling {
+                    return;
+                }
+                data.phase = phase.to_owned();
+                data.total_steps = total as u64;
+                data.completed_steps = 0;
+                data.total_bytes = 0;
+                data.completed_bytes = 0;
+                data.transfer = Some(TransferMeter::default());
+            });
+        }
+    }
+
+    pub(crate) fn finish_file(&self) {
+        if let Some(task) = self.progress.upgrade() {
+            task.update_active_data(|data| {
+                data.completed_steps = (data.completed_steps + 1).min(data.total_steps);
+            });
+        }
+    }
+
+    pub(crate) fn transferred(&self, bytes: u64, written: u64, total: u64) {
+        if let Some(task) = self.progress.upgrade() {
+            task.update_active_data(|data| {
+                let meter = data.transfer.get_or_insert_default();
+                meter.record(task.started.elapsed().as_millis() as u64, bytes);
+                if data.total_steps > 0 {
+                    data.completed_bytes = data.completed_bytes.saturating_add(bytes);
+                } else {
+                    data.completed_bytes = written;
+                    data.total_bytes = total;
+                }
+            });
         }
     }
 
@@ -662,6 +751,7 @@ impl TaskRegistry {
                 id: id.clone(),
                 kind,
                 data: Mutex::new(TaskData {
+                    transfer: None,
                     status: TaskStatus::Pending,
                     phase: "pending".to_string(),
                     completed_steps: 0,
@@ -734,6 +824,21 @@ impl TaskRegistry {
 
     pub fn has_active_tasks(&self) -> bool {
         self.active_count() > 0
+    }
+
+    pub fn cancel_all(&self) {
+        for task in self.list().into_iter().filter(|task| !task.is_terminal()) {
+            if let Some(task) = self.get(&task.id) {
+                task.cancel();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn start_game_install(&self) -> TaskRun {
+        let run = self.start("game-install");
+        run.context().cancel_token().begin_stage("assets", 6);
+        run
     }
 
     fn insert(&self, task: TaskHandle) {
@@ -883,6 +988,43 @@ mod tests {
     }
 
     #[test]
+    fn cancel_all_requests_cancellation_for_every_active_task_only() {
+        let registry = TaskRegistry::default();
+        let first = registry.start_game_install();
+        let first_id = first.task().id().clone();
+        let second = registry.start("game-install");
+        let second_id = second.task().id().clone();
+        registry.cancel_all();
+        assert_eq!(
+            registry.snapshot(&first_id).unwrap().status,
+            TaskStatus::Cancelling
+        );
+        assert_eq!(
+            registry.snapshot(&second_id).unwrap().status,
+            TaskStatus::Cancelling
+        );
+        first.cancelled();
+        second.cancelled();
+        registry.cancel_all();
+        assert!(
+            registry
+                .list()
+                .iter()
+                .all(|task| task.status == TaskStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn set_phase_can_distinguish_asset_transfer_from_loader_installation() {
+        let run = TaskRegistry::default().start_game_install();
+        run.context().set_phase("installing");
+        let snapshot = run.task().snapshot();
+        assert_eq!(snapshot.phase, "installing");
+        assert_eq!(snapshot.total_steps, 0);
+        run.cancelled();
+    }
+
+    #[test]
     fn wait_for_terminal_returns_none_when_the_timeout_expires() {
         let registry = TaskRegistry::default();
         let run = registry.start("wait-timeout");
@@ -980,6 +1122,37 @@ mod tests {
         assert_eq!(id, decoded);
         assert!(TaskId::from_str("../bad").is_err());
         assert!(TaskId::from_str("").is_err());
+    }
+
+    #[test]
+    fn game_progress_counts_cached_files_without_inflating_speed() {
+        let mut meter = super::TransferMeter::default();
+        meter.record(500, 1000);
+        meter.record(750, 1000);
+        assert_eq!(meter.speed(1000), 2000);
+        assert_eq!(meter.speed(3000), 0);
+        let run = super::TaskRegistry::default().start("game-install");
+        let token = run.context().cancel_token();
+        token.begin_stage("assets", 2);
+        token.finish_file();
+        let worker = token.clone();
+        std::thread::spawn(move || {
+            worker.transferred(400, 400, 400);
+            worker.finish_file();
+        })
+        .join()
+        .unwrap();
+        let snapshot = run.task().snapshot();
+        assert_eq!(
+            (
+                snapshot.completed_steps,
+                snapshot.total_steps,
+                snapshot.completed_bytes
+            ),
+            (2, 2, 400)
+        );
+        token.begin_stage("libraries", 10);
+        assert_eq!(run.task().snapshot().completed_bytes, 0);
     }
 
     #[test]

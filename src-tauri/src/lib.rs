@@ -36,6 +36,9 @@ pub struct AppState {
     launch: Arc<Mutex<Option<ActiveLaunch>>>,
     launch_store_path: Option<PathBuf>,
     busy: Arc<AtomicBool>,
+    busy_guard: Arc<Mutex<()>>,
+    exit_requested: Arc<AtomicBool>,
+    exit_prompt: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -68,6 +71,9 @@ impl AppState {
             launch: Arc::new(Mutex::new(None)),
             launch_store_path,
             busy: Arc::new(AtomicBool::new(false)),
+            busy_guard: Arc::new(Mutex::new(())),
+            exit_requested: Arc::new(AtomicBool::new(false)),
+            exit_prompt: Arc::new(AtomicBool::new(false)),
         };
         state.restore_launch_session();
         state
@@ -173,15 +179,46 @@ impl AppState {
             .remove(id, fallback_active)
     }
 
+    fn begin_exit(&self, confirmed: bool) -> bool {
+        let _gate = self
+            .busy_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = !self.busy.load(Ordering::Acquire) && !self.tasks.has_active_tasks();
+        if idle || confirmed {
+            self.exit_requested.store(true, Ordering::Release);
+            if !idle {
+                self.tasks.cancel_all();
+            }
+        }
+        idle
+    }
+
     pub(crate) fn rename_instance(
         &self,
         id: &str,
         name: &str,
     ) -> anyhow::Result<instances::InstanceView> {
-        self.instances
+        // Keep the busy owner stable until the manifest and index are both saved.
+        let _gate = self
+            .busy_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut instances = self
+            .instances
             .write()
-            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
-            .rename(id, name)
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?;
+        if self.exit_requested.load(Ordering::Acquire)
+            || (self.busy.load(Ordering::Acquire)
+                && !self.tasks.list().iter().any(|task| {
+                    task.kind == "game-install"
+                        && task.phase == "assets"
+                        && task.status == launcher_core::TaskStatus::Running
+                }))
+        {
+            anyhow::bail!("已有任务正在进行，请等待当前操作结束");
+        }
+        instances.rename(id, name)
     }
 
     pub(crate) fn copy_instance(
@@ -474,6 +511,15 @@ pub fn run() {
             let install_root = data_root(app.handle())?;
             launcher_core::safe_absolute_directory(&install_root)?;
             let launcher_instance_lock = acquire_launcher_instance_lock(&install_root)?;
+            let source_path = install_root
+                .parent()
+                .context("missing data root")?
+                .join("game-source.json");
+            if let Ok(bytes) = fs::read(source_path)
+                && let Ok(source) = serde_json::from_slice(&bytes)
+            {
+                launcher_core::game_sources::set_policy(source);
+            }
             let java_root = install_root
                 .parent()
                 .context("install root has no parent directory")?
@@ -522,6 +568,10 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                if window.state::<AppState>().busy.load(Ordering::Acquire) {
+                    request_exit(window.app_handle());
+                    return;
+                }
                 if let Err(error) = window.hide() {
                     log::warn!("could not hide launcher window: {error}");
                 }
@@ -545,6 +595,8 @@ pub fn run() {
             library::create_game_instance,
             library::install_instance,
             library::list_minecraft_versions,
+            library::get_game_source,
+            library::set_game_source,
             library::list_loader_versions,
             library::get_minecraft_version_java_major,
             library::list_instance_mods,
@@ -593,6 +645,76 @@ pub fn run() {
         .expect("error while building tauri application");
 }
 
+fn request_exit(app: &tauri::AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let state = app.state::<AppState>().inner().clone();
+    if state.active_launch().is_ok_and(|launch| launch.is_some()) {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        return;
+    }
+    if state.exit_requested.load(Ordering::Acquire) {
+        return;
+    }
+    if state.begin_exit(false) {
+        app.exit(0);
+        return;
+    }
+    if state.exit_prompt.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let has_tasks = state.tasks.has_active_tasks();
+    let message = if has_tasks {
+        "退出将取消正在进行的任务。启动器会等待当前请求结束并完成清理，已校验的游戏文件可在重试时复用。"
+    } else {
+        "启动器仍在处理操作。确认后会等待操作完成并退出。"
+    };
+    let exit_label = if has_tasks {
+        "取消任务并退出"
+    } else {
+        "完成后退出"
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(message)
+        .title("退出 Mossbridge")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            exit_label.into(),
+            "继续运行".into(),
+        ))
+        .show(move |confirmed| {
+            state.exit_prompt.store(false, Ordering::Release);
+            if !confirmed {
+                return;
+            }
+            if state.active_launch().is_ok_and(|launch| launch.is_some()) {
+                state.exit_requested.store(false, Ordering::Release);
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                return;
+            }
+            if state.begin_exit(true) {
+                handle.exit(0);
+                return;
+            }
+            std::thread::spawn(move || {
+                while state.tasks.has_active_tasks() || state.busy.load(Ordering::Acquire) {
+                    if state.active_launch().is_ok_and(|launch| launch.is_some()) {
+                        state.exit_requested.store(false, Ordering::Release);
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.hide();
+                        }
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                handle.exit(0);
+            });
+        });
+}
+
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开 Mossbridge", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 Mossbridge", true, None::<&str>)?;
@@ -604,14 +726,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
-            "quit" => {
-                if app.state::<AppState>().busy.load(Ordering::Acquire) {
-                    log::warn!("quit requested while a launcher task is still running");
-                    show_main_window(app);
-                } else {
-                    app.exit(0);
-                }
-            }
+            "quit" => request_exit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -773,10 +888,21 @@ fn resolve_default_data_root(app_data: &Path) -> PathBuf {
 }
 
 pub(crate) fn mark_idle(state: &AppState) {
+    let _guard = state
+        .busy_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.busy.store(false, Ordering::SeqCst);
 }
 
 pub(crate) fn try_mark_busy(state: &AppState) -> bool {
+    let _guard = state
+        .busy_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.exit_requested.load(Ordering::Acquire) {
+        return false;
+    }
     state
         .busy
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -811,6 +937,7 @@ mod tests {
     use launcher_core::ServerAccountStore;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temporary_app_data(label: &str) -> PathBuf {
@@ -842,6 +969,61 @@ mod tests {
             acquire_launcher_instance_lock(&install_root).expect("lock must be reusable");
         drop(replacement);
         fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn exit_and_busy_gate_are_synchronized() {
+        let root = temporary_app_data("exit-gate");
+        let install_root = root.join("minecraft");
+        fs::create_dir_all(&install_root).unwrap();
+        let manager = InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let accounts = ServerAccountStore::load(root.join("accounts.json")).unwrap();
+        let state = AppState::new(install_root, root.join("java"), manager, accounts);
+        assert!(super::try_mark_busy(&state));
+        super::mark_idle(&state);
+        let task = super::tasks::AppTask::begin(&state, "game-install").unwrap();
+        assert!(!state.begin_exit(false));
+        assert!(!task.context().cancel_requested());
+        assert!(!state.begin_exit(true));
+        assert!(task.context().cancel_requested());
+        assert!(state.busy.load(Ordering::Acquire));
+        task.cancel();
+        assert!(state.begin_exit(true));
+        assert!(!super::try_mark_busy(&state));
+        assert!(!state.busy.load(Ordering::Acquire));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_asset_download_phase_allows_instance_rename() {
+        let root = temporary_app_data("rename-task-gate");
+        let install_root = root.join("minecraft");
+        fs::create_dir_all(&install_root).unwrap();
+        let manager = InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let accounts = ServerAccountStore::load(root.join("accounts.json")).unwrap();
+        let state = AppState::new(install_root, root.join("java"), manager, accounts);
+        let id = state.active_instance().unwrap().id;
+        let task = super::tasks::AppTask::begin(&state, "game-install").unwrap();
+        for phase in ["checking", "preparing", "installing", "libraries"] {
+            task.context().set_phase(phase);
+            assert!(state.rename_instance(&id, "blocked").is_err());
+        }
+        task.context().set_phase("assets");
+        assert_eq!(
+            state.rename_instance(&id, "renamed").unwrap().name,
+            "renamed"
+        );
+        assert!(state.busy.load(Ordering::Acquire));
+        task.handle().cancel();
+        assert!(state.rename_instance(&id, "cancelling").is_err());
+        task.cancel();
+        let prepare = super::tasks::AppTask::begin(&state, "prepare-game").unwrap();
+        prepare.context().set_phase("assets");
+        assert!(state.rename_instance(&id, "blocked").is_err());
+        prepare.cancel();
+        assert_eq!(state.active_instance().unwrap().name, "renamed");
+        state.rename_instance(&id, "idle").unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]

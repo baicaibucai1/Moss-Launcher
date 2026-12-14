@@ -5,12 +5,13 @@ import { formatMemoryMb, LOADER_LABELS } from "../lib/format";
 import { resolveMemoryMb } from "../lib/settings";
 import { taskPhaseLabel, taskProgress } from "../lib/tasks";
 import {
-  CheckIcon, ChevronDownIcon, DownloadIcon, EditIcon, InfoIcon, PackageIcon,
+  CheckIcon, LayersIcon, ChevronDownIcon, DownloadIcon, EditIcon, InfoIcon, PackageIcon,
   PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
 } from "../components/Icons";
 import { Field, KeyValueList, Modal, Notice } from "../components/Primitives";
 import { LaunchNotices } from "../components/LaunchNotices";
 import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
+import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { WorldPostcard } from "../components/WorldPostcard";
 import { OnlinePlayers } from "../components/OnlinePlayers";
 
@@ -31,7 +32,7 @@ export function OverviewPage({ controller, onNavigate }: {
     handleLaunch, handleSync, handleSwitchInstance, refreshServerStatus,
     refreshServerSync, updateSettings,
   } = controller;
-  const [dialog, setDialog] = useState<"switch" | "details" | "cover" | null>(null);
+  const [dialog, setDialog] = useState<"switch" | "details" | "mods" | "cover" | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [homeRefresh, setHomeRefresh] = useState(0);
   useEffect(() => {
@@ -173,11 +174,18 @@ export function OverviewPage({ controller, onNavigate }: {
       </div>
 
       <footer className="world-footer">
+        <nav aria-label="实例快捷操作">
+          <button type="button" onClick={() => onNavigate("instances")}><LayersIcon />实例管理</button>
+          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("mods")}><PackageIcon />Mod 列表</button>
+        </nav>
         <button type="button" title="查看下载任务" onClick={() => onNavigate("activity")}>
           {ready ? <CheckIcon /> : <InfoIcon />}<span role="status">{statusLabel()}</span>
         </button>
       </footer>
 
+      {dialog === "mods" && activeInstance && (
+        <InstanceModsDialog instance={activeInstance} open onClose={() => setDialog(null)} />
+      )}
       <Modal open={dialog === "switch"} onClose={() => setDialog(null)} title="切换实例" size="small"
         footer={<>
           {activeInstance && <button type="button" className="text-button" onClick={() => setDialog("cover")}>编辑当前首页</button>}

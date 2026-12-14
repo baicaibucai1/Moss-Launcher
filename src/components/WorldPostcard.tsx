@@ -58,7 +58,7 @@ export function WorldPostcard({ instances, index, locked, traveling, progress, o
   const { src, focus, isLineArt } = useCardImage(card);
   const [failed, setFailed] = useState<string>();
   const [showLetter, setShowLetter] = useState(true);
-  const cover = !isLineArt && src && src !== failed && !traveling;
+  const cover = current && !isLineArt && src && src !== failed && !traveling;
   const split = card.title.lastIndexOf(" ");
   const hasChoices = instances.length > 1;
   const offset = Math.min(Math.max(0, index - 2), Math.max(0, instances.length - 5));

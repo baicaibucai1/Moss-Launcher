@@ -1,13 +1,11 @@
 use crate::arguments::{OsContext, rules_allow};
-use crate::download::{
-    self, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
-};
+use crate::download::{self, DownloadItem, DownloadResourceKind};
 use crate::http;
 use crate::paths::{self, GamePaths};
 use crate::task::{CancelToken, TaskErrorCode, task_failure};
+use crate::version_catalog::validate_version_id;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -20,8 +18,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-pub const VERSION_MANIFEST_URL: &str =
-    "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+pub use crate::version_catalog::VERSION_MANIFEST_URL;
 const ASSET_BASE_URL: &str = "https://resources.download.minecraft.net";
 const MAX_NATIVE_ARCHIVE_ENTRIES: usize = 4_096;
 const MAX_NATIVE_FILE_BYTES: u64 = 128 * 1024 * 1024;
@@ -43,18 +40,6 @@ pub enum GameInstallStatus {
     Installing,
     Failed,
     Interrupted,
-}
-
-#[derive(Debug, Deserialize)]
-struct VersionManifest {
-    versions: Vec<VersionSummary>,
-}
-
-#[derive(Debug, Deserialize)]
-struct VersionSummary {
-    id: String,
-    url: String,
-    sha1: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,9 +73,9 @@ pub fn install_version_with_control(
     validate_version_id(version_id)?;
     cancel.check()?;
 
+    cancel.begin_stage("metadata", 0);
     println!("Fetching Mojang version manifest...");
-    let manifest: VersionManifest =
-        http::get_json(client, VERSION_MANIFEST_URL).context("fetch Mojang version manifest")?;
+    let manifest = crate::version_catalog::fetch_version_catalog(client)?;
     cancel.check()?;
     let summary = manifest
         .versions
@@ -106,16 +91,16 @@ pub fn install_version_with_control(
         paths,
         &version_relative,
         &summary.url,
-        summary.sha1.as_deref(),
+        Some(&summary.sha1),
         None,
         DownloadResourceKind::MinecraftMetadata,
         cancel,
     )?;
     cancel.check()?;
-    let version_json: Value = serde_json::from_reader(
+    let version_json: Value = serde_json::from_reader(io::BufReader::new(
         File::open(&version_json_path)
             .with_context(|| format!("open {}", version_json_path.display()))?,
-    )
+    ))
     .context("parse version JSON")?;
 
     prepare_version_json(client, paths, version_id, version_id, version_json, cancel)
@@ -178,7 +163,8 @@ pub fn local_version_installation_state_in(
     if paths::is_link_or_reparse(&metadata) || !metadata.is_file() {
         return Ok(LocalVersionState::Incomplete);
     }
-    let value: Value = match serde_json::from_reader(File::open(&version_json)?) {
+    let value: Value = match serde_json::from_reader(io::BufReader::new(File::open(&version_json)?))
+    {
         Ok(value) => value,
         Err(_) => return Ok(LocalVersionState::Incomplete),
     };
@@ -381,6 +367,7 @@ fn prepare_version_json(
     let client_url = required_str(client_download, "url")?;
     let client_sha1 = client_download.get("sha1").and_then(Value::as_str);
     let client_size = client_download.get("size").and_then(Value::as_u64);
+    cancel.begin_stage("client", 0);
     if base_client_jar != client_jar {
         if !base_client_jar.is_file() {
             cancel.check()?;
@@ -433,6 +420,7 @@ fn prepare_version_json(
         &paths.runtime_root,
         &format!("assets/indexes/{asset_index_id}.json"),
     )?;
+    cancel.begin_stage("asset-index", 0);
     println!("Downloading asset index {asset_index_id}...");
     download_verified(
         client,
@@ -445,10 +433,10 @@ fn prepare_version_json(
         cancel,
     )?;
     cancel.check()?;
-    let asset_index_json: Value = serde_json::from_reader(
+    let asset_index_json: Value = serde_json::from_reader(io::BufReader::new(
         File::open(&asset_index_path)
             .with_context(|| format!("open {}", asset_index_path.display()))?,
-    )
+    ))
     .context("parse asset index")?;
     download_assets(client, paths, &asset_index_json, cancel)?;
 
@@ -466,12 +454,14 @@ fn prepare_version_json(
     let features = HashMap::new();
     let mut classpath = Vec::new();
 
+    let libraries: Vec<_> = libraries
+        .into_iter()
+        .filter(|library| rules_allow(library.get("rules"), &features, &os))
+        .collect();
+    cancel.begin_stage("libraries", libraries.len());
     println!("Downloading {} libraries...", libraries.len());
     for (index, library) in libraries.iter().enumerate() {
         cancel.check()?;
-        if !rules_allow(library.get("rules"), &features, &os) {
-            continue;
-        }
 
         if let Some(path) = download_library(client, paths, library, cancel)? {
             classpath.push(path);
@@ -493,12 +483,14 @@ fn prepare_version_json(
             }
         }
 
+        cancel.finish_file();
         if index % 20 == 0 {
             println!("libraries {}/{}", index, libraries.len());
         }
     }
     classpath.push(client_jar.clone());
 
+    cancel.begin_stage("verifying", 0);
     let logging_config = download_logging(client, paths, &version_json, cancel)?;
     cancel.check()?;
 
@@ -544,9 +536,9 @@ fn load_merged_version_inner(
         &paths.runtime_root,
         &format!("versions/{version_id}/{version_id}.json"),
     )?;
-    let version_json: Value = serde_json::from_reader(
+    let version_json: Value = serde_json::from_reader(io::BufReader::new(
         File::open(&path).with_context(|| format!("打开版本元数据 {} 失败", path.display()))?,
-    )
+    ))
     .with_context(|| format!("解析版本元数据 {} 失败", path.display()))?;
 
     let result = if let Some(parent_id) = version_json
@@ -649,20 +641,6 @@ fn merge_arguments(
         }
     }
     Value::Object(merged)
-}
-
-fn validate_version_id(version_id: &str) -> Result<()> {
-    if version_id.is_empty()
-        || version_id.len() > 128
-        || version_id == "."
-        || version_id == ".."
-        || !version_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
-    {
-        bail!("非法版本目录名：{version_id}");
-    }
-    Ok(())
 }
 
 fn download_artifact(
@@ -890,6 +868,7 @@ fn download_assets(
 
     let assets = unique.into_iter().collect::<Vec<_>>();
     let total = assets.len();
+    cancel.begin_stage("assets", total);
     println!("Downloading {total} unique asset objects with 4 workers...");
     let next = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicUsize::new(0));
@@ -936,6 +915,7 @@ fn download_assets(
                 cancel.check()?;
 
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                cancel.finish_file();
                 if done.checked_rem(200) == Some(0) || done == total {
                     println!("assets {done}/{total}");
                 }
@@ -1212,16 +1192,26 @@ fn download_verified(
         format!("Minecraft 文件 {relative} 的元数据缺少 SHA-1；已拒绝无摘要下载")
     })?;
 
+    let sources = crate::game_sources::sources(url);
     let mut item = DownloadItem::new(&paths.runtime_root, relative, resource)
         .with_sha1(expected_sha1)
-        .with_timeout(Duration::from_secs(120))
-        .with_retries(2)
-        .with_source(DownloadSource::new(url, DownloadSourceKind::Official));
+        .with_timeout(Duration::from_secs(
+            if size.is_some_and(|n| n < 1_048_576) {
+                20
+            } else {
+                120
+            },
+        ))
+        .with_retries(if sources.len() > 1 { 0 } else { 2 });
+    for source in sources {
+        item = item.with_source(source);
+    }
     if let Some(size) = size.filter(|size| *size > 0) {
         item = item.with_size(size);
     }
 
-    download::download(client, &item, cancel, |_| {}).map_err(map_download_error)?;
+    let report = download::download(client, &item, cancel, |_| {}).map_err(map_download_error)?;
+    crate::game_sources::remember_fallback(url, &report);
     Ok(destination)
 }
 

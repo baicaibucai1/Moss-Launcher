@@ -106,7 +106,7 @@ pub fn parse_neoforge_metadata(xml: &str, game_version: &str) -> Result<Vec<Load
         let Some(loader_version) = value.strip_prefix(&prefix) else {
             continue;
         };
-        if !has_numeric_build(loader_version) {
+        if !has_numeric_build(loader_version) || loader_version.contains('+') {
             continue;
         }
         validate_loader_version(&value)
@@ -213,23 +213,26 @@ pub fn recommended_loader_version(
 
 /// Map a Minecraft release to the NeoForge version prefix.
 ///
-/// NeoForge uses the Minecraft minor and patch numbers directly: `1.21.1`
-/// maps to `21.1.`, while `1.20.4` maps to `20.4.`. Versions whose mapping
-/// cannot be derived, such as snapshots or two-component releases, are
-/// rejected instead of being inferred optimistically.
+/// Legacy releases drop the leading 1. Year-based releases retain all
+/// components and use a zero patch for the initial release of each drop.
 pub fn neoforge_version_prefix(game_version: &str) -> Result<String> {
     validate_game_version(game_version)?;
     let components: Vec<&str> = game_version.split('.').collect();
-    if components.len() != 3
-        || components[0] != "1"
-        || components[1].is_empty()
-        || components[2].is_empty()
-        || !components[1].bytes().all(|byte| byte.is_ascii_digit())
-        || !components[2].bytes().all(|byte| byte.is_ascii_digit())
-    {
-        bail!("cannot derive NeoForge compatibility for Minecraft version {game_version}");
+    let number = |s: &str| s.parse::<u16>().is_ok_and(|value| value.to_string() == s);
+    if components.iter().all(|s| number(s)) {
+        match components.as_slice() {
+            ["1", minor, patch] => return Ok(format!("{minor}.{patch}.")),
+            ["1", "21"] => return Ok("21.0.".into()),
+            [year, drop, ..]
+                if year.len() == 2 && *year >= "26" && *drop != "0" && components.len() <= 3 =>
+            {
+                let patch = components.get(2).copied().unwrap_or("0");
+                return Ok(format!("{year}.{drop}.{patch}."));
+            }
+            _ => {}
+        }
     }
-    Ok(format!("{}.{}.", components[1], components[2]))
+    bail!("NeoForge 暂不支持识别 Minecraft {game_version}，请尝试正式版或其他加载器")
 }
 
 pub fn is_neoforge_version_compatible(game_version: &str, loader_version: &str) -> bool {
@@ -237,6 +240,7 @@ pub fn is_neoforge_version_compatible(game_version: &str, loader_version: &str) 
         return false;
     };
     validate_loader_version(loader_version).is_ok()
+        && !loader_version.contains('+')
         && loader_version
             .strip_prefix(&prefix)
             .is_some_and(has_numeric_build)
@@ -662,6 +666,23 @@ mod tests {
     }
 
     #[test]
+    fn neoforge_year_releases_match_exact_patch_and_exclude_snapshot_builds() {
+        let xml = "<versions><version>26.1.0.0-alpha.1+snapshot-1</version><version>26.1.0.19-beta</version><version>26.1.1.2-beta</version><version>26.1.1.15-beta</version><version>26.1.2.130</version><version>26.1.10.2</version></versions>";
+        let versions = parse_neoforge_metadata(xml, "26.1.1").unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "26.1.1.15-beta");
+        assert!(versions.iter().all(|entry| !entry.stable));
+        assert_eq!(parse_neoforge_metadata(xml, "26.1").unwrap().len(), 1);
+        assert!(is_neoforge_version_compatible("26.4", "26.4.0.31-beta"));
+        assert!(!is_neoforge_version_compatible(
+            "26.1",
+            "26.1.0.0-alpha.1+snapshot-1"
+        ));
+        assert!(!is_neoforge_version_compatible("26.1.1", "26.1.2.130"));
+        assert!(neoforge_version_prefix("26.1-snapshot-1").is_err());
+    }
+
+    #[test]
     fn forge_filters_exact_game_and_prefers_recommended() {
         let metadata = parse_forge_metadata(FORGE_FIXTURE, "1.21.1").expect("parse Forge metadata");
         let promotions =
@@ -738,7 +759,7 @@ mod tests {
         assert!(parse_fabric_versions("{}", "1.21.1").is_err());
         assert!(parse_neoforge_metadata("<metadata/>", "1.21.1").is_err());
         assert!(neoforge_version_prefix("24w14a").is_err());
-        assert!(neoforge_version_prefix("1.21").is_err());
+        assert_eq!(neoforge_version_prefix("1.21").unwrap(), "21.0.");
         assert!(neoforge_version_prefix("1.21.1.1").is_err());
         assert!(parse_forge_metadata(FORGE_FIXTURE, "1.21/../1").is_err());
     }

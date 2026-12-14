@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { getServerHomepage, isTauriRuntime } from "../api";
 import type { Postcard } from "../lib/postcards";
-import sampleHome from "../../docs/home.html?raw";
 
 export const homeByteLimit = 1024 * 1024;
 const tags = new Set(`style main header footer nav section article aside div span p br hr h1 h2 h3 h4 h5 h6
@@ -57,7 +56,7 @@ export function useHomePage(card: Postcard, id: string, address: string, manifes
     const timer = window.setInterval(load, 300_000);
     return () => { active = false; window.clearInterval(timer); };
   }, [id, address, manifestUrl, key, card.mode, refresh]);
-  const serverHtml = isTauriRuntime() ? (remote?.key === key ? remote.html : null) : (id === "default" ? sampleHome : null);
+  const serverHtml = remote?.key === key ? remote.html : null;
   const html = card.mode === "custom" ? card.html : card.mode === "server" ? serverHtml : null;
   return useMemo(() => html ? homeDocument(html) : null, [html]);
 }

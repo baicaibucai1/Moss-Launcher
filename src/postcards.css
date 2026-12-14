@@ -15,7 +15,7 @@
 }
 .world-visual {
   position: absolute;
-  inset: 0 5.5% var(--tray);
+  inset: 0 0 var(--tray);
   display: grid;
   place-items: center;
   overflow: hidden;
@@ -35,7 +35,7 @@
 .home-source { width: 100%; min-height: 116px; resize: vertical; border: 1px solid #dededb; border-radius: 6px; font: 13px/1.55 Consolas, monospace; padding: 10px; }
 .world-caption {
   position: absolute;
-  inset: auto 5.5% 0;
+  inset: auto 0 0;
   height: var(--tray);
   display: flex;
   align-items: center;
@@ -53,7 +53,7 @@
 .world-image { animation: image-in .28s ease both; }
 .world-image > img { object-fit: cover; }
 .postcard {
-  --inset: clamp(18px, 5cqw, 52px);
+  --inset: clamp(22px, 5cqw, 78px);
   overflow: hidden;
   border-radius: inherit;
   text-align: left;
@@ -156,16 +156,20 @@
   place-items: center;
   width: 42px;
   height: 42px;
-  border-radius: 7px;
-  color: #525252;
+  border-radius: 50%;
+  color: white;
+  background: #0e191e55;
+  border: 1px solid #ffffff40;
+  backdrop-filter: blur(10px);
   transition: background .16s ease, transform .18s ease;
 }
-.world-arrow:hover:not(:disabled), .switch-choice:hover:not(:disabled) { background: var(--accent-soft); }
+.world-arrow:hover:not(:disabled) { background: #0e191eb0; transform: scale(1.06); }
+.switch-choice:hover:not(:disabled) { background: var(--accent-soft); }
 .world-arrow:disabled { opacity: .3; }
 .world-arrow svg { width: 24px; height: 24px; }
-.world-arrow.prev { left: -15px; }
+.world-arrow.prev { left: 14px; }
 .world-arrow.prev svg { rotate: 180deg; }
-.world-arrow.next { right: -15px; }
+.world-arrow.next { right: 14px; }
 .world-selector { display: flex; }
 .world-selector button { padding: 12px 4px; }
 .world-selector button::before {
@@ -284,4 +288,19 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .postmark, .letter, .world-image, .bridge-art, .bridge-route span { animation: none; }
+}
+
+.app-main.is-home { padding-top: 0; }
+.is-home .page-transition { width: calc(100% - clamp(20px, 3.2vw, 56px)); }
+.page-overview > :not(.world-stage), .world-caption {
+  width: min(92%, 1152px);
+  margin-inline: auto;
+}
+.world-footer nav { display: flex; gap: clamp(12px, 2.5vw, 32px); margin-right: auto; flex: none; }
+.world-footer nav button { font-size: 14px; }
+.world-footer nav button:hover:not(:disabled) { color: var(--orange); }
+@media (max-width: 650px) {
+  .world-arrow { background: transparent; color: var(--text-soft); border: 0; backdrop-filter: none; }
+  .world-arrow:hover:not(:disabled) { background: var(--surface-soft); }
+  .world-footer nav button { font-size: 12px; }
 }

@@ -836,6 +836,7 @@ where
         }
         hasher.update(&buffer[..read]);
         *attempt_bytes = written;
+        cancel.transferred(read as u64, written, total);
         if last_report.elapsed() >= Duration::from_millis(100) || written == total {
             last_report = Instant::now();
             let elapsed_ms = started.elapsed().as_millis().max(1) as u64;

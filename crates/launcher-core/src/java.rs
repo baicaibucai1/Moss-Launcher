@@ -181,9 +181,15 @@ pub fn find_java(
     additional_roots: &[PathBuf],
     preferred_major: Option<u32>,
 ) -> Option<JavaRuntime> {
-    let mut candidates = priority_candidates(additional_roots);
-    candidates.extend(system_candidates());
-    choose_java(candidates, preferred_major, inspect_java)
+    let priority = priority_candidates(additional_roots);
+    if preferred_major.is_some() {
+        return choose_java(priority, preferred_major, inspect_java)
+            .or_else(|| choose_java(system_candidates(), preferred_major, inspect_java));
+    }
+    // Without an exact requirement we still need the newest available runtime.
+    let mut all = priority;
+    all.extend(system_candidates());
+    choose_java(all, None, inspect_java)
 }
 
 pub fn find_managed_java(base: &Path, preferred_major: Option<u32>) -> Option<JavaRuntime> {
@@ -234,14 +240,13 @@ fn choose_java<F>(
 where
     F: Fn(&Path) -> Result<JavaRuntime>,
 {
-    deduplicate_paths(candidates)
+    let mut runtimes = deduplicate_paths(candidates)
         .into_iter()
-        .filter_map(|candidate| inspect(&candidate).ok())
-        .filter(|runtime| preferred_major.is_none_or(|major| runtime.major == major))
-        .min_by_key(|runtime| match preferred_major {
-            Some(required) => (runtime.major != required, runtime.major),
-            None => (false, u32::MAX - runtime.major),
-        })
+        .filter_map(|candidate| inspect(&candidate).ok());
+    match preferred_major {
+        Some(required) => runtimes.find(|runtime| runtime.major == required),
+        None => runtimes.min_by_key(|runtime| std::cmp::Reverse(runtime.major)),
+    }
 }
 
 fn priority_candidates(additional_roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -339,20 +344,23 @@ fn find_java_recursive(directory: &Path, depth: usize, found: &mut Vec<PathBuf>)
 }
 
 #[cfg(windows)]
-fn registry_java_homes() -> Vec<PathBuf> {
-    const KEYS: &[&str] = &[
-        r"HKLM\SOFTWARE\JavaSoft",
-        r"HKLM\SOFTWARE\Eclipse Adoptium",
-        r"HKLM\SOFTWARE\Microsoft",
-        r"HKLM\SOFTWARE\WOW6432Node\JavaSoft",
-        r"HKLM\SOFTWARE\WOW6432Node\Eclipse Adoptium",
-        r"HKCU\SOFTWARE\JavaSoft",
-        r"HKCU\SOFTWARE\Eclipse Adoptium",
-        r"HKCU\SOFTWARE\Microsoft",
-    ];
+const JAVA_REGISTRY_KEYS: &[&str] = &[
+    // Keep recursive queries confined to Java vendors. General software trees
+    // can take minutes to enumerate and contain unrelated user settings.
+    r"HKLM\SOFTWARE\JavaSoft",
+    r"HKLM\SOFTWARE\Eclipse Adoptium",
+    r"HKLM\SOFTWARE\Microsoft\JDK",
+    r"HKLM\SOFTWARE\WOW6432Node\JavaSoft",
+    r"HKLM\SOFTWARE\WOW6432Node\Eclipse Adoptium",
+    r"HKCU\SOFTWARE\JavaSoft",
+    r"HKCU\SOFTWARE\Eclipse Adoptium",
+    r"HKCU\SOFTWARE\Microsoft\JDK",
+];
 
+#[cfg(windows)]
+fn registry_java_homes() -> Vec<PathBuf> {
     let mut homes = Vec::new();
-    for key in KEYS {
+    for key in JAVA_REGISTRY_KEYS {
         let mut command = Command::new("reg");
         command.args(["query", key, "/s"]);
         hide_console_window(&mut command);
@@ -380,6 +388,13 @@ fn parse_registry_java_homes(output: &str) -> Vec<PathBuf> {
         let Some(marker) = line.find("REG_EXPAND_SZ").or_else(|| line.find("REG_SZ")) else {
             continue;
         };
+        let field = line[..marker].trim();
+        if !["JavaHome", "Path", "InstallationPath"]
+            .iter()
+            .any(|name| field.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
         let marker_len = if line[marker..].starts_with("REG_EXPAND_SZ") {
             "REG_EXPAND_SZ".len()
         } else {
@@ -615,6 +630,21 @@ mod tests {
             8
         );
         assert!(choose_java(candidates, Some(22), inspect).is_none());
+        let paths = vec![PathBuf::from("java-21"), PathBuf::from("java-17")];
+        assert_eq!(
+            choose_java(paths.clone(), Some(21), |path| {
+                assert_eq!(
+                    path,
+                    std::path::Path::new("java-21"),
+                    "unexpected extra probe"
+                );
+                inspect(path)
+            })
+            .unwrap()
+            .major,
+            21
+        );
+        assert_eq!(choose_java(paths, None, inspect).unwrap().major, 21);
     }
 
     #[test]
@@ -629,6 +659,20 @@ mod tests {
         assert_eq!(default_java_major_for_minecraft("24w14a"), None);
         assert_eq!(resolve_java_major("1.21.1", Some(17)), Some(17));
         assert_eq!(resolve_java_major("1.21.1", None), Some(21));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recursive_registry_queries_only_target_java_keys() {
+        for key in super::JAVA_REGISTRY_KEYS {
+            assert!(
+                matches!(
+                    key.rsplit('\\').next(),
+                    Some("JavaSoft" | "Eclipse Adoptium" | "JDK")
+                ),
+                "{key}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -651,6 +695,7 @@ mod tests {
 
         let homes = parse_registry_java_homes(&output);
         assert_eq!(homes, vec![home.clone()]);
+        assert!(parse_registry_java_homes(&output.replace("JavaHome", "Unrelated")).is_empty());
         fs::remove_dir_all(home).unwrap();
     }
 }

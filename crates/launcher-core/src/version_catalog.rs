@@ -1,13 +1,13 @@
 //! Minecraft version catalog and on-disk cache.
 
-use crate::http;
+use crate::game_sources;
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,6 +96,8 @@ impl MinecraftVersion {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionCatalog {
+    #[serde(default)]
+    pub mirror: bool,
     pub schema_version: u32,
     pub manifest_version: u32,
     pub fetched_at: u64,
@@ -194,9 +196,55 @@ pub fn parse_manifest_json(json: &[u8]) -> Result<VersionCatalog> {
 
 /// Fetch and validate the official Mojang version manifest.
 pub fn fetch_version_catalog(client: &Client) -> Result<VersionCatalog> {
-    let manifest: MojangVersionManifest =
-        http::get_json(client, VERSION_MANIFEST_URL).context("fetch Mojang version manifest")?;
-    catalog_from_manifest(manifest, unix_timestamp())
+    let mut errors = Vec::new();
+    for source in game_sources::sources(VERSION_MANIFEST_URL) {
+        let mirror = source.kind() == crate::download::DownloadSourceKind::Mirror;
+        match fetch_one(client, source.url()) {
+            Ok(mut catalog) => {
+                catalog.mirror = mirror;
+                game_sources::remember_manifest(mirror);
+                return Ok(catalog);
+            }
+            Err(error) => errors.push(format!(
+                "{}: {error:#}",
+                if mirror { "BMCLAPI" } else { "Mojang" }
+            )),
+        }
+    }
+    bail!(
+        "版本清单不可用，{}。请重试或在设置中切换下载源",
+        errors.join("；")
+    )
+}
+
+fn fetch_one(client: &Client, url: &str) -> Result<VersionCatalog> {
+    const MAX: u64 = 4 * 1024 * 1024;
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()?
+        .error_for_status()?;
+    let mut body = Vec::new();
+    response.take(MAX + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > MAX {
+        bail!("版本清单过大");
+    }
+    let catalog = parse_manifest_json(&body)?;
+    if catalog.versions.is_empty() || catalog.latest_release().is_none() {
+        bail!("清单缺少最新正式版");
+    }
+    for entry in &catalog.versions {
+        if entry.sha1.len() != 40
+            || !entry.sha1.bytes().all(|c| c.is_ascii_hexdigit())
+            || !entry.url.starts_with(&format!(
+                "https://piston-meta.mojang.com/v1/packages/{}/",
+                entry.sha1
+            ))
+        {
+            bail!("版本 {} 的元数据来源或摘要不合法", entry.id);
+        }
+    }
+    Ok(catalog)
 }
 
 /// Read and validate a previously written catalog cache.
@@ -322,12 +370,14 @@ pub fn load_version_catalog_in(
     force_refresh: bool,
 ) -> Result<VersionCatalog> {
     let (root, cache_path) = validate_cache_location(root, cache_path)?;
-    load_catalog_with(
+    let catalog = load_catalog_with(
         &cache_path,
         force_refresh,
         || fetch_version_catalog(client),
         |catalog| write_cache_in(&root, &cache_path, catalog),
-    )
+    )?;
+    game_sources::remember_manifest(catalog.mirror);
+    Ok(catalog)
 }
 
 /// Scan installed version directories and return IDs that have a matching
@@ -497,11 +547,11 @@ pub fn read_installed_java_major(versions_dir: &Path, version_id: &str) -> Resul
 pub fn validate_version_id(version_id: &str) -> Result<()> {
     if version_id.is_empty()
         || version_id.len() > MAX_VERSION_ID_BYTES
-        || version_id == "."
-        || version_id == ".."
-        || !version_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+        || version_id.trim() != version_id
+        || version_id.ends_with('.')
+        || !version_id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+' | b' ')
+        })
     {
         bail!("invalid Minecraft version ID: {version_id}");
     }
@@ -546,6 +596,7 @@ fn catalog_from_manifest(
     }
 
     let catalog = VersionCatalog {
+        mirror: false,
         schema_version: VERSION_CATALOG_SCHEMA_VERSION,
         manifest_version: VERSION_MANIFEST_VERSION,
         fetched_at,
@@ -854,6 +905,24 @@ mod tests {
 
     fn fixture_catalog() -> VersionCatalog {
         parse_manifest_json(MANIFEST_FIXTURE.as_bytes()).expect("parse fixture")
+    }
+
+    #[test]
+    fn historical_mojang_ids_are_valid_but_paths_and_ambiguous_names_are_not() {
+        for id in ["1.14.2 Pre-Release 4", "3D Shareware v1.34"] {
+            let json = MANIFEST_FIXTURE.replace("b1.7.3", id);
+            assert!(
+                parse_manifest_json(json.as_bytes())
+                    .unwrap()
+                    .find_version(id)
+                    .is_some()
+            );
+        }
+        for id in [
+            "", ".", "..", " foo", "foo ", "foo.", "a/b", "a\\b", "a:b", "a\nb",
+        ] {
+            assert!(super::validate_version_id(id).is_err());
+        }
     }
 
     #[test]

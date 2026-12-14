@@ -2240,7 +2240,7 @@ fn quarantine_label(id: &str) -> String {
     }
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let temporary = path.with_extension(format!("tmp-{}-{}", std::process::id(), unix_nanos()));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
@@ -2413,7 +2413,10 @@ fn validate_server_for_instance(value: &str, auto_join: bool) -> Result<String> 
 }
 
 fn validate_minecraft_version(value: &str) -> Result<String> {
-    validate_version_component(value, "Minecraft 版本")?;
+    launcher_core::version_catalog::validate_version_id(value.trim())?;
+    if value.trim().len() > 64 {
+        bail!("Minecraft 版本过长");
+    }
     Ok(value.trim().to_string())
 }
 
@@ -3792,6 +3795,45 @@ mod tests {
                 .iter()
                 .any(|instance| instance.id == created.id && instance.name == "新名字")
         );
+    }
+
+    #[test]
+    fn rename_preserves_interrupted_install_marker_and_resumes_after_reload() {
+        let temporary = TemporaryDirectory::new("rename-interrupted-install");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let created = manager
+            .create(&request("原名称", "play.example.com:25566"))
+            .unwrap();
+        let root = instance_dir(&manager, &created.id);
+        launcher_core::begin_game_install(&root, &created.id).unwrap();
+        let marker = root.join(launcher_core::GAME_INSTALL_STATE_RELATIVE_PATH);
+        let marker_text = fs::read_to_string(&marker).unwrap();
+        let lines = marker_text.lines().collect::<Vec<_>>();
+        fs::write(
+            &marker,
+            format!("{}\n{}\n{}\n0\n", lines[0], lines[1], lines[2]),
+        )
+        .unwrap();
+        drop(manager);
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        assert!(!manager.immutable_manifests.contains(&created.id));
+        assert_eq!(
+            manager.rename(&created.id, "新名称").unwrap().name,
+            "新名称"
+        );
+        drop(manager);
+        let reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
+        let renamed = reloaded
+            .list()
+            .instances
+            .into_iter()
+            .find(|i| i.id == created.id)
+            .unwrap();
+        assert_eq!(renamed.name, "新名称");
+        assert_eq!(renamed.install_state, InstanceInstallState::Interrupted);
     }
 
     #[test]

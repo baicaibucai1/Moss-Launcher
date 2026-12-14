@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   addInstanceMod,
+  isTauriRuntime,
   chooseModFile,
   deleteInstanceMod,
   listInstanceMods,
@@ -36,7 +37,8 @@ export function InstanceModsDialog({
   open: boolean;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<ModTab>("installed");
+  const desktop = isTauriRuntime();
+  const [tab, setTab] = useState<ModTab>(desktop ? "installed" : "browse");
   const [report, setReport] = useState<ModScanReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyPath, setBusyPath] = useState<string | null>(null);
@@ -61,13 +63,13 @@ export function InstanceModsDialog({
 
   useEffect(() => {
     if (open && instance) {
-      setTab("installed");
+      setTab(desktop ? "installed" : "browse");
       setQuery("");
       setDeleteTarget(null);
       setReport(null);
-      void reload();
+      if (desktop) void reload();
     }
-  }, [instance, open, reload]);
+  }, [desktop, instance, open, reload]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -167,7 +169,7 @@ export function InstanceModsDialog({
         }
         size="large"
         closeLabel="关闭模组管理"
-        footer={
+        footer={tab === "installed" && desktop && (
           <>
             <span className="muted-note" title={report?.modsDir}>
               {report?.modsDir ?? ""}
@@ -182,7 +184,7 @@ export function InstanceModsDialog({
               重新扫描
             </button>
           </>
-        }
+        )}
       >
         <div className="mods-toolbar">
           <div className="mods-tabs" role="tablist" aria-label="模组视图">
@@ -194,7 +196,7 @@ export function InstanceModsDialog({
               onClick={() => setTab("installed")}
             >
               已安装
-              <span>{report?.mods.length ?? 0}</span>
+              {desktop && <span>{report?.mods.length ?? 0}</span>}
             </button>
             <button
               type="button"
@@ -206,7 +208,7 @@ export function InstanceModsDialog({
               获取模组
             </button>
           </div>
-          {tab === "installed" ? (
+          {!desktop ? <span className="muted-note">Web 预览 · 仅浏览</span> : tab === "installed" ? (
             <div className="mods-toolbar-actions">
               <input
                 type="search"
@@ -231,12 +233,15 @@ export function InstanceModsDialog({
           <div className="mods-browse">
             {instance ? (
               <ModrinthBrowser
+                key={[instance.id, instance.minecraftVersion, instance.loader?.kind].join(":")}
                 instance={instance}
                 installedProjectIds={installedProjectIds}
                 onInstalled={reload}
               />
             ) : null}
           </div>
+        ) : !desktop ? (
+          <Notice tone="info" title="本地模组">请在桌面端查看已安装的模组。</Notice>
         ) : (
           <>
             {error ? (

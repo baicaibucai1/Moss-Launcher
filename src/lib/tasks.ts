@@ -8,6 +8,7 @@ import { formatBytes } from "./format";
 export type TaskTone = "neutral" | "info" | "success" | "warning" | "danger";
 
 export const TASK_TITLES: Record<string, string> = {
+  "game-install": "安装游戏",
   "java-install": "安装 Java",
   "server-sync": "更新客户端文件",
   "pack-install": "安装整合包",
@@ -28,7 +29,11 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
 
 const TASK_PHASE_LABELS: Record<string, string> = {
   pending: "等待开始",
-  metadata: "读取运行时信息",
+  metadata: "读取版本信息",
+  client: "下载游戏本体",
+  "asset-index": "读取资源索引",
+  assets: "下载与校验资源",
+  libraries: "准备运行库",
   checking: "检查环境",
   detect: "检测服务器文件",
   planning: "生成安装计划",
@@ -118,6 +123,14 @@ export function taskErrorCodeLabel(code: TaskErrorCode): string {
   return TASK_ERROR_LABELS[code];
 }
 
+export function taskSpeed(task: TaskSnapshot): string {
+  if (task.phase === "installing") return "安装器运行中";
+  if (task.status === "cancelling") return "等待清理";
+  if (task.speedBps > 0) return formatBytes(task.speedBps) + "/s";
+  return ["client", "assets", "libraries", "downloading", "asset-index"].includes(task.phase)
+    ? "0 B/s" : "";
+}
+
 export function taskProgress(task: TaskSnapshot): {
   value: number | null;
   detail: string | null;
@@ -131,7 +144,9 @@ export function taskProgress(task: TaskSnapshot): {
   if (task.totalSteps > 0) {
     return {
       value: Math.min(100, (task.completedSteps / task.totalSteps) * 100),
-      detail: `${task.completedSteps} / ${task.totalSteps} 步`,
+      detail: ["assets", "libraries"].includes(task.phase)
+        ? `${task.completedSteps} / ${task.totalSteps} 项 · 已下载 ${formatBytes(task.completedBytes)}`
+        : `${task.completedSteps} / ${task.totalSteps} 步`,
     };
   }
   return {

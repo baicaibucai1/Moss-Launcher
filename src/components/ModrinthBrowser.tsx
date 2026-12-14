@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   listModrinthProjectVersions,
+  isTauriRuntime,
   installModrinth,
   planModrinthInstall,
   searchModrinthMods,
@@ -20,6 +21,21 @@ import {
   WarningIcon,
 } from "./Icons";
 import { Modal, Notice, StatusBadge } from "./Primitives";
+
+function ProjectIcon({ hit }: { hit: ModrinthSearchHit }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  const url = hit.iconUrl;
+  const hue = Array.from(hit.projectId).reduce((sum, c) => sum + c.charCodeAt(0), 0) % 360;
+  return (
+    <span className="modrinth-icon" aria-hidden="true"
+      style={{ background: `hsl(${hue} 38% 93%)`, color: `hsl(${hue} 40% 32%)` }}>
+      {hit.title.slice(0, 1).toUpperCase() || "M"}
+      {url && url !== failed && url.startsWith("https://cdn.modrinth.com/") &&
+        <img key={url} src={url} alt="" loading="lazy" referrerPolicy="no-referrer"
+          onError={() => setFailed(url)} onLoad={({currentTarget}) => currentTarget.classList.add("loaded")} />}
+    </span>
+  );
+}
 
 export function ModrinthBrowser({
   instance,
@@ -49,41 +65,43 @@ export function ModrinthBrowser({
   const [planBusy, setPlanBusy] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [installMessage, setInstallMessage] = useState<string | null>(null);
+  const detailId = useRef(0);
+  const [showDetails, setShowDetails] = useState(false);
+  const desktop = isTauriRuntime();
   const requestId = useRef(0);
-  const debounceRef = useRef<number | undefined>(undefined);
 
-  const gameVersion = instance.minecraftVersion ?? "";
+  const gameVersion = instance.minecraftVersion?.trim() ?? "";
   const compatibleVersions = useMemo(
     () =>
       versions.filter(
         (version) =>
           version.gameVersions.includes(gameVersion) &&
-          version.loaders.includes(loader.toLowerCase()) &&
+          version.loaders.some((kind) => kind.toLowerCase() === loader.toLowerCase()) &&
           (version.versionType === "release" ||
             (version.versionType === "beta" && includeBeta) ||
             (version.versionType === "alpha" && includeAlpha)),
-      ),
+      ).sort((a, b) => b.datePublished.localeCompare(a.datePublished)),
     [gameVersion, includeAlpha, includeBeta, loader, versions],
   );
 
-  useEffect(() => {
-    setSelected(null);
-    setVersions([]);
-    setPlan(null);
-    setPlanOpen(false);
-    setInstallMessage(null);
-    setError(null);
-  }, [instance.id]);
+  const recommended = compatibleVersions.find((v) => v.versionType === "release");
+  useEffect(() => () => { detailId.current++; requestId.current++; }, []);
 
   useEffect(() => {
-    if (!supported) {
+    if (!supported || !gameVersion) {
       return;
     }
-    window.clearTimeout(debounceRef.current);
-    debounceRef.current = window.setTimeout(() => {
+    requestId.current++;
+    detailId.current++;
+    setShowDetails(false);
+    setHits([]);
+    setTotalHits(0);
+    setSelected(null);
+    setLoading(true);
+    const timer = window.setTimeout(() => {
       void runSearch(0, true);
-    }, 350);
-    return () => window.clearTimeout(debounceRef.current);
+    }, query ? 300 : 0);
+    return () => window.clearTimeout(timer);
   }, [gameVersion, loader, query, sort, supported]);
 
   async function runSearch(offset: number, replace: boolean) {
@@ -107,6 +125,11 @@ export function ModrinthBrowser({
       }
       setHits((existing) => (replace ? result.hits : [...existing, ...result.hits]));
       setTotalHits(result.totalHits);
+      if (replace) {
+        const first = result.hits.find((hit) => hit.projectId === selected?.projectId) ?? result.hits[0];
+        if (first) void openDetails(first);
+        else { detailId.current++; setSelected(null); }
+      }
     } catch (reason) {
       if (current === requestId.current) {
         setError(errorMessage(reason));
@@ -119,6 +142,7 @@ export function ModrinthBrowser({
   }
 
   async function openDetails(hit: ModrinthSearchHit) {
+    const current = ++detailId.current;
     setSelected(hit);
     setVersions([]);
     setVersionsError(null);
@@ -127,17 +151,12 @@ export function ModrinthBrowser({
     setPlanOpen(false);
     setInstallMessage(null);
     try {
-      setVersions(
-        await listModrinthProjectVersions(
-          hit.projectId,
-          gameVersion,
-          loader,
-        ),
-      );
+      const items = await listModrinthProjectVersions(hit.projectId, gameVersion, loader);
+      if (current === detailId.current) setVersions(items);
     } catch (reason) {
-      setVersionsError(errorMessage(reason));
+      if (current === detailId.current) setVersionsError(errorMessage(reason));
     } finally {
-      setVersionsBusy(false);
+      if (current === detailId.current) setVersionsBusy(false);
     }
   }
 
@@ -191,10 +210,11 @@ export function ModrinthBrowser({
     }
   }
 
+  if (!gameVersion) return <Notice tone="warning" title="未识别 Minecraft 版本">请先在实例管理中确认游戏版本。</Notice>;
   if (!supported) {
     return (
       <Notice tone="warning" title="原版实例不能直接安装模组">
-        请先在实例的“版本与加载器”中安装 Fabric、Forge、NeoForge 或 Quilt，再通过
+        请先在实例的“版本与加载器”中安装 Fabric、Forge 或 NeoForge，再通过
         Modrinth 获取模组。
       </Notice>
     );
@@ -202,14 +222,6 @@ export function ModrinthBrowser({
 
   return (
     <div className="modrinth-browser">
-      <div className="modrinth-filter">
-        <span className="badge-soft">
-          Minecraft {gameVersion || "未声明"} · {LOADER_LABELS[loader]}
-        </span>
-        <span className="muted-note">
-          搜索条件已按当前实例自动筛选；安装前仍会重新校验具体版本元数据。
-        </span>
-      </div>
       <div className="modrinth-searchbar">
         <label className="modrinth-search-input">
           <SearchIcon />
@@ -221,6 +233,7 @@ export function ModrinthBrowser({
           />
         </label>
         <select
+          aria-label="排序方式"
           value={sort}
           onChange={(event) => setSort(event.target.value)}
         >
@@ -232,6 +245,7 @@ export function ModrinthBrowser({
         <button
           className="button button-secondary button-compact"
           type="button"
+          aria-label="刷新搜索结果"
           disabled={loading}
           onClick={() => void runSearch(0, true)}
         >
@@ -251,14 +265,14 @@ export function ModrinthBrowser({
         </Notice>
       ) : null}
 
-      <div className="modrinth-layout">
+      <div className={`modrinth-layout${showDetails ? " show-details" : ""}`}>
         <div className="modrinth-results">
           {loading && hits.length === 0 ? (
             <div className="mods-loading">
               <Spinner /> 正在搜索 Modrinth
             </div>
           ) : null}
-          {!loading && hits.length === 0 ? (
+          {!loading && !error && hits.length === 0 ? (
             <div className="mods-loading">没有找到兼容的模组。</div>
           ) : null}
           {hits.map((hit) => (
@@ -266,15 +280,10 @@ export function ModrinthBrowser({
               type="button"
               key={hit.projectId}
               className={`modrinth-hit${selected?.projectId === hit.projectId ? " is-selected" : ""}`}
-              onClick={() => void openDetails(hit)}
+              aria-pressed={selected?.projectId === hit.projectId}
+              onClick={() => { setShowDetails(true); void openDetails(hit); }}
             >
-              <span className="modrinth-icon">
-                {hit.iconUrl ? (
-                  <img src={hit.iconUrl} alt="" loading="lazy" referrerPolicy="no-referrer" />
-                ) : (
-                  (hit.title[0] ?? "M").toUpperCase()
-                )}
-              </span>
+              <ProjectIcon hit={hit} />
               <span className="modrinth-hit-copy">
                 <span className="modrinth-hit-title">
                   <strong>{hit.title}</strong>
@@ -303,32 +312,29 @@ export function ModrinthBrowser({
           ) : null}
         </div>
 
-        <div className="modrinth-detail">
+        <div className="modrinth-detail" key={selected?.projectId}>
+          <button type="button" className="modrinth-back text-button" onClick={() => setShowDetails(false)}>← 返回搜索结果</button>
           {!selected ? (
             <div className="mods-loading">选择左侧模组查看兼容版本。</div>
           ) : (
             <>
               <div className="modrinth-detail-head">
-                <span className="modrinth-icon">
-                  {selected.iconUrl ? (
-                    <img src={selected.iconUrl} alt="" referrerPolicy="no-referrer" />
-                  ) : (
-                    (selected.title[0] ?? "M").toUpperCase()
-                  )}
-                </span>
+                <ProjectIcon key={selected.projectId} hit={selected} />
                 <div>
                   <h3>{selected.title}</h3>
                   <p>{selected.description}</p>
+                  <div className="match-tags"><span>Minecraft {gameVersion}</span><span>{LOADER_LABELS[loader]}</span></div>
                 </div>
               </div>
               <div className="modrinth-version-controls">
+                <strong>兼容版本</strong>
                 <label className="checkbox">
                   <input
                     type="checkbox"
                     checked={includeBeta}
                     onChange={(event) => setIncludeBeta(event.target.checked)}
                   />
-                  <span>显示 Beta</span>
+                  <span>Beta</span>
                 </label>
                 <label className="checkbox">
                   <input
@@ -336,7 +342,7 @@ export function ModrinthBrowser({
                     checked={includeAlpha}
                     onChange={(event) => setIncludeAlpha(event.target.checked)}
                   />
-                  <span>显示 Alpha</span>
+                  <span>Alpha</span>
                 </label>
               </div>
               {versionsBusy ? (
@@ -353,17 +359,18 @@ export function ModrinthBrowser({
                 {compatibleVersions.map((version) => (
                   <li key={version.id}>
                     <span>
-                      <strong>{version.versionNumber || version.name}</strong>
+                      <strong title={version.versionNumber || version.name}>{version.versionNumber || version.name}</strong>
                       <small>
-                        {version.versionType} · {version.datePublished.slice(0, 10)} ·{" "}
+                        {version === recommended ? "推荐稳定版" : version.versionType === "release" ? "稳定版" : version.versionType} · {version.datePublished.slice(0, 10)} ·{" "}
                         {version.files.find((file) => file.primary)?.filename ??
                           version.files[0]?.filename}
                       </small>
                     </span>
                     <button
-                      className="button button-secondary button-compact"
+                      className={version === recommended && desktop ? "button button-primary button-compact" : "button button-secondary button-compact"}
                       type="button"
-                      disabled={planBusy}
+                      disabled={planBusy || !desktop}
+                      title={desktop ? "查看依赖和安装计划" : "请在桌面端安装"}
                       onClick={() => void openPlan(version)}
                     >
                       <DownloadIcon />
@@ -371,7 +378,7 @@ export function ModrinthBrowser({
                     </button>
                   </li>
                 ))}
-                {!versionsBusy && compatibleVersions.length === 0 ? (
+                {!versionsBusy && !versionsError && compatibleVersions.length === 0 ? (
                   <li className="muted-note">
                     没有匹配当前游戏版本与加载器的已发布版本。可尝试显示 Beta/Alpha。
                   </li>

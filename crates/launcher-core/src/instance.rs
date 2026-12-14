@@ -118,7 +118,10 @@ impl InstanceManifest {
         }
         validate_id(&self.id)?;
         validate_name(&self.name)?;
-        validate_component(&self.minecraft_version, "Minecraft 版本")?;
+        crate::version_catalog::validate_version_id(&self.minecraft_version)?;
+        if self.minecraft_version.len() > 64 {
+            bail!("Minecraft 版本过长");
+        }
         if self.server.trim().is_empty() {
             if self.auto_join {
                 bail!("实例 manifest 启用自动加入时必须提供服务器地址");

@@ -171,6 +171,7 @@ function taskBusyState(kind: string): BusyState {
     return "preparing";
   }
   if (
+    kind === "game-install" ||
     kind === "prepare-game" ||
     kind === "loader-install" ||
     kind === "pack-export" ||
@@ -257,6 +258,7 @@ export interface LauncherController {
     javaAvailable: boolean;
     isRunning: boolean;
     instanceActionsLocked: boolean;
+    canRenameDuringInstall: boolean;
     syncBlocked: boolean;
     launchDisabled: boolean;
     microsoftConfigured: boolean;
@@ -1088,7 +1090,7 @@ export function useLauncherState(): LauncherController {
         // The event stream remains the primary path; retry on the next tick.
       }
       if (!disposed) {
-        timer = window.setTimeout(reconcile, 2_000);
+        timer = window.setTimeout(reconcile, activeTaskIdRef.current ? 500 : 2_000);
       }
     };
     timer = window.setTimeout(reconcile, 2_000);
@@ -1424,18 +1426,28 @@ export function useLauncherState(): LauncherController {
     ],
   );
 
+  const canRenameDuringInstall =
+    activeTask?.kind === "game-install" &&
+    activeTask.status === "running" &&
+    activeTask.phase === "assets" &&
+    !serverAddressPending &&
+    (phase === "idle" || phase === "checking");
+
   const handleRenameInstance = useCallback(
     async (id: string, name: string): Promise<boolean> => {
-      if (!tauriRuntime || instanceBusy) {
+      if (!tauriRuntime) {
         return false;
       }
-      if (busy || phase !== "idle") {
+      if (!canRenameDuringInstall && (instanceBusy || busy || phase !== "idle" || serverAddressPending)) {
         setInstanceError("游戏运行或任务进行中时不能重命名实例");
         return false;
       }
 
-      setInstanceBusy(true);
-      instanceOperationActive.current = true;
+      // The install owns both flags until its own finally block runs.
+      if (!canRenameDuringInstall) {
+        setInstanceBusy(true);
+        instanceOperationActive.current = true;
+      }
       setInstanceError(null);
       try {
         const next = await renameInstance(id, name);
@@ -1450,23 +1462,21 @@ export function useLauncherState(): LauncherController {
             ),
           };
         });
-        try {
-          setStatus(await getLauncherStatus());
-        } catch {
-          // The rename already committed; a stale status must not turn it
-          // into a reported failure.
-        }
+        setStatus((current) => current?.instanceId === next.id
+          ? { ...current, instanceName: next.name } : current);
         pushActivity("preparing", `已重命名实例「${next.name}」`, "success");
         return true;
       } catch (reason) {
         setInstanceError(errorMessage(reason));
         return false;
       } finally {
-        instanceOperationActive.current = false;
-        setInstanceBusy(false);
+        if (!canRenameDuringInstall) {
+          instanceOperationActive.current = false;
+          setInstanceBusy(false);
+        }
       }
     },
-    [busy, instanceBusy, phase, pushActivity, tauriRuntime],
+    [canRenameDuringInstall, serverAddressPending, busy, instanceBusy, phase, pushActivity, tauriRuntime],
   );
 
   const handleCopyInstance = useCallback(
@@ -1996,6 +2006,7 @@ export function useLauncherState(): LauncherController {
       javaAvailable,
       isRunning,
       instanceActionsLocked,
+      canRenameDuringInstall,
       syncBlocked,
       launchDisabled,
       microsoftConfigured,

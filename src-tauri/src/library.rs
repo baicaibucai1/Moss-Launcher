@@ -88,6 +88,7 @@ pub struct MinecraftVersionView {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MinecraftVersionCatalogView {
+    mirror: bool,
     schema_version: u32,
     fetched_at: u64,
     stale: bool,
@@ -102,6 +103,24 @@ fn data_root(state: &AppState) -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state.install_root.clone())
+}
+
+#[tauri::command]
+pub fn get_game_source() -> launcher_core::game_sources::GameSource {
+    launcher_core::game_sources::policy()
+}
+
+#[tauri::command]
+pub fn set_game_source(
+    state: State<'_, AppState>,
+    source: launcher_core::game_sources::GameSource,
+) -> Result<(), String> {
+    let path = data_root(&state).join("game-source.json");
+    let bytes = serde_json::to_vec(&source).map_err(|e| e.to_string())?;
+    crate::instances::atomic_write_file(&path, &bytes)
+        .map_err(|e| format!("保存下载源失败: {e:#}"))?;
+    launcher_core::game_sources::set_policy(source);
+    Ok(())
 }
 
 fn catalog_cache_dir(state: &AppState) -> anyhow::Result<PathBuf> {
@@ -125,7 +144,7 @@ pub async fn list_minecraft_versions(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<MinecraftVersionCatalogView> {
         let cache_dir = catalog_cache_dir(&state)?;
-        let cache_path = cache_dir.join("minecraft-version-manifest.json");
+        let cache_path = cache_dir.join(launcher_core::game_sources::catalog_file());
         let client = http::client_with_timeout(std::time::Duration::from_secs(20))?;
         let mut catalog = version_catalog::load_version_catalog_in(
             &cache_dir,
@@ -165,6 +184,7 @@ pub async fn list_minecraft_versions(
             })
             .collect();
         Ok(MinecraftVersionCatalogView {
+            mirror: catalog.mirror,
             schema_version: catalog.schema_version,
             fetched_at: catalog.fetched_at,
             stale: catalog.stale,
@@ -202,7 +222,7 @@ pub async fn get_minecraft_version_java_major(
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<Option<u32>> {
         version_catalog::validate_version_id(&version_id)?;
         let cache_dir = catalog_cache_dir(&state)?;
-        let cache_path = cache_dir.join("minecraft-version-manifest.json");
+        let cache_path = cache_dir.join(launcher_core::game_sources::catalog_file());
         let client = http::client_with_timeout(std::time::Duration::from_secs(20))?;
         let catalog =
             version_catalog::load_version_catalog_in(&cache_dir, &client, &cache_path, false)?;
@@ -210,8 +230,7 @@ pub async fn get_minecraft_version_java_major(
             .find_version(&version_id)
             .with_context(|| format!("Minecraft 版本 {version_id} 不在官方清单中"))?;
         let path = cached_version_json_path(&cache_dir, &version_id)?;
-        let metadata =
-            http::download_if_needed(&client, &summary.url, &path, Some(&summary.sha1), None);
+        let metadata = launcher_core::game_sources::download_metadata(&client, summary, &path);
         match metadata {
             Ok(_) => {
                 let declared = version_catalog::read_java_major(&path)?;
@@ -278,6 +297,7 @@ fn install_task(
     )?;
     install_marker.finish()?;
     context.set_phase("completed");
+    let instance = state.instance_by_id(&instance_id)?;
     context.set_steps(1, 1);
     emit_task_stage(
         app,
@@ -335,6 +355,7 @@ pub async fn create_game_instance(
 ) -> Result<InstanceView, String> {
     let state = state.inner().clone();
     let task = AppTask::begin(&state, "game-install")?;
+    task.context().set_phase("creating-instance");
     let task_id = task.id();
     let app_for_task = app.clone();
     let state_for_task = state.clone();
@@ -375,6 +396,7 @@ pub async fn install_instance(
 ) -> Result<InstanceView, String> {
     let state = state.inner().clone();
     let task = AppTask::begin(&state, "game-install")?;
+    task.context().set_phase("checking");
     let task_id = task.id();
     let app_for_task = app.clone();
     let state_for_task = state.clone();

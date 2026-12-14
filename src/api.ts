@@ -124,6 +124,7 @@ export interface MinecraftVersionEntry {
 }
 
 export interface MinecraftVersionCatalog {
+  mirror: boolean;
   schemaVersion: number;
   fetchedAt: number;
   stale: boolean;
@@ -1125,6 +1126,16 @@ export async function installInstance(
   return invoke<GameInstance>("install_instance", { instanceId });
 }
 
+export type GameSource = "auto" | "official" | "bmclapi";
+
+export function getGameSource(): Promise<GameSource> {
+  return invoke<GameSource>("get_game_source");
+}
+
+export function setGameSource(source: GameSource): Promise<void> {
+  return invoke<void>("set_game_source", { source });
+}
+
 export async function getMinecraftVersionCatalog(
   refresh = false,
 ): Promise<MinecraftVersionCatalog> {
@@ -1233,6 +1244,19 @@ export async function listInstanceModCounts(): Promise<InstanceModCount[]> {
   return invoke<InstanceModCount[]>("list_instance_mod_counts");
 }
 
+// The browser preview only reads public metadata. Desktop installs use Tauri.
+async function previewModrinth(path: string, params: URLSearchParams): Promise<unknown> {
+  const response = await fetch("https://api.modrinth.com/v2/" + path + "?" + params, {
+    referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) throw new Error("Modrinth HTTP " + response.status);
+  return JSON.parse(await response.text(), (_, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, field]) =>
+      [key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()), field]));
+  });
+}
+
 export async function searchModrinthMods(request: {
   query: string;
   gameVersion: string;
@@ -1242,7 +1266,13 @@ export async function searchModrinthMods(request: {
   index?: string;
 }): Promise<ModrinthSearchResults> {
   if (!isTauriRuntime()) {
-    throw new Error("Modrinth 搜索需要在桌面应用中使用");
+    const { query, gameVersion, loader, index = "relevance", offset = 0, limit = 20 } = request;
+    const facets = [["project_type:mod"], ["versions:" + gameVersion],
+      ["categories:" + loader.toLowerCase()], ["client_side!=unsupported"]];
+    const params = new URLSearchParams({ query, facets: JSON.stringify(facets), index,
+      offset: String(offset), limit: String(limit) });
+    const result = await previewModrinth("search", params) as ModrinthSearchResults;
+    return result;
   }
   return invoke<ModrinthSearchResults>("search_modrinth_mods", request);
 }
@@ -1253,7 +1283,9 @@ export async function listModrinthProjectVersions(
   loader: LoaderKind,
 ): Promise<ModrinthVersion[]> {
   if (!isTauriRuntime()) {
-    throw new Error("Modrinth 版本列表需要在桌面应用中使用");
+    return await previewModrinth("project/" + encodeURIComponent(projectId) + "/version",
+      new URLSearchParams({ game_versions: JSON.stringify([gameVersion]),
+        loaders: JSON.stringify([loader.toLowerCase()]) })) as ModrinthVersion[];
   }
   return invoke<ModrinthVersion[]>("list_modrinth_project_versions", {
     projectId,

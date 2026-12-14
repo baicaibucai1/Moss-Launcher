@@ -13,6 +13,7 @@ import {
   taskDisplayTitle,
   taskPhaseLabel,
   taskProgress,
+  taskSpeed,
   taskStatusDetail,
   taskStatusLabel,
   taskStatusTone,
@@ -117,7 +118,7 @@ export function ActivityPage({ controller }: { controller: LauncherController })
             ? "正在取消任务并回滚未完成的操作"
             : "任务正在执行，完成后会保留在任务历史中"),
         value: progress.value,
-        detail: progress.detail,
+        detail: [progress.detail, progress.value === null ? null : Math.floor(progress.value) + "%", taskSpeed(activeTask)].filter(Boolean).join(" · "),
       };
     }
     if (busy === "installingJava") {

@@ -12,6 +12,15 @@ impl AppTask {
             return Err("已有任务正在进行，请等待当前操作结束".to_string());
         }
         let run = state.tasks.start(kind);
+        // Exit may have been confirmed between acquiring busy and registering the task.
+        if state
+            .exit_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            run.cancelled();
+            mark_idle(state);
+            return Err("启动器正在退出".to_string());
+        }
         Ok(Self {
             state: state.clone(),
             run: Some(run),
