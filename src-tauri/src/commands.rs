@@ -6,7 +6,7 @@ use anyhow::Context;
 use launcher_core::{
     CancelToken, GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef,
     MinecraftProfile, PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
-    TaskId, TaskSnapshot, authenticate_with_device_code, detect_java, http, inspect_java,
+    TaskId, TaskSnapshot, authenticate_with_device_code, find_java, http, inspect_java,
     inspect_pack, install_loader_with_control, install_version_with_control, launch,
     microsoft_client_id, ping_server, refresh_saved_account, saved_profile, sign_out,
 };
@@ -31,7 +31,7 @@ pub struct LauncherStatus {
     java_path: Option<String>,
     java_version: Option<String>,
     java_error: Option<String>,
-    java_required_major: u32,
+    java_required_major: Option<u32>,
     java_install_supported: bool,
     game_version: String,
     curseforge_key_configured: bool,
@@ -42,6 +42,15 @@ pub struct LauncherStatus {
 pub struct SystemMemoryStatus {
     total_mb: u64,
     available_mb: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaMatchStatus {
+    required_major: u32,
+    found: bool,
+    path: Option<String>,
+    version: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -161,6 +170,7 @@ struct ExitedPayload {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JavaInstallPayload {
+    major: u32,
     phase: String,
     message: String,
     downloaded_bytes: Option<u64>,
@@ -259,9 +269,21 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
     let instance = state
         .active_instance()
         .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
-    let java = detect_java(&java_roots(state), REQUIRED_JAVA_MAJOR);
-    let java_error = java.as_ref().err().map(|error| format!("{error:#}"));
-    let java = java.ok();
+    let required_java_major = selected_instance_java_major(state, &instance);
+    let mut java = None;
+    let java_error = match &required_java_major {
+        Err(error) => Some(format!("无法确认 Minecraft Java 要求: {error:#}")),
+        Ok(major) => match resolve_instance_java_for_major(state, &instance, *major) {
+            Ok(runtime) => {
+                java = Some(runtime);
+                None
+            }
+            Err(error) => Some(format!(
+                "Minecraft {} 需要 Java {major}: {error:#}",
+                instance.minecraft_version.as_deref().unwrap_or("—"),
+            )),
+        },
+    };
     log::info!(
         "launcher status requested: java={}",
         java.as_ref()
@@ -286,7 +308,7 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
             .map(|runtime| runtime.path.to_string_lossy().into_owned()),
         java_version: java.map(|runtime| runtime.version),
         java_error,
-        java_required_major: REQUIRED_JAVA_MAJOR,
+        java_required_major: required_java_major.ok(),
         java_install_supported: cfg!(all(windows, target_arch = "x86_64")),
         game_version,
         curseforge_key_configured: launcher_core::configured_curseforge_api_key()
@@ -294,6 +316,30 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
             .flatten()
             .is_some(),
     })
+}
+
+#[tauri::command]
+pub async fn get_java_match(
+    state: State<'_, AppState>,
+    major: u32,
+) -> Result<JavaMatchStatus, String> {
+    if !(1..=100).contains(&major) {
+        return Err("Java 主版本超出支持范围".to_string());
+    }
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = find_java(&java_roots(&state), Some(major));
+        JavaMatchStatus {
+            required_major: major,
+            found: runtime.is_some(),
+            path: runtime
+                .as_ref()
+                .map(|runtime| runtime.path.to_string_lossy().into_owned()),
+            version: runtime.map(|runtime| runtime.version),
+        }
+    })
+    .await
+    .map_err(|error| format!("Java 匹配检查任务失败: {error}"))
 }
 
 #[tauri::command]
@@ -501,7 +547,12 @@ pub async fn export_instance_pack(
 pub async fn install_java(
     app: AppHandle,
     state: State<'_, AppState>,
+    major: Option<u32>,
 ) -> Result<JavaInstallResult, String> {
+    let required_major = major.unwrap_or(REQUIRED_JAVA_MAJOR);
+    if !(8..=25).contains(&required_major) {
+        return Err("Java 版本必须介于 8 和 25 之间".to_string());
+    }
     let state = state.inner().clone();
     let task = AppTask::begin(&state, "java-install")?;
     let task_id = task.id();
@@ -512,18 +563,20 @@ pub async fn install_java(
         &app,
         &context,
         "metadata",
-        "正在获取 Temurin Java 21 运行时信息",
+        format!("正在获取 Temurin Java {required_major} 运行时信息"),
         "info",
     );
     emit_java_install(
         &app,
+        required_major,
         "metadata",
-        "正在获取 Temurin Java 21 运行时信息",
+        &format!("正在获取 Temurin Java {required_major} 运行时信息"),
         None,
         None,
         Some(&task_id),
     );
     let java_root = state.java_root.clone();
+    let required_major_for_task = required_major;
     let app_for_task = app.clone();
     let context_for_task = context.clone();
     let task_id_for_task = task_id.clone();
@@ -534,7 +587,7 @@ pub async fn install_java(
             let mut last_percent = u64::MAX;
             let runtime = launcher_core::install_temurin_jre_with_control(
                 &java_root,
-                REQUIRED_JAVA_MAJOR,
+                required_major_for_task,
                 &cancel,
                 |downloaded, total| {
                     context_for_task.set_phase("downloading");
@@ -547,7 +600,7 @@ pub async fn install_java(
                     if percent != last_percent {
                         last_percent = percent;
                         let message = format!(
-                            "正在下载 Java 21：{}%（{} / {} MiB）",
+                            "正在下载 Java {required_major_for_task}：{}%（{} / {} MiB）",
                             percent,
                             downloaded / (1024 * 1024),
                             total / (1024 * 1024)
@@ -561,6 +614,7 @@ pub async fn install_java(
                         );
                         emit_java_install(
                             &app_for_task,
+                            required_major_for_task,
                             "downloading",
                             &message,
                             Some(downloaded),
@@ -581,6 +635,7 @@ pub async fn install_java(
             );
             emit_java_install(
                 &app_for_task,
+                required_major_for_task,
                 "complete",
                 &format!("Java {} 已安装并完成校验", runtime.version),
                 None,
@@ -752,16 +807,32 @@ pub async fn check_server_sync(
     .map_err(|error| format!("同步检查任务失败: {error}"))?;
     let status = status.map_err(|error| format!("同步检查失败: {error:#}"))?;
 
-    if status.supported
-        && let Err(error) = state.apply_server_sync_metadata(
-            &instance_id,
-            &expected_server,
-            status.minecraft.as_deref(),
-            status.loader.clone(),
-            status.auto_join,
-        )
-    {
-        log::warn!("could not persist server sync metadata: {error:#}");
+    if status.supported {
+        let metadata_state = state.clone();
+        let metadata_instance = instance_id.clone();
+        let metadata_server = expected_server.clone();
+        let minecraft = status.minecraft.clone();
+        let loader = status.loader.clone();
+        let auto_join = status.auto_join;
+        let persisted = tauri::async_runtime::spawn_blocking(move || {
+            metadata_state.apply_server_sync_metadata(
+                &metadata_instance,
+                &metadata_server,
+                minecraft.as_deref(),
+                loader,
+                auto_join,
+            )
+        })
+        .await;
+        match persisted {
+            Ok(Err(error)) => {
+                log::warn!("could not persist server sync metadata: {error:#}");
+            }
+            Err(error) => {
+                log::warn!("server sync metadata task failed: {error}");
+            }
+            Ok(Ok(_)) => {}
+        }
     }
     Ok(status)
 }
@@ -1014,26 +1085,23 @@ pub async fn prepare_game(
     let task = AppTask::begin(&state, "prepare-game")?;
     let task_id = task.id();
     let context = task.context();
-    let instance = state
-        .active_instance()
-        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
     context.set_phase("checking");
     emit_task_stage(&app, &context, "checking", "正在检查实例运行环境", "info");
     log::info!("preparing active instance runtime");
 
     let app_for_task = app.clone();
-    let install_root = state.install_root.clone();
-    let instance_root = instance.game_root.clone();
-    let java_path = detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
-        .ok()
-        .map(|runtime| runtime.path);
     let context_for_task = context.clone();
     let task_handle = task.handle();
     let joined =
         tauri::async_runtime::spawn_blocking(move || -> (AppTask, anyhow::Result<PreparedGame>) {
             let result = (|| -> anyhow::Result<PreparedGame> {
+                let instance = state.active_instance()?;
+                let java_path = resolve_instance_java(&state, &instance)
+                    .map(|runtime| runtime.path)
+                    .ok();
                 let cancel = context_for_task.cancel_token();
                 context_for_task.set_phase("downloading");
+                let instance_root = instance.game_root.clone();
                 let paths = GamePaths::with_runtime_root(
                     instance_root.clone(),
                     instance.runtime_root.clone(),
@@ -1061,7 +1129,7 @@ pub async fn prepare_game(
                     installed: true,
                     version: installed.id,
                     data_root: instance_root.to_string_lossy().into_owned(),
-                    install_root: install_root.to_string_lossy().into_owned(),
+                    install_root: state.install_root.to_string_lossy().into_owned(),
                 })
             })();
             (task, result)
@@ -1107,46 +1175,30 @@ pub async fn launch_game(
     let state = state.inner().clone();
     let busy = BusyGuard::acquire(&state)
         .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
-    let instance = state
-        .active_instance()
-        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
-    let launch_account = crate::server_accounts::resolve_launch_account(
-        &state,
-        &instance.server,
-        instance.account.as_deref(),
-    )
-    .map_err(|error| format!("读取当前实例服务器账户失败: {error:#}"))?;
-    let java = if let Some(path) = instance.java.path.as_deref() {
-        let runtime = inspect_java(std::path::Path::new(path))
-            .map_err(|error| format!("检查实例配置的 Java 失败（{path}）：{error:#}"))?;
-        if runtime.major < REQUIRED_JAVA_MAJOR {
-            return Err(format!(
-                "实例配置的 Java {} 版本过低，需要 Java {} 或更高版本",
-                runtime.version, REQUIRED_JAVA_MAJOR
-            ));
-        }
-        runtime
-    } else {
-        detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
-            .map_err(|error| format!("{error:#}"))?
-    };
-    log::info!("launch requested with {}", java.path.display());
-    log::info!(
-        "instance isolation={:?}, manifest memory={} MiB, managed files revision={}",
-        instance.isolation,
-        instance.memory_mb,
-        instance.managed_files_version
-    );
-
     let app_for_task = app.clone();
-    let runtime_root = instance.runtime_root.clone();
-    let instance_root = instance.game_root.clone();
     let launch_state = state.clone();
-    let instance_id = instance.id.clone();
-    let instance_name = instance.name.clone();
-    let auto_join = instance.auto_join;
-    let java_path = java.path;
     let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<(u32, u64)> {
+        let instance = launch_state.active_instance()?;
+        let launch_account = crate::server_accounts::resolve_launch_account(
+            &launch_state,
+            &instance.server,
+            instance.account.as_deref(),
+        )
+        .map_err(|error| anyhow::anyhow!("读取当前实例服务器账户失败: {error:#}"))?;
+        let java = resolve_instance_java(&launch_state, &instance)?;
+        log::info!("launch requested with {}", java.path.display());
+        log::info!(
+            "instance isolation={:?}, manifest memory={} MiB, managed files revision={}",
+            instance.isolation,
+            instance.memory_mb,
+            instance.managed_files_version
+        );
+        let runtime_root = instance.runtime_root.clone();
+        let instance_root = instance.game_root.clone();
+        let instance_id = instance.id.clone();
+        let instance_name = instance.name.clone();
+        let auto_join = instance.auto_join;
+        let java_path = java.path;
         emit_stage(
             &app_for_task,
             "checking",
@@ -1371,6 +1423,7 @@ pub(crate) fn emit_task_snapshot(app: &AppHandle, snapshot: &TaskSnapshot) {
 
 fn emit_java_install(
     app: &AppHandle,
+    major: u32,
     phase: &str,
     message: &str,
     downloaded_bytes: Option<u64>,
@@ -1380,6 +1433,7 @@ fn emit_java_install(
     let _ = app.emit(
         "launcher://java-install",
         JavaInstallPayload {
+            major,
             phase: phase.to_string(),
             message: message.to_string(),
             downloaded_bytes,
@@ -1390,7 +1444,7 @@ fn emit_java_install(
 }
 
 pub(crate) fn java_roots(state: &AppState) -> Vec<PathBuf> {
-    let mut roots = vec![state.java_root.join("runtime")];
+    let mut roots = launcher_core::java::managed_java_search_roots(&state.java_root);
 
     if cfg!(debug_assertions) {
         let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1400,6 +1454,124 @@ pub(crate) fn java_roots(state: &AppState) -> Vec<PathBuf> {
     }
 
     roots
+}
+
+pub(crate) fn selected_instance_java_major(
+    state: &AppState,
+    instance: &crate::instances::ActiveInstance,
+) -> anyhow::Result<u32> {
+    let version = instance
+        .minecraft_version
+        .as_deref()
+        .context("实例缺少 Minecraft 版本")?;
+    let loader_id = instance.loader.as_ref().map_or_else(
+        || version.to_string(),
+        |loader| match loader.kind {
+            LoaderKind::Vanilla => version.to_string(),
+            LoaderKind::Fabric | LoaderKind::Quilt => {
+                let prefix = if loader.kind == LoaderKind::Fabric {
+                    "fabric-loader"
+                } else {
+                    "quilt-loader"
+                };
+                format!("{prefix}-{}-{version}", loader.version)
+            }
+            LoaderKind::NeoForge => format!("neoforge-{}", loader.version),
+            LoaderKind::Forge => format!("forge-{version}-{}", loader.version),
+        },
+    );
+    let paths = GamePaths::with_runtime_root(&instance.game_root, &instance.runtime_root);
+    if let Some(major) = launcher_core::version_catalog::read_java_major_with_inherits(
+        &paths.versions_dir(),
+        &loader_id,
+    )? {
+        return Ok(major);
+    }
+    if loader_id != version
+        && let Some(major) = launcher_core::version_catalog::read_java_major_with_inherits(
+            &paths.versions_dir(),
+            version,
+        )?
+    {
+        return Ok(major);
+    }
+    let cache_dir = state
+        .install_root
+        .parent()
+        .unwrap_or(&state.install_root)
+        .join("catalog-cache");
+    let cached_json_path = cache_dir
+        .join("versions")
+        .join(version)
+        .join(format!("{version}.json"));
+    if let Some(major) = launcher_core::version_catalog::read_java_major(&cached_json_path)? {
+        return Ok(major);
+    }
+    if let Some(major) = launcher_core::java::default_java_major_for_minecraft(version) {
+        return Ok(major);
+    }
+
+    launcher_core::safe_absolute_directory(&cache_dir)?;
+    let cache_path = cache_dir.join("minecraft-version-manifest.json");
+    let client = http::client_with_timeout(std::time::Duration::from_secs(20))?;
+    let catalog = launcher_core::version_catalog::load_version_catalog_in(
+        &cache_dir,
+        &client,
+        &cache_path,
+        false,
+    )?;
+    let summary = catalog
+        .find_version(version)
+        .with_context(|| format!("Minecraft 版本 {version} 不在官方清单中"))?;
+    let json_path = cache_dir
+        .join("versions")
+        .join(version)
+        .join(format!("{version}.json"));
+    if !json_path.is_file() {
+        let parent = json_path
+            .parent()
+            .context("invalid version metadata path")?;
+        launcher_core::safe_absolute_directory(parent)?;
+        http::download_if_needed(&client, &summary.url, &json_path, Some(&summary.sha1), None)?;
+    }
+    let declared = launcher_core::version_catalog::read_java_major(&json_path)?;
+    launcher_core::java::resolve_java_major(version, declared)
+        .ok_or_else(|| anyhow::anyhow!("Minecraft {version} 未声明 Java 运行时要求"))
+}
+
+pub(crate) fn resolve_instance_java(
+    state: &AppState,
+    instance: &crate::instances::ActiveInstance,
+) -> anyhow::Result<launcher_core::JavaRuntime> {
+    let required = selected_instance_java_major(state, instance)?;
+    resolve_instance_java_for_major(state, instance, required)
+}
+
+fn resolve_instance_java_for_major(
+    state: &AppState,
+    instance: &crate::instances::ActiveInstance,
+    required: u32,
+) -> anyhow::Result<launcher_core::JavaRuntime> {
+    if let Some(configured) = instance.java.major.filter(|major| *major > 0)
+        && configured != required
+    {
+        anyhow::bail!("实例手动配置的 Java {configured} 与目标要求 Java {required} 不匹配");
+    }
+    if let Some(path) = instance.java.path.as_deref() {
+        let runtime = inspect_java(std::path::Path::new(path))
+            .with_context(|| format!("检查实例配置的 Java 失败（{path}）"))?;
+        if runtime.major != required {
+            anyhow::bail!(
+                "实例配置的 Java {} 与目标要求 Java {} 不匹配",
+                runtime.version,
+                required
+            );
+        }
+        return Ok(runtime);
+    }
+    find_java(&java_roots(state), Some(required)).ok_or_else(|| {
+        anyhow::anyhow!("未找到此版本需要的 Java {required}；可在设置中安装对应 Java")
+    })
 }
 
 pub(crate) fn prepare_instance_runtime<F>(
@@ -1521,8 +1693,9 @@ fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest,
 #[cfg(test)]
 mod tests {
     use super::{
-        ExitedPayload, LaunchRequest, LaunchStarted, StagePayload, normalize_launch_request,
-        recover_instance_before_launch, validate_server_sync_write_target,
+        ExitedPayload, JavaInstallPayload, LaunchRequest, LaunchStarted, StagePayload,
+        normalize_launch_request, recover_instance_before_launch,
+        validate_server_sync_write_target,
     };
 
     fn request(username: &str) -> LaunchRequest {
@@ -1611,6 +1784,22 @@ mod tests {
     }
 
     #[test]
+    fn java_install_payload_reports_the_requested_major() {
+        let payload = JavaInstallPayload {
+            major: 17,
+            phase: "downloading".to_string(),
+            message: "downloading".to_string(),
+            downloaded_bytes: Some(512),
+            total_bytes: Some(1024),
+            task_id: Some("java-install-17".to_string()),
+        };
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(value["major"], 17);
+        assert_eq!(value["taskId"], "java-install-17");
+    }
+
+    #[test]
     fn a_poisoned_instance_transaction_blocks_launch_recovery() {
         let root = std::env::temp_dir().join(format!(
             "mossbridge-launch-recovery-{}-{}",
@@ -1639,6 +1828,7 @@ mod tests {
             server: "play.example.com:25565".to_string(),
             auto_join: true,
             runtime_root: root.join(".runtime"),
+            state_root: root.join(".state"),
             game_root: root,
             minecraft_version: Some("1.21.1".to_string()),
             loader: None,

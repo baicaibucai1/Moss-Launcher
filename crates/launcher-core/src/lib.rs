@@ -2,6 +2,7 @@ pub mod arguments;
 pub mod auth;
 pub mod curseforge;
 pub mod curseforge_key;
+pub mod diagnostic_preview;
 pub mod download;
 pub mod game_options;
 pub mod http;
@@ -53,7 +54,11 @@ pub use integrity::{
     INTEGRITY_CACHE_DIR, INTEGRITY_CACHE_FILE, INTEGRITY_CACHE_SCHEMA_VERSION, IntegrityCache,
     IntegrityCheck, IntegrityLevel, IntegrityMode, IntegrityRecord,
 };
-pub use java::{JavaRuntime, detect_java, inspect_java};
+pub use java::{
+    JavaRuntime, detect_java, find_java, find_managed_java, inspect_java,
+    legacy_managed_runtime_home, managed_java_search_roots, managed_runtime_home,
+    managed_runtime_root,
+};
 pub use java_install::{install_temurin_jre, install_temurin_jre_with_control};
 pub use launch::{LaunchConfig, PreparedLaunch, launch, offline_uuid, prepare_launch};
 pub use loader::{
@@ -102,8 +107,11 @@ pub use task::{
     task_failure,
 };
 pub use version::{
-    InstalledVersion, install_version, install_version_with_control, prepare_local_version,
-    prepare_local_version_with_control,
+    GAME_INSTALL_STATE_RELATIVE_PATH, GameInstallStatus, InstalledVersion, LocalVersionState,
+    VERSION_COMPLETE_MARKER, begin_game_install, fail_game_install, finish_game_install,
+    install_version, install_version_with_control, interrupt_game_install,
+    local_version_installation_state, local_version_installation_state_in, mark_version_complete,
+    prepare_local_version, prepare_local_version_with_control, read_game_install_status,
 };
 
 pub const LAUNCHER_NAME: &str = "mossbridge";

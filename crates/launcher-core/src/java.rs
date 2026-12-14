@@ -17,6 +17,61 @@ pub struct JavaRuntime {
     pub major: u32,
 }
 
+/// Managed runtimes live below one `runtime` directory. Accepting an already
+/// managed runtime root prevents accidental `runtime/runtime` nesting.
+pub fn managed_runtime_root(base: &Path) -> PathBuf {
+    if base
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("runtime"))
+    {
+        base.to_path_buf()
+    } else {
+        base.join("runtime")
+    }
+}
+
+pub fn managed_runtime_home(base: &Path, major: u32) -> PathBuf {
+    managed_runtime_root(base).join(format!("temurin-{major}"))
+}
+
+/// Previous builds placed Temurin directly under the Java base directory.
+/// Keep those directories discoverable without moving or deleting them.
+pub fn legacy_managed_runtime_home(base: &Path, major: u32) -> PathBuf {
+    base.join(format!("temurin-{major}"))
+}
+
+/// Only the managed runtime directory and explicit direct legacy
+/// `temurin-*` directories are returned. Never add a whole game-instance root.
+pub fn managed_java_search_roots(base: &Path) -> Vec<PathBuf> {
+    let runtime_root = managed_runtime_root(base);
+    let mut roots = vec![runtime_root.clone()];
+    if runtime_root != base
+        && let Ok(entries) = std::fs::read_dir(base)
+    {
+        let mut legacy = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("temurin-"))
+            {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.is_dir() && !crate::paths::is_link_or_reparse(&metadata) {
+                legacy.push(entry.path());
+            }
+        }
+        legacy.sort();
+        roots.extend(legacy);
+    }
+    deduplicate_paths(roots)
+}
+
 pub fn detect_java(additional_roots: &[PathBuf], minimum_major: u32) -> Result<JavaRuntime> {
     let mut rejected = Vec::new();
 
@@ -122,6 +177,73 @@ pub fn inspect_java(path: &Path) -> Result<JavaRuntime> {
     })
 }
 
+pub fn find_java(
+    additional_roots: &[PathBuf],
+    preferred_major: Option<u32>,
+) -> Option<JavaRuntime> {
+    let mut candidates = priority_candidates(additional_roots);
+    candidates.extend(system_candidates());
+    choose_java(candidates, preferred_major, inspect_java)
+}
+
+pub fn find_managed_java(base: &Path, preferred_major: Option<u32>) -> Option<JavaRuntime> {
+    let mut candidates = Vec::new();
+    for root in managed_java_search_roots(base) {
+        find_java_recursive(&root, 0, &mut candidates);
+    }
+    choose_java(candidates, preferred_major, inspect_java)
+}
+
+/// Central fallback policy for old release metadata that did not declare
+/// `javaVersion`. Snapshots and other non-numeric IDs deliberately return None.
+pub fn default_java_major_for_minecraft(version_id: &str) -> Option<u32> {
+    let mut parts = version_id.split('.');
+    if parts.next()? != "1" {
+        return None;
+    }
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(value) => value.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(if minor > 20 || (minor == 20 && patch >= 5) {
+        21
+    } else if minor >= 18 {
+        17
+    } else if minor == 17 {
+        16
+    } else {
+        8
+    })
+}
+
+pub fn resolve_java_major(version_id: &str, declared: Option<u32>) -> Option<u32> {
+    declared
+        .filter(|major| *major > 0)
+        .or_else(|| default_java_major_for_minecraft(version_id))
+}
+
+fn choose_java<F>(
+    candidates: Vec<PathBuf>,
+    preferred_major: Option<u32>,
+    inspect: F,
+) -> Option<JavaRuntime>
+where
+    F: Fn(&Path) -> Result<JavaRuntime>,
+{
+    deduplicate_paths(candidates)
+        .into_iter()
+        .filter_map(|candidate| inspect(&candidate).ok())
+        .filter(|runtime| preferred_major.is_none_or(|major| runtime.major == major))
+        .min_by_key(|runtime| match preferred_major {
+            Some(required) => (runtime.major != required, runtime.major),
+            None => (false, u32::MAX - runtime.major),
+        })
+}
+
 fn priority_candidates(additional_roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
@@ -175,6 +297,11 @@ fn find_java_recursive(directory: &Path, depth: usize, found: &mut Vec<PathBuf>)
     if depth > MAX_SCAN_DEPTH {
         return;
     }
+    if let Ok(metadata) = std::fs::symlink_metadata(directory)
+        && (!metadata.is_dir() || crate::paths::is_link_or_reparse(&metadata))
+    {
+        return;
+    }
 
     let direct = directory.join("bin").join(java_executable());
     if direct.is_file() {
@@ -192,9 +319,13 @@ fn find_java_recursive(directory: &Path, depth: usize, found: &mut Vec<PathBuf>)
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if file_type.is_dir() {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if file_type.is_dir() && !crate::paths::is_link_or_reparse(&metadata) {
             directories.push(path);
         } else if file_type.is_file()
+            && !crate::paths::is_link_or_reparse(&metadata)
             && path.file_name().and_then(|name| name.to_str()) == Some(java_executable())
         {
             found.push(path);
@@ -370,13 +501,28 @@ fn parse_java_version(output: &str) -> Option<(String, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_java_version;
     #[cfg(windows)]
     use super::parse_registry_java_homes;
-    #[cfg(windows)]
+    use super::{
+        JavaRuntime, choose_java, default_java_major_for_minecraft, managed_java_search_roots,
+        managed_runtime_home, managed_runtime_root, parse_java_version, resolve_java_major,
+    };
     use std::fs;
-    #[cfg(windows)]
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mossbridge-java-layout-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
 
     #[test]
     fn parses_modern_java_version() {
@@ -388,6 +534,101 @@ mod tests {
     fn parses_legacy_java_version() {
         let text = r#"java version "1.8.0_452""#;
         assert_eq!(parse_java_version(text), Some(("1.8.0_452".to_string(), 8)));
+    }
+
+    #[test]
+    fn managed_runtime_layout_is_stable_and_never_double_nests_runtime() {
+        let base = PathBuf::from("managed-java");
+        assert_eq!(
+            managed_runtime_home(&base, 17),
+            base.join("runtime").join("temurin-17")
+        );
+        assert_eq!(
+            managed_runtime_home(&base.join("runtime"), 21),
+            base.join("runtime").join("temurin-21")
+        );
+        assert_eq!(
+            managed_runtime_root(&base.join("runtime")),
+            base.join("runtime")
+        );
+    }
+
+    #[test]
+    fn managed_search_roots_include_direct_legacy_runtimes_only() {
+        let root = temporary_directory("search-roots");
+        fs::create_dir_all(root.join("runtime")).unwrap();
+        fs::create_dir_all(root.join("temurin-17")).unwrap();
+        fs::create_dir_all(root.join("temurin-21")).unwrap();
+        fs::create_dir_all(root.join("unrelated")).unwrap();
+        fs::write(root.join("temurin-8"), b"not a directory").unwrap();
+
+        let roots = managed_java_search_roots(&root);
+        assert_eq!(
+            roots,
+            vec![
+                root.join("runtime"),
+                root.join("temurin-17"),
+                root.join("temurin-21")
+            ]
+        );
+        assert!(!roots.contains(&root.join("unrelated")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn java_selection_requires_an_exact_requested_major() {
+        let candidates = vec![
+            PathBuf::from("java-17"),
+            PathBuf::from("java-21"),
+            PathBuf::from("java-8"),
+        ];
+        let inspect = |path: &std::path::Path| {
+            let major = match path.to_string_lossy().as_ref() {
+                "java-8" => 8,
+                "java-17" => 17,
+                "java-21" => 21,
+                _ => 0,
+            };
+            Ok(JavaRuntime {
+                path: path.to_path_buf(),
+                version: format!("{major}.0"),
+                major,
+            })
+        };
+
+        assert_eq!(
+            choose_java(candidates.clone(), Some(17), inspect)
+                .unwrap()
+                .major,
+            17
+        );
+        assert_eq!(
+            choose_java(candidates.clone(), Some(21), inspect)
+                .unwrap()
+                .major,
+            21
+        );
+        assert_eq!(
+            choose_java(candidates.clone(), Some(8), inspect)
+                .unwrap()
+                .major,
+            8
+        );
+        assert!(choose_java(candidates, Some(22), inspect).is_none());
+    }
+
+    #[test]
+    fn legacy_java_policy_is_central_and_conservative() {
+        assert_eq!(default_java_major_for_minecraft("1.6.4"), Some(8));
+        assert_eq!(default_java_major_for_minecraft("1.16.5"), Some(8));
+        assert_eq!(default_java_major_for_minecraft("1.17.1"), Some(16));
+        assert_eq!(default_java_major_for_minecraft("1.18"), Some(17));
+        assert_eq!(default_java_major_for_minecraft("1.20.4"), Some(17));
+        assert_eq!(default_java_major_for_minecraft("1.20.5"), Some(21));
+        assert_eq!(default_java_major_for_minecraft("1.21.1"), Some(21));
+        assert_eq!(default_java_major_for_minecraft("24w14a"), None);
+        assert_eq!(resolve_java_major("1.21.1", Some(17)), Some(17));
+        assert_eq!(resolve_java_major("1.21.1", None), Some(21));
     }
 
     #[cfg(windows)]

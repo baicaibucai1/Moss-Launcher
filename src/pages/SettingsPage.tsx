@@ -590,7 +590,9 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                       label: "Java",
                       value:
                         status?.javaPath ??
-                        `未检测到可用的 Java ${status?.javaRequiredMajor ?? 21}`,
+                        (status?.javaRequiredMajor
+                          ? `未检测到可用的 Java ${status.javaRequiredMajor}`
+                          : "Java 要求未确认"),
                       title: status?.javaPath ?? undefined,
                     },
                     {
@@ -603,24 +605,32 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                 {status && !status.javaPath ? (
                   <div className="java-install">
                     <p>
-                      {status.javaInstallSupported
-                        ? "安装器会从 Adoptium 下载 Temurin JRE，并在解压后校验 SHA-256。"
-                        : "自动安装当前仅支持 Windows x64；请手动配置 JAVA_HOME 或 MOSSBRIDGE_JAVA。"}
+                      {status.javaRequiredMajor
+                        ? status.javaInstallSupported
+                          ? `安装器会下载与目标 Java ${status.javaRequiredMajor} 匹配的 Temurin JRE，并在解压后校验 SHA-256。`
+                          : "自动安装当前仅支持 Windows x64；请手动配置匹配的 JAVA_HOME 或 MOSSBRIDGE_JAVA。"
+                        : "无法读取目标 Java 要求；请检查版本元数据或手动配置兼容的 Java。"}
                     </p>
-                    {status.javaInstallSupported ? (
+                    {status.javaInstallSupported && status.javaRequiredMajor ? (
                       <button
                         className="button button-secondary"
                         type="button"
                         disabled={javaInstallLocked}
-                        onClick={() => void handleInstallJava()}
+                        onClick={() =>
+                          void handleInstallJava(
+                            status.javaRequiredMajor ?? undefined,
+                          )
+                        }
                       >
                         {busy === "installingJava" ? (
                           <>
                             <Spinner />
-                            正在安装 Java 21
+                            正在安装 Java{" "}
+                            {javaInstallProgress?.major ??
+                              status.javaRequiredMajor}
                           </>
                         ) : (
-                          "下载便携 Java 21"
+                          `下载便携 Java ${status.javaRequiredMajor}`
                         )}
                       </button>
                     ) : null}

@@ -342,6 +342,11 @@ export function InstancesPage({
                         ) : null}
                       </span>
                       <span className="instance-row-statuses">
+                        <StatusBadge
+                          tone={installStateBadge(instance.installState).tone}
+                          label={installStateBadge(instance.installState).label}
+                          pulse={instance.installState === "installing"}
+                        />
                         {instance.manifestError ? (
                           <StatusBadge tone="warning" label="清单诊断" />
                         ) : null}
@@ -618,4 +623,25 @@ function isolationLabel(mode: GameInstance["isolation"]): string {
     return "完全隔离运行时";
   }
   return "模组隔离";
+}
+
+function installStateBadge(
+  state: GameInstance["installState"],
+): { tone: "neutral" | "info" | "success" | "warning" | "danger"; label: string } {
+  switch (state) {
+    case "ready":
+      return { tone: "success", label: "已安装" };
+    case "installing":
+      return { tone: "info", label: "安装中" };
+    case "needsRepair":
+      return { tone: "warning", label: "需要修复" };
+    case "failed":
+      return { tone: "danger", label: "安装失败" };
+    case "interrupted":
+      return { tone: "warning", label: "安装中断" };
+    case "unknown":
+      return { tone: "neutral", label: "状态未知" };
+    case "missing":
+      return { tone: "warning", label: "待安装" };
+  }
 }

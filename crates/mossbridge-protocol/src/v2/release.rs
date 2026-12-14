@@ -10,6 +10,15 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_RELEASE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Shared scope for new files and previously managed deletion candidates.
+/// Callers must also validate the complete relative path before accessing it.
+pub fn in_release_directory(path: &str) -> bool {
+    matches!(
+        path.split_once('/'),
+        Some(("mods" | "config" | "defaultconfigs" | "resourcepacks", _))
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReleaseManifest {
@@ -105,9 +114,7 @@ impl ReleaseManifest {
         );
         for file in &self.files {
             ensure!(
-                ["mods/", "config/", "defaultconfigs/", "resourcepacks/"]
-                    .iter()
-                    .any(|prefix| file.path.starts_with(prefix)),
+                in_release_directory(&file.path),
                 "unsupported release directory"
             );
             ensure!(file.sha256.bytes().all(lower_hex), "invalid object digest");

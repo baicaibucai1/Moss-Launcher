@@ -1,5 +1,7 @@
 # Mossbridge Server CLI
 
+使用 `serve --server-id <uuid>` 可额外启用只读 `GET/HEAD /v2/server`。不传此参数时返回 404。详见 [双端验证与协议范围](../../docs/protocol/README.md)。此开关不改变现有账户模式或公开文件权限。
+
 Mossbridge 项目的正式服务端组件。它把一份客户端文件目录转换成可校验的更新清单，通过 HTTP 提供更新文件、整合包目录和服务端账户 API。
 
 服务端和客户端共享 [`mossbridge-protocol`](../../crates/mossbridge-protocol/src/lib.rs) 中的清单/账户数据结构、路径规则和 URL 校验。Linux 发布产物是静态 musl 单文件，不依赖 Python、JVM 或其他运行时。

@@ -146,9 +146,13 @@ export function LaunchNotices({ controller, onNavigate }: {
       {tauriRuntime && status && !derived.javaAvailable ? (
         <Notice
           tone="warning"
-          title={`未检测到 Java ${status.javaRequiredMajor}`}
+          title={
+            status.javaRequiredMajor
+              ? `未检测到 Java ${status.javaRequiredMajor}`
+              : "Java 要求未确认"
+          }
           action={
-            status.javaInstallSupported ? (
+            status.javaInstallSupported && status.javaRequiredMajor ? (
               <button
                 className="button button-secondary"
                 type="button"
@@ -158,7 +162,9 @@ export function LaunchNotices({ controller, onNavigate }: {
                   phase !== "idle" ||
                   controller.instanceBusy
                 }
-                onClick={() => void handleInstallJava()}
+                onClick={() =>
+                  void handleInstallJava(status.javaRequiredMajor ?? undefined)
+                }
               >
                 {busy === "installingJava" ? (
                   <>
@@ -166,15 +172,17 @@ export function LaunchNotices({ controller, onNavigate }: {
                     正在安装
                   </>
                 ) : (
-                  "下载便携 Java 21"
+                  `下载便携 Java ${status.javaRequiredMajor}`
                 )}
               </button>
             ) : null
           }
         >
-          {status.javaInstallSupported
-            ? "仅下载最小 Temurin JRE 运行时，免安装系统组件，下载后自动校验。"
-            : "请配置 JAVA_HOME 或 MOSSBRIDGE_JAVA。"}
+          {status.javaRequiredMajor
+            ? status.javaInstallSupported
+              ? "仅下载与目标 Minecraft 主版本匹配的 Temurin JRE，下载后自动校验。"
+              : "请手动配置匹配的 JAVA_HOME 或 MOSSBRIDGE_JAVA。"
+            : "无法读取目标 Java 要求；请检查版本元数据或在设置中手动配置 Java。"}
           {status.javaError ? (
             <span className="notice-detail">{status.javaError}</span>
           ) : null}

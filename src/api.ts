@@ -19,7 +19,7 @@ export interface LauncherStatus {
   javaPath: string | null;
   javaVersion: string | null;
   javaError: string | null;
-  javaRequiredMajor: number;
+  javaRequiredMajor: number | null;
   javaInstallSupported: boolean;
   gameVersion: string;
   curseforgeKeyConfigured: boolean;
@@ -35,6 +35,13 @@ export interface JavaInstallResult {
   version: string;
   major: number;
   taskId: string;
+}
+
+export interface JavaMatchStatus {
+  requiredMajor: number;
+  found: boolean;
+  path: string | null;
+  version: string | null;
 }
 
 export interface PreparedGame {
@@ -64,6 +71,15 @@ export interface GameInstance {
   gameArgs: string[];
   isolation: "shared" | "modded" | "full";
   managedFilesVersion: number;
+  installState:
+    | "missing"
+    | "installing"
+    | "ready"
+    | "needsRepair"
+    | "failed"
+    | "interrupted"
+    | "unknown";
+  installedVersionId: string | null;
   manifestError?: string;
 }
 
@@ -604,6 +620,7 @@ export interface ExitedPayload {
 }
 
 export interface JavaInstallPayload {
+  major: number;
   phase: "metadata" | "downloading" | "complete";
   message: string;
   downloadedBytes: number | null;
@@ -660,7 +677,7 @@ interface LauncherEventHandlers {
 }
 
 const demoStatus: LauncherStatus = {
-  launcherVersion: "0.1.3",
+  launcherVersion: "0.1.4",
   dataRoot: "浏览器预览模式",
   installRoot: "浏览器预览模式",
   instanceId: "default",
@@ -744,6 +761,8 @@ const demoBase: GameInstance = {
   gameArgs: [],
   isolation: "modded",
   managedFilesVersion: 0,
+      installState: "ready",
+  installedVersionId: "neoforge-21.1.268",
 };
 
 const demoInstances: InstanceList = {
@@ -774,12 +793,12 @@ export async function getLauncherStatus(): Promise<LauncherStatus> {
   return invoke<LauncherStatus>("get_launcher_status");
 }
 
-export async function installJava(): Promise<JavaInstallResult> {
+export async function installJava(major = 21): Promise<JavaInstallResult> {
   if (!isTauriRuntime()) {
     throw new Error("Java 安装需要在桌面应用中使用");
   }
 
-  return invoke<JavaInstallResult>("install_java");
+  return invoke<JavaInstallResult>("install_java", { major });
 }
 
 export async function getSystemMemory(): Promise<SystemMemory> {
@@ -1141,6 +1160,18 @@ export async function getMinecraftVersionJavaMajor(
   return invoke<number | null>("get_minecraft_version_java_major", {
     versionId,
   });
+}
+
+export async function getJavaMatch(major: number): Promise<JavaMatchStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      requiredMajor: major,
+      found: false,
+      path: null,
+      version: null,
+    };
+  }
+  return invoke<JavaMatchStatus>("get_java_match", { major });
 }
 
 export async function listInstanceMods(

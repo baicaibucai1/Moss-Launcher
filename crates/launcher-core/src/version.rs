@@ -5,7 +5,7 @@ use crate::download::{
 use crate::http;
 use crate::paths::{self, GamePaths};
 use crate::task::{CancelToken, TaskErrorCode, task_failure};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -28,6 +28,22 @@ const MAX_NATIVE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NATIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MAVEN_CHECKSUM_BYTES: u64 = 16 * 1024;
 static NATIVE_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(1);
+pub const VERSION_COMPLETE_MARKER: &str = ".mossbridge-version-complete";
+pub const GAME_INSTALL_STATE_RELATIVE_PATH: &str = ".mossbridge/game-install.state";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalVersionState {
+    Missing,
+    Incomplete,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GameInstallStatus {
+    Installing,
+    Failed,
+    Interrupted,
+}
 
 #[derive(Debug, Deserialize)]
 struct VersionManifest {
@@ -131,6 +147,206 @@ pub fn prepare_local_version_with_control(
         version_json,
         cancel,
     )
+}
+
+pub fn local_version_installation_state(
+    paths: &GamePaths,
+    version_id: &str,
+) -> Result<LocalVersionState> {
+    local_version_installation_state_in(&paths.versions_dir(), version_id)
+}
+
+pub fn local_version_installation_state_in(
+    versions_dir: &Path,
+    version_id: &str,
+) -> Result<LocalVersionState> {
+    validate_version_id(version_id)?;
+    let runtime_root = versions_dir
+        .parent()
+        .context("versions directory has no runtime parent")?;
+    let relative = format!("{version_id}/{version_id}.json");
+    let version_json = paths::safe_destination_for_inspection(versions_dir, &relative)?;
+    let metadata = match fs::symlink_metadata(&version_json) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(LocalVersionState::Missing);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect {}", version_json.display()));
+        }
+    };
+    if paths::is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return Ok(LocalVersionState::Incomplete);
+    }
+    let value: Value = match serde_json::from_reader(File::open(&version_json)?) {
+        Ok(value) => value,
+        Err(_) => return Ok(LocalVersionState::Incomplete),
+    };
+    let Some(profile) = value.as_object() else {
+        return Ok(LocalVersionState::Incomplete);
+    };
+    let client = match profile.get("downloads") {
+        None => None,
+        Some(Value::Object(downloads)) => downloads.get("client"),
+        Some(_) => return Ok(LocalVersionState::Incomplete),
+    };
+    if client.is_some_and(|value| !value.is_object()) {
+        return Ok(LocalVersionState::Incomplete);
+    }
+    let client_size = client.and_then(|value| value.get("size"));
+    // Older profiles can omit the ID but still declare an asset index or client size.
+    if profile
+        .get("id")
+        .is_some_and(|id| id.as_str() != Some(version_id))
+        || (!profile.contains_key("id")
+            && !profile.contains_key("assetIndex")
+            && client_size.is_none())
+    {
+        return Ok(LocalVersionState::Incomplete);
+    }
+
+    let jar_relative = format!("{version_id}/{version_id}.jar");
+    let jar = paths::safe_destination_for_inspection(versions_dir, &jar_relative)?;
+    let jar_metadata = match fs::symlink_metadata(&jar) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(LocalVersionState::Incomplete);
+        }
+        Err(_) => return Ok(LocalVersionState::Incomplete),
+    };
+    if !jar_metadata.is_file()
+        || jar_metadata.len() == 0
+        || paths::is_link_or_reparse(&jar_metadata)
+    {
+        return Ok(LocalVersionState::Incomplete);
+    }
+    if client_size.is_some_and(|size| size.as_u64() != Some(jar_metadata.len())) {
+        return Ok(LocalVersionState::Incomplete);
+    }
+
+    if let Some(index) = profile.get("assetIndex") {
+        let Some(asset_index) = index.get("id").and_then(Value::as_str) else {
+            return Ok(LocalVersionState::Incomplete);
+        };
+        if validate_version_id(asset_index).is_err() {
+            return Ok(LocalVersionState::Incomplete);
+        }
+        let index_relative = format!("assets/indexes/{asset_index}.json");
+        let index = paths::safe_destination_for_inspection(runtime_root, &index_relative)?;
+        let index_ready = fs::symlink_metadata(&index)
+            .is_ok_and(|metadata| metadata.is_file() && !paths::is_link_or_reparse(&metadata));
+        if !index_ready {
+            return Ok(LocalVersionState::Incomplete);
+        }
+    }
+
+    let marker = versions_dir.join(version_id).join(VERSION_COMPLETE_MARKER);
+    if let Ok(metadata) = fs::symlink_metadata(&marker) {
+        if paths::is_link_or_reparse(&metadata) || !metadata.is_file() {
+            return Ok(LocalVersionState::Incomplete);
+        }
+        let recorded = fs::read_to_string(&marker).unwrap_or_default();
+        if recorded.trim() != version_id {
+            return Ok(LocalVersionState::Incomplete);
+        }
+    }
+    Ok(LocalVersionState::Ready)
+}
+
+pub fn mark_version_complete(paths: &GamePaths, version_id: &str) -> Result<()> {
+    validate_version_id(version_id)?;
+    let relative = format!("versions/{version_id}/{VERSION_COMPLETE_MARKER}");
+    let marker = paths::safe_destination(&paths.runtime_root, &relative)?;
+    fs::write(&marker, format!("{version_id}\n"))
+        .with_context(|| format!("write version completion marker {}", marker.display()))
+}
+
+pub fn begin_game_install(state_root: &Path, instance_id: &str) -> Result<()> {
+    write_game_install_marker(state_root, instance_id, "installing")
+}
+
+pub fn fail_game_install(state_root: &Path, instance_id: &str) -> Result<()> {
+    write_game_install_marker(state_root, instance_id, "failed")
+}
+
+pub fn interrupt_game_install(state_root: &Path, instance_id: &str) -> Result<()> {
+    write_game_install_marker(state_root, instance_id, "interrupted")
+}
+
+pub fn finish_game_install(state_root: &Path, instance_id: &str) -> Result<()> {
+    let marker = paths::safe_destination(state_root, GAME_INSTALL_STATE_RELATIVE_PATH)?;
+    if write_game_install_marker(state_root, instance_id, "completed").is_err()
+        && fs::remove_file(&marker).is_err()
+    {
+        bail!("could not finalize game installation state");
+    }
+    let _ = fs::remove_file(marker);
+    Ok(())
+}
+
+pub fn read_game_install_status(
+    state_root: &Path,
+    expected_instance_id: &str,
+) -> Result<Option<GameInstallStatus>> {
+    let marker =
+        paths::safe_destination_for_inspection(state_root, GAME_INSTALL_STATE_RELATIVE_PATH)?;
+    let metadata = match fs::symlink_metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect game installation state"),
+    };
+    if paths::is_link_or_reparse(&metadata) || !metadata.is_file() {
+        bail!("game installation state is not a regular file");
+    }
+    let text = fs::read_to_string(&marker).context("read game installation state")?;
+    let mut lines = text.lines();
+    match lines.next() {
+        Some("mossbridge-game-install-v1") => return Ok(None),
+        Some("mossbridge-game-install-v2") => {}
+        _ => bail!("unsupported game installation state"),
+    }
+    let instance_id = lines
+        .next()
+        .context("game installation state has no instance ID")?;
+    if instance_id != expected_instance_id {
+        return Ok(None);
+    }
+    let state = lines
+        .next()
+        .context("game installation state is incomplete")?;
+    let pid = lines
+        .next()
+        .context("game installation state has no process ID")?
+        .parse::<u32>()
+        .context("game installation state has an invalid process ID")?;
+    Ok(match state {
+        "completed" => None,
+        "failed" => Some(GameInstallStatus::Failed),
+        "interrupted" => Some(GameInstallStatus::Interrupted),
+        "installing" if pid == std::process::id() => Some(GameInstallStatus::Installing),
+        "installing" => Some(GameInstallStatus::Interrupted),
+        _ => bail!("unsupported game installation state"),
+    })
+}
+
+fn write_game_install_marker(state_root: &Path, instance_id: &str, state: &str) -> Result<()> {
+    ensure!(
+        !instance_id.is_empty()
+            && instance_id.len() <= 200
+            && instance_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "invalid instance ID for installation state"
+    );
+    let marker = paths::safe_destination(state_root, GAME_INSTALL_STATE_RELATIVE_PATH)?;
+    fs::write(
+        &marker,
+        format!(
+            "mossbridge-game-install-v2\n{instance_id}\n{state}\n{}\n",
+            std::process::id()
+        ),
+    )
+    .with_context(|| format!("write game installation state {}", marker.display()))
 }
 
 fn prepare_version_json(
@@ -290,6 +506,7 @@ fn prepare_version_json(
         "Ready: {version_id}, Java {required_java_major}+, {} classpath entries",
         classpath.len()
     );
+    mark_version_complete(paths, version_id)?;
 
     Ok(InstalledVersion {
         id: version_id.to_string(),
@@ -1019,8 +1236,10 @@ fn map_download_error(error: download::DownloadError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_native_file, download_verified, extract_natives, maven_relative_path,
-        merge_version_json, validate_version_id,
+        GameInstallStatus, LocalVersionState, begin_game_install, commit_native_file,
+        download_verified, extract_natives, fail_game_install, finish_game_install,
+        local_version_installation_state, mark_version_complete, maven_relative_path,
+        merge_version_json, read_game_install_status, validate_version_id,
     };
     use crate::paths::GamePaths;
     use crate::task::{CancelToken, is_cancelled_error};
@@ -1318,5 +1537,250 @@ mod tests {
         assert!(!outside.join("escape.dll").exists());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lightweight_install_state_requires_json_jar_and_asset_index() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-version-state-{}-{unique}",
+            std::process::id()
+        ));
+        let paths = GamePaths::new(root.clone());
+        paths.ensure().expect("create game paths");
+        let version_id = "1.21.1";
+        let version_dir = paths.version_dir(version_id);
+        fs::create_dir_all(&version_dir).expect("create version directory");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Missing
+        );
+
+        fs::write(
+            paths.version_json(version_id),
+            serde_json::to_vec(&json!({"assetIndex": {"id": "17"}})).unwrap(),
+        )
+        .expect("write version JSON");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+
+        fs::write(paths.version_jar(version_id), b"jar").expect("write client jar");
+        fs::create_dir_all(paths.asset_indexes_dir()).expect("create asset indexes");
+        fs::write(paths.asset_indexes_dir().join("17.json"), b"{}").expect("write asset index");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Ready
+        );
+
+        mark_version_complete(&paths, version_id).expect("write completion marker");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Ready
+        );
+        fs::write(version_dir.join(super::VERSION_COMPLETE_MARKER), "wrong\n")
+            .expect("write wrong marker");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn regression_invalid_metadata_never_marks_a_nonempty_jar_ready() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-invalid-profile-{}-{unique}",
+            std::process::id()
+        ));
+        let paths = GamePaths::new(root.clone());
+        let id = "1.21.1";
+        fs::create_dir_all(paths.version_dir(id)).unwrap();
+        fs::write(paths.version_jar(id), b"jar").unwrap();
+        for profile in [
+            json!(null),
+            json!([]),
+            json!("broken"),
+            json!({}),
+            json!({"id":42}),
+            json!({"id":"1.21.2"}),
+            json!({"id":id,"downloads":null}),
+            json!({"id":id,"downloads":{"client":"broken"}}),
+            json!({"id":id,"downloads":{"client":{"size":0}}}),
+            json!({"id":id,"assetIndex":[]}),
+            json!({"id":id,"assetIndex":{}}),
+            json!({"id":id,"assetIndex":{"id":false}}),
+            json!({"id":id,"assetIndex":{"id":"../outside"}}),
+        ] {
+            fs::write(paths.version_json(id), profile.to_string()).unwrap();
+            assert_eq!(
+                local_version_installation_state(&paths, id).unwrap(),
+                LocalVersionState::Incomplete,
+                "{profile}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn client_jar_declared_size_is_checked_without_hashing() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-version-size-{}-{unique}",
+            std::process::id()
+        ));
+        let paths = GamePaths::new(root.clone());
+        paths.ensure().expect("create game paths");
+        let version_id = "1.21.1";
+        fs::create_dir_all(paths.version_dir(version_id)).expect("create version directory");
+        fs::write(
+            paths.version_json(version_id),
+            serde_json::to_vec(&json!({
+                "id": version_id,
+                "downloads": {"client": {"size": 5000}}
+            }))
+            .unwrap(),
+        )
+        .expect("write version JSON");
+
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+        fs::write(paths.version_jar(version_id), b"").expect("write empty jar");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+        fs::write(paths.version_jar(version_id), vec![0; 1]).expect("write short jar");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+        fs::write(paths.version_jar(version_id), vec![0; 6000]).expect("write long jar");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+        fs::write(paths.version_jar(version_id), vec![0; 5000]).expect("write exact jar");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Ready
+        );
+
+        fs::write(
+            paths.version_json(version_id),
+            serde_json::to_vec(&json!({"id": version_id})).unwrap(),
+        )
+        .expect("write legacy version JSON");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Ready
+        );
+
+        fs::write(
+            paths.version_json(version_id),
+            serde_json::to_vec(&json!({
+                "id": version_id,
+                "downloads": {"client": {"size": "5000"}}
+            }))
+            .unwrap(),
+        )
+        .expect("write invalid size JSON");
+        assert_eq!(
+            local_version_installation_state(&paths, version_id).unwrap(),
+            LocalVersionState::Incomplete
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn game_install_markers_distinguish_failed_and_finished_states() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let parent = std::env::temp_dir().join(format!(
+            "mossbridge-game-state-{}-{unique}",
+            std::process::id()
+        ));
+        let state_a = parent.join("instance-a");
+        let state_b = parent.join("instance-b");
+        fs::create_dir_all(&state_a).expect("create A state");
+        fs::create_dir_all(&state_b).expect("create B state");
+
+        begin_game_install(&state_a, "instance-a").expect("begin A");
+        assert_eq!(
+            read_game_install_status(&state_a, "instance-a").unwrap(),
+            Some(GameInstallStatus::Installing)
+        );
+        assert_eq!(
+            read_game_install_status(&state_b, "instance-b").unwrap(),
+            None
+        );
+
+        fail_game_install(&state_a, "instance-a").expect("fail A");
+        assert_eq!(
+            read_game_install_status(&state_a, "instance-a").unwrap(),
+            Some(GameInstallStatus::Failed)
+        );
+        assert_eq!(
+            read_game_install_status(&state_b, "instance-b").unwrap(),
+            None
+        );
+
+        begin_game_install(&state_b, "instance-b").expect("begin B");
+        finish_game_install(&state_b, "instance-b").expect("finish B");
+        assert_eq!(
+            read_game_install_status(&state_b, "instance-b").unwrap(),
+            None
+        );
+        assert_eq!(
+            read_game_install_status(&state_a, "instance-a").unwrap(),
+            Some(GameInstallStatus::Failed)
+        );
+
+        fs::write(
+            state_a.join(super::GAME_INSTALL_STATE_RELATIVE_PATH),
+            b"mossbridge-game-install-v2\ninstance-a\ninstalling\n0\n",
+        )
+        .expect("write previous-process marker");
+        assert_eq!(
+            read_game_install_status(&state_a, "instance-a").unwrap(),
+            Some(GameInstallStatus::Interrupted)
+        );
+
+        fs::write(
+            state_a.join(super::GAME_INSTALL_STATE_RELATIVE_PATH),
+            b"mossbridge-game-install-v1\ninstalling\n0\n",
+        )
+        .expect("write legacy marker");
+        assert_eq!(
+            read_game_install_status(&state_a, "instance-a").unwrap(),
+            None,
+            "unscoped legacy markers must not be assigned to an instance"
+        );
+
+        begin_game_install(&state_a, "instance-a").expect("restart A");
+        finish_game_install(&state_a, "instance-a").expect("finish A");
+        assert_eq!(
+            read_game_install_status(&state_a, "instance-a").unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(parent);
     }
 }

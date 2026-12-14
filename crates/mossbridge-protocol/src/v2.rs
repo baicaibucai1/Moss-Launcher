@@ -1,5 +1,6 @@
 //! Version 2 discovery and release identifiers, independent of the V1 file schema.
 
+pub mod presentation;
 pub mod release;
 
 use anyhow::{Result, ensure};

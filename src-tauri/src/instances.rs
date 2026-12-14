@@ -98,6 +98,7 @@ pub struct ActiveInstance {
     pub auto_join: bool,
     pub game_root: PathBuf,
     pub runtime_root: PathBuf,
+    pub state_root: PathBuf,
     pub minecraft_version: Option<String>,
     pub loader: Option<LoaderRef>,
     pub account: Option<String>,
@@ -107,6 +108,18 @@ pub struct ActiveInstance {
     pub game_args: Vec<String>,
     pub isolation: IsolationMode,
     pub managed_files_version: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstanceInstallState {
+    Missing,
+    Installing,
+    Ready,
+    NeedsRepair,
+    Failed,
+    Interrupted,
+    Unknown,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -128,6 +141,8 @@ pub struct InstanceView {
     pub game_args: Vec<String>,
     pub isolation: IsolationMode,
     pub managed_files_version: u64,
+    pub install_state: InstanceInstallState,
+    pub installed_version_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_error: Option<String>,
 }
@@ -377,6 +392,7 @@ impl InstanceManager {
             auto_join: manifest.auto_join,
             game_root: self.game_root_for(record),
             runtime_root: self.runtime_root_for(record),
+            state_root: self.instance_dir_for(record),
             minecraft_version: Some(manifest.minecraft_version.clone()),
             loader: manifest.loader.clone(),
             account: manifest.account.clone(),
@@ -521,6 +537,7 @@ impl InstanceManager {
         for marker in [
             PACK_INSTALL_STATE_DIR.to_string() + "/" + PACK_INSTALL_PENDING_FILE,
             PACK_INSTALL_STATE_DIR.to_string() + "/" + PACK_INSTALL_COMPLETE_FILE,
+            launcher_core::GAME_INSTALL_STATE_RELATIVE_PATH.to_string(),
         ] {
             let marker = target_root.join(marker);
             if marker.is_file() {
@@ -1792,6 +1809,13 @@ impl InstanceManager {
 
     fn view(&self, instance: &InstanceRecord) -> InstanceView {
         let manifest = self.manifest_for(instance);
+        let (install_state, installed_version_id) = game_profile_state(
+            instance.id.clone(),
+            self.instance_dir_for(instance),
+            self.game_root_for(instance),
+            self.runtime_root_for(instance),
+            &manifest,
+        );
         InstanceView {
             id: instance.id.clone(),
             name: manifest.name.clone(),
@@ -1812,6 +1836,8 @@ impl InstanceManager {
             game_args: manifest.game_args.clone(),
             isolation: manifest.isolation,
             managed_files_version: manifest.managed_files_version,
+            install_state,
+            installed_version_id,
             manifest_error: self.manifest_errors.get(&instance.id).cloned(),
         }
     }
@@ -2006,6 +2032,85 @@ fn manifest_from_record(record: &InstanceRecord, _default_server: &str) -> Insta
         IsolationMode::Modded
     };
     manifest
+}
+
+fn game_profile_state(
+    instance_id: String,
+    state_root: PathBuf,
+    game_root: PathBuf,
+    runtime_root: PathBuf,
+    manifest: &InstanceManifest,
+) -> (InstanceInstallState, Option<String>) {
+    match launcher_core::version::read_game_install_status(&state_root, &instance_id) {
+        Ok(Some(launcher_core::version::GameInstallStatus::Installing)) => {
+            return (InstanceInstallState::Installing, None);
+        }
+        Ok(Some(launcher_core::version::GameInstallStatus::Failed)) => {
+            return (InstanceInstallState::Failed, None);
+        }
+        Ok(Some(launcher_core::version::GameInstallStatus::Interrupted)) => {
+            return (InstanceInstallState::Interrupted, None);
+        }
+        Ok(None) => {}
+        Err(_) => return (InstanceInstallState::Unknown, None),
+    }
+
+    let paths = launcher_core::GamePaths::with_runtime_root(game_root, runtime_root);
+    let version = &manifest.minecraft_version;
+    match manifest.loader.as_ref() {
+        None
+        | Some(LoaderRef {
+            kind: LoaderKind::Vanilla,
+            ..
+        }) => match launcher_core::version::local_version_installation_state(&paths, version) {
+            Ok(launcher_core::version::LocalVersionState::Ready) => {
+                (InstanceInstallState::Ready, Some(version.clone()))
+            }
+            Ok(launcher_core::version::LocalVersionState::Missing) => {
+                (InstanceInstallState::Missing, None)
+            }
+            Ok(launcher_core::version::LocalVersionState::Incomplete) => {
+                (InstanceInstallState::NeedsRepair, None)
+            }
+            Err(_) => (InstanceInstallState::Unknown, None),
+        },
+        Some(loader) => {
+            let loader_id = match launcher_core::loader::installed_loader_version_id(
+                &paths,
+                version,
+                loader.kind,
+                &loader.version,
+            ) {
+                Ok(Some(loader_id)) => loader_id,
+                Ok(None) => return (InstanceInstallState::Missing, None),
+                Err(_) => return (InstanceInstallState::Unknown, None),
+            };
+            match launcher_core::version::local_version_installation_state(&paths, version) {
+                Ok(launcher_core::version::LocalVersionState::Ready) => {}
+                Ok(
+                    launcher_core::version::LocalVersionState::Missing
+                    | launcher_core::version::LocalVersionState::Incomplete,
+                ) => return (InstanceInstallState::NeedsRepair, None),
+                Err(_) => return (InstanceInstallState::Unknown, None),
+            }
+            let loader_json = paths.version_json(&loader_id);
+            let loader_json_ready = std::fs::symlink_metadata(&loader_json).is_ok_and(|metadata| {
+                metadata.is_file() && !launcher_core::paths::is_link_or_reparse(&metadata)
+            });
+            if !loader_json_ready {
+                return (InstanceInstallState::NeedsRepair, None);
+            }
+            if !launcher_core::loader::installed_loader_complete(
+                &paths,
+                &loader_id,
+                loader.kind,
+                &loader.version,
+            ) {
+                return (InstanceInstallState::NeedsRepair, None);
+            }
+            (InstanceInstallState::Ready, Some(loader_id))
+        }
+    }
 }
 
 fn manifest_from_new_request(
@@ -2359,8 +2464,9 @@ fn unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CreateInstanceRequest, DEFAULT_SERVER_ADDRESS, InstanceManager, PACK_INSTALL_COMPLETE_FILE,
-        PACK_INSTALL_PENDING_FILE, PACK_INSTALL_STATE_DIR, STORE_VERSION, read_store,
+        CreateInstanceRequest, DEFAULT_SERVER_ADDRESS, InstanceInstallState, InstanceManager,
+        PACK_INSTALL_COMPLETE_FILE, PACK_INSTALL_PENDING_FILE, PACK_INSTALL_STATE_DIR,
+        STORE_VERSION, game_profile_state, read_store,
     };
     use launcher_core::transaction::FileTransaction;
     use launcher_core::{
@@ -2413,6 +2519,224 @@ mod tests {
             game_args: Vec::new(),
             isolation: IsolationMode::Modded,
         }
+    }
+
+    #[test]
+    fn lightweight_instance_state_detects_partial_and_loader_installs() {
+        let temporary = TemporaryDirectory::new("install-state");
+        let root = temporary.0.join("game");
+        fs::create_dir_all(&root).unwrap();
+        let paths = launcher_core::GamePaths::new(root.clone());
+        paths.ensure().unwrap();
+        let manifest = InstanceManifest::new("instance-1", "Test", "1.21.1", "");
+        let state_root = temporary.0.join("instances").join("instance-1");
+        fs::create_dir_all(&state_root).unwrap();
+        let state_for = |manifest: &InstanceManifest| {
+            game_profile_state(
+                "instance-1".into(),
+                state_root.clone(),
+                root.clone(),
+                root.clone(),
+                manifest,
+            )
+        };
+
+        fs::create_dir_all(paths.version_dir("1.21.1")).unwrap();
+        fs::write(paths.version_json("1.21.1"), b"{}").unwrap();
+        assert_eq!(state_for(&manifest).0, InstanceInstallState::NeedsRepair);
+        fs::write(paths.version_jar("1.21.1"), b"jar").unwrap();
+        assert_eq!(state_for(&manifest).0, InstanceInstallState::NeedsRepair);
+        fs::write(paths.version_json("1.21.1"), br#"{"id":"1.21.1"}"#).unwrap();
+        assert_eq!(state_for(&manifest).0, InstanceInstallState::Ready);
+        launcher_core::fail_game_install(&state_root, "instance-1").unwrap();
+        assert_eq!(state_for(&manifest).0, InstanceInstallState::Failed);
+        launcher_core::finish_game_install(&state_root, "instance-1").unwrap();
+
+        let base = InstanceManifest::new("instance-1", "Test", "1.21.1", "");
+        let mut loader_manifest = base.clone();
+        loader_manifest.loader = Some(LoaderRef {
+            kind: LoaderKind::Fabric,
+            version: "0.16.14".into(),
+        });
+        let loader_id = "fabric-loader-0.16.14-1.21.1";
+        fs::create_dir_all(paths.version_dir(loader_id)).unwrap();
+        fs::write(
+            paths.version_json(loader_id),
+            serde_json::to_vec(&serde_json::json!({
+                "id": loader_id,
+                "inheritsFrom": "1.21.1",
+                "libraries": [{"name": "net.fabricmc:fabric-loader:0.16.14"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(paths.version_jar(loader_id), b"loader").unwrap();
+        assert_eq!(
+            state_for(&loader_manifest).0,
+            InstanceInstallState::NeedsRepair
+        );
+        fs::write(
+            paths.version_dir(loader_id).join(".mossbridge-complete"),
+            b"Fabric\n0.16.14\n",
+        )
+        .unwrap();
+        let (state, installed) = state_for(&loader_manifest);
+        assert_eq!(state, InstanceInstallState::Ready);
+        assert_eq!(installed.as_deref(), Some(loader_id));
+    }
+
+    #[test]
+    fn corrupted_client_jar_does_not_affect_other_instance_scan() {
+        let temporary = TemporaryDirectory::new("corrupt-client-jar");
+        let install_root = temporary.install_root();
+        let mut manager = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
+        let mut request = request("Broken", "play.example.com:25566");
+        request.minecraft_version = Some("1.21.1".into());
+        request.isolation = IsolationMode::Full;
+        let broken = manager.create(&request).unwrap();
+        request.name = "Healthy".into();
+        let healthy = manager.create(&request).unwrap();
+
+        for (instance, jar) in [(&broken, b"x".as_slice()), (&healthy, b"jar!".as_slice())] {
+            let paths = launcher_core::GamePaths::with_runtime_root(
+                PathBuf::from(&instance.game_root),
+                PathBuf::from(&instance.runtime_root),
+            );
+            paths.ensure().unwrap();
+            fs::create_dir_all(paths.version_dir("1.21.1")).unwrap();
+            fs::write(
+                paths.version_json("1.21.1"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "1.21.1",
+                    "downloads": {"client": {"size": 4}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(paths.version_jar("1.21.1"), jar).unwrap();
+        }
+
+        let list = manager.list();
+        let state = |id: &str| {
+            list.instances
+                .iter()
+                .find(|instance| instance.id == id)
+                .unwrap()
+                .install_state
+                .clone()
+        };
+        assert_eq!(state(&broken.id), InstanceInstallState::NeedsRepair);
+        assert_eq!(state(&healthy.id), InstanceInstallState::Ready);
+    }
+
+    #[test]
+    fn shared_instances_keep_independent_install_state_across_restart_and_copy() {
+        let temporary = TemporaryDirectory::new("shared-install-state");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let paths = launcher_core::GamePaths::new(install_root.clone());
+        paths.ensure().unwrap();
+        fs::create_dir_all(paths.version_dir("1.21.1")).unwrap();
+        fs::write(
+            paths.version_json("1.21.1"),
+            serde_json::to_vec(&serde_json::json!({"id": "1.21.1"})).unwrap(),
+        )
+        .unwrap();
+        fs::write(paths.version_jar("1.21.1"), b"jar").unwrap();
+
+        let mut shared_request = request("Shared A", "play.example.com:25566");
+        shared_request.isolation = IsolationMode::Shared;
+        let shared_a = manager.create(&shared_request).unwrap();
+        shared_request.name = "Shared B".into();
+        let shared_b = manager.create(&shared_request).unwrap();
+        assert_eq!(shared_a.game_root, install_root.to_string_lossy());
+        assert_eq!(shared_b.game_root, install_root.to_string_lossy());
+        let state_of = |manager: &InstanceManager, id: &str| {
+            manager
+                .list()
+                .instances
+                .into_iter()
+                .find(|instance| instance.id == id)
+                .unwrap()
+                .install_state
+        };
+        assert_eq!(
+            state_of(&manager, &shared_a.id),
+            InstanceInstallState::Ready
+        );
+        let default_state = state_of(&manager, "default");
+
+        launcher_core::fail_game_install(&instance_dir(&manager, &shared_a.id), &shared_a.id)
+            .unwrap();
+        assert_eq!(
+            state_of(&manager, &shared_a.id),
+            InstanceInstallState::Failed
+        );
+        assert_eq!(
+            state_of(&manager, &shared_b.id),
+            InstanceInstallState::Ready
+        );
+        assert_eq!(state_of(&manager, "default"), default_state);
+
+        launcher_core::begin_game_install(&instance_dir(&manager, &shared_b.id), &shared_b.id)
+            .unwrap();
+        launcher_core::finish_game_install(&instance_dir(&manager, &shared_b.id), &shared_b.id)
+            .unwrap();
+        assert_eq!(
+            state_of(&manager, &shared_b.id),
+            InstanceInstallState::Ready
+        );
+        assert_eq!(
+            state_of(&manager, &shared_a.id),
+            InstanceInstallState::Failed
+        );
+
+        fs::write(
+            instance_dir(&manager, &shared_b.id)
+                .join(launcher_core::GAME_INSTALL_STATE_RELATIVE_PATH),
+            format!(
+                "mossbridge-game-install-v2\n{}\ninstalling\n0\n",
+                shared_b.id
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            state_of(&manager, &shared_b.id),
+            InstanceInstallState::Interrupted
+        );
+
+        let copied = manager.copy(&shared_a.id, "Shared A Copy").unwrap();
+        assert_eq!(
+            state_of(&manager, &shared_a.id),
+            InstanceInstallState::Failed
+        );
+        assert_eq!(state_of(&manager, &copied.id), InstanceInstallState::Ready);
+
+        drop(manager);
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        assert_eq!(
+            state_of(&manager, &shared_a.id),
+            InstanceInstallState::Failed
+        );
+        assert_eq!(
+            state_of(&manager, &shared_b.id),
+            InstanceInstallState::Interrupted
+        );
+        let renamed = manager.rename(&shared_b.id, "Shared B Renamed").unwrap();
+        assert_eq!(renamed.install_state, InstanceInstallState::Interrupted);
+        let shared_a_state_root = instance_dir(&manager, &shared_a.id);
+
+        manager
+            .remove(&shared_a.id, &shared_b.id)
+            .expect("delete shared A");
+        assert_eq!(
+            state_of(&manager, &shared_b.id),
+            InstanceInstallState::Interrupted
+        );
+        assert_eq!(state_of(&manager, "default"), default_state);
+        assert!(!shared_a_state_root.exists());
     }
 
     fn manifest_path(manager: &InstanceManager, id: &str) -> PathBuf {
@@ -3498,6 +3822,7 @@ mod tests {
             source.id.as_bytes(),
         )
         .unwrap();
+        launcher_core::fail_game_install(&source_root, &source.id).unwrap();
 
         let copied = manager.copy(&source.id, "复制实例").unwrap();
 
@@ -3519,6 +3844,11 @@ mod tests {
             !copied_root
                 .join(PACK_INSTALL_STATE_DIR)
                 .join(PACK_INSTALL_COMPLETE_FILE)
+                .exists()
+        );
+        assert!(
+            !copied_root
+                .join(launcher_core::GAME_INSTALL_STATE_RELATIVE_PATH)
                 .exists()
         );
         let manifest = read_instance_manifest(&copied_root).unwrap();

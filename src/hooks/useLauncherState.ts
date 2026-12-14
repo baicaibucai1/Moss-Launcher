@@ -231,7 +231,7 @@ export interface LauncherController {
   refreshServerSync: (addressOverride?: string) => Promise<void>;
   handleSync: () => Promise<void>;
   handleLaunch: () => Promise<void>;
-  handleInstallJava: () => Promise<boolean>;
+  handleInstallJava: (major?: number) => Promise<boolean>;
   handleMicrosoftSignIn: () => Promise<void>;
   handleMicrosoftSignOut: () => Promise<void>;
   handleSwitchInstance: (id: string) => Promise<boolean>;
@@ -278,7 +278,7 @@ export function useLauncherState(): LauncherController {
     null,
   );
   const [settings, setSettings] = useState<Settings>(loadSettings);
-  const [appVersion, setAppVersion] = useState("0.1.3");
+  const [appVersion, setAppVersion] = useState("0.1.4");
   const [updateInfo, setUpdateInfo] = useState<Update | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
@@ -1767,7 +1767,7 @@ export function useLauncherState(): LauncherController {
     tauriRuntime,
   ]);
 
-  const handleInstallJava = useCallback(async (): Promise<boolean> => {
+  const handleInstallJava = useCallback(async (major = 21): Promise<boolean> => {
     if (
       !tauriRuntime ||
       busy ||
@@ -1782,16 +1782,17 @@ export function useLauncherState(): LauncherController {
     setBusy("installingJava");
     setJavaInstallError(null);
     setJavaInstallProgress({
+      major,
       phase: "metadata",
-      message: "正在获取 Temurin Java 21 运行时信息",
+      message: `正在获取 Temurin Java ${major} 运行时信息`,
       downloadedBytes: null,
       totalBytes: null,
     });
     setError(null);
-    pushActivity("downloading", "正在安装 Temurin Java 21");
+    pushActivity("downloading", `正在安装 Temurin Java ${major}`);
 
     try {
-      const result = await installJava();
+      const result = await installJava(major);
       let refreshed: LauncherStatus | null = null;
       try {
         refreshed = await getLauncherStatus();
@@ -1799,28 +1800,27 @@ export function useLauncherState(): LauncherController {
         // The installed path is enough to unblock the launch button even if
         // the status refresh races with the filesystem.
       }
-      setStatus((current) => ({
-        ...(refreshed ?? current ?? {
-          launcherVersion: appVersion,
-          dataRoot: "",
-          installRoot: "",
-          instanceId: activeInstance?.id ?? "",
-          instanceName: activeInstance?.name ?? "",
-          instanceServer: activeInstance?.server ?? activeServerAddress,
-          instanceAutoJoin: activeInstance?.autoJoin ?? true,
-          javaPath: null,
-          javaVersion: null,
-          javaError: null,
-          javaRequiredMajor: 21,
-          javaInstallSupported: true,
-          gameVersion: activeInstance?.minecraftVersion ?? "1.21.1",
-          curseforgeKeyConfigured: false,
-        }),
-        javaPath: refreshed?.javaPath ?? result.path,
-        javaVersion: refreshed?.javaVersion ?? result.version,
-        javaError: null,
-      }));
+      setStatus((current) => {
+        if (refreshed) {
+          return refreshed;
+        }
+        if (
+          current?.javaRequiredMajor != null &&
+          current.javaRequiredMajor !== result.major
+        ) {
+          return current;
+        }
+        return current
+          ? {
+              ...current,
+              javaPath: result.path,
+              javaVersion: result.version,
+              javaError: null,
+            }
+          : current;
+      });
       setJavaInstallProgress({
+        major: result.major,
         phase: "complete",
         message: `Java ${result.version} 已安装并完成校验`,
         downloadedBytes: null,
@@ -1841,19 +1841,11 @@ export function useLauncherState(): LauncherController {
       return false;
     } finally {
       javaInstallActive.current = false;
+      setJavaInstallProgress(null);
       setPhase("idle");
       setBusy(null);
     }
-  }, [
-    activeInstance,
-    activeServerAddress,
-    appVersion,
-    busy,
-    instanceBusy,
-    phase,
-    pushActivity,
-    tauriRuntime,
-  ]);
+  }, [busy, instanceBusy, phase, pushActivity, tauriRuntime]);
 
   const handleMicrosoftSignIn = useCallback(async () => {
     if (!tauriRuntime || accountBusy || busy !== null || instanceBusy) {

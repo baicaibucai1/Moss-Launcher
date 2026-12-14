@@ -8,7 +8,7 @@ import { formatBytes } from "./format";
 export type TaskTone = "neutral" | "info" | "success" | "warning" | "danger";
 
 export const TASK_TITLES: Record<string, string> = {
-  "java-install": "安装 Java 21",
+  "java-install": "安装 Java",
   "server-sync": "更新客户端文件",
   "pack-install": "安装整合包",
   "pack-export": "导出整合包",
@@ -77,6 +77,16 @@ export function sortTasks(tasks: TaskSnapshot[]): TaskSnapshot[] {
 
 export function taskTitle(kind: string): string {
   return TASK_TITLES[kind] ?? kind;
+}
+
+export function taskDisplayTitle(
+  task: TaskSnapshot,
+  javaMajor?: number | null,
+): string {
+  if (task.kind === "java-install" && javaMajor != null) {
+    return `安装 Java ${javaMajor}`;
+  }
+  return taskTitle(task.kind);
 }
 
 export function taskStatusLabel(status: TaskStatus): string {

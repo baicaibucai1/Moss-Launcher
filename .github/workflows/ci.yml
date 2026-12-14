@@ -1,0 +1,655 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: "${{ !startsWith(github.ref, 'refs/tags/') }}"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Windows checks and unsigned build
+    runs-on: windows-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release_meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Validate versions and release tag ancestry
+        id: release_meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tauriConfig = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = $tauriConfig.version
+          $frontendVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          $workspaceVersion = [regex]::Match(
+            (Get-Content "Cargo.toml" -Raw),
+            '(?m)^version = "([^"]+)"'
+          ).Groups[1].Value
+          $tauriCargoVersion = [regex]::Match(
+            (Get-Content "src-tauri/Cargo.toml" -Raw),
+            '(?m)^version = "([^"]+)"'
+          ).Groups[1].Value
+
+          if ($frontendVersion -ne $version) {
+            throw "Version mismatch: package.json=$frontendVersion tauri.conf.json=$version"
+          }
+          if ($workspaceVersion -ne $version) {
+            throw "Version mismatch: workspace Cargo.toml=$workspaceVersion tauri.conf.json=$version"
+          }
+          if ($tauriCargoVersion -ne $version) {
+            throw "Version mismatch: src-tauri/Cargo.toml=$tauriCargoVersion tauri.conf.json=$version"
+          }
+          if ($tauriConfig.plugins.updater.requireSignedVersion -ne $true) {
+            throw "plugins.updater.requireSignedVersion must be true so the updater rejects unsigned or mismatched versions."
+          }
+          if ([string]::IsNullOrWhiteSpace([string]$tauriConfig.plugins.updater.pubkey)) {
+            throw "plugins.updater.pubkey must be configured."
+          }
+
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            if ($env:GITHUB_REF_NAME -ne "v$version") {
+              throw "Release tag $env:GITHUB_REF_NAME does not match published version v$version"
+            }
+
+            git fetch origin main
+            if ($LASTEXITCODE -ne 0) {
+              throw "Unable to fetch origin/main; refusing to evaluate the release tag."
+            }
+
+            $mainCommit = (& git rev-parse --verify FETCH_HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($mainCommit)) {
+              throw "Unable to resolve origin/main after fetching it."
+            }
+            $tagCommit = (& git rev-parse --verify HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
+              throw "Unable to resolve the tagged commit."
+            }
+
+            git merge-base --is-ancestor $tagCommit FETCH_HEAD
+            if ($LASTEXITCODE -ne 0) {
+              throw "Refusing release: tag $env:GITHUB_REF_NAME targets commit $tagCommit, which is not an ancestor of main ($mainCommit). Merge the release commit to main and tag the commit on main."
+            }
+            Write-Output "Release ancestry verified: $tagCommit is an ancestor of origin/main ($mainCommit)."
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.25.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.94.0"
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "."
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test Rust workspace
+        run: cargo test --workspace --locked
+
+      - name: Lint Rust workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Tauri build smoke test
+        run: pnpm tauri build --no-bundle
+
+      - name: Build release CLIs
+        run: cargo build --locked --release -p launcher-cli -p mossbridge-server
+
+      - name: Build unsigned Windows release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $configPath = Join-Path $env:RUNNER_TEMP "mossbridge-unsigned-tauri.conf.json"
+          $configJson = '{"bundle":{"createUpdaterArtifacts":false}}'
+          [IO.File]::WriteAllText($configPath, $configJson, [Text.UTF8Encoding]::new($false))
+          pnpm tauri build --no-sign --config $configPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unsigned Tauri bundle build failed."
+          }
+
+      - name: Stage unsigned Windows artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          MOSSBRIDGE_VERSION: ${{ steps.release_meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installerName = "Mossbridge_${env:MOSSBRIDGE_VERSION}_x64-setup.exe"
+          $installer = Join-Path $PWD "target/release/bundle/nsis/$installerName"
+          $launcherCli = Join-Path $PWD "target/release/launcher-cli.exe"
+          $serverCli = Join-Path $PWD "target/release/mossbridge-server.exe"
+          $artifactDirectory = Join-Path $PWD "unsigned-release-artifacts"
+          New-Item -ItemType Directory -Path $artifactDirectory -Force | Out-Null
+
+          foreach ($file in @($installer, $launcherCli, $serverCli)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Unsigned release artifact missing: $file"
+            }
+            Copy-Item -LiteralPath $file -Destination $artifactDirectory -Force
+          }
+
+          $marker = @"
+          UNSIGNED WINDOWS BUILD
+
+          This artifact has no updater signature and no latest.json.
+          A workflow_dispatch run without a tag uploads this artifact only.
+          It never creates or publishes a GitHub Release.
+          "@
+          $markerPath = Join-Path $artifactDirectory "UNSIGNED_BUILD.txt"
+          [IO.File]::WriteAllText($markerPath, $marker + "`n", [Text.UTF8Encoding]::new($false))
+          Get-ChildItem -LiteralPath $artifactDirectory -File | Select-Object Name, Length
+
+      - name: Upload unsigned Windows artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          path: unsigned-release-artifacts/**
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-ci-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          path: |
+            **/*.log
+            dist/**
+            target/release/*.exe
+            target/release/bundle/**
+            src-tauri/target/release/**
+
+  server-bridge:
+    name: Server bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: server-bridge
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          java-version: "21"
+          distribution: temurin
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+
+      - name: Build bridge
+        run: bash gradlew --no-daemon build
+
+  sign-release:
+    name: Sign and validate Windows release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - windows
+      - server-bridge
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+    permissions:
+      contents: read
+    env:
+      MOSSBRIDGE_VERSION: ${{ needs.windows.outputs.version }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    outputs:
+      version: ${{ needs.windows.outputs.version }}
+      installer_name: ${{ steps.stage.outputs.installer_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.25.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.12.0"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download unsigned Windows artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned-artifacts
+
+      - name: Stage release artifacts for signing
+        id: stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:MOSSBRIDGE_VERSION
+          $configVersion = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $packageVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          if ($configVersion -ne $version) {
+            throw "Version mismatch in signing job: tauri.conf.json=$configVersion expected=$version"
+          }
+          if ($packageVersion -ne $version) {
+            throw "Version mismatch in signing job: package.json=$packageVersion expected=$version"
+          }
+
+          $installerName = "Mossbridge_${version}_x64-setup.exe"
+          $sourceDirectory = Join-Path $PWD "unsigned-artifacts"
+          $sourceInstaller = Join-Path $sourceDirectory $installerName
+          $artifactDirectory = Join-Path $PWD "release-artifacts"
+          New-Item -ItemType Directory -Path $artifactDirectory -Force | Out-Null
+
+          $requiredSources = @(
+            $sourceInstaller,
+            (Join-Path $sourceDirectory "launcher-cli.exe"),
+            (Join-Path $sourceDirectory "mossbridge-server.exe")
+          )
+          foreach ($file in $requiredSources) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Unsigned release artifact missing: $file"
+            }
+            Copy-Item -LiteralPath $file -Destination $artifactDirectory -Force
+          }
+
+          foreach ($stale in @(
+            (Join-Path $artifactDirectory "$installerName.sig"),
+            (Join-Path $artifactDirectory "latest.json"),
+            (Join-Path $artifactDirectory "SHA256SUMS.txt")
+          )) {
+            Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+          }
+
+          "installer_name=$installerName" >> $env:GITHUB_OUTPUT
+          Get-ChildItem -LiteralPath $artifactDirectory -File | Select-Object Name, Length
+
+      - name: Sign installer with Tauri CLI
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY must be an environment secret in the protected release environment."
+          }
+
+          $version = $env:MOSSBRIDGE_VERSION
+          $installer = Join-Path $PWD "release-artifacts/Mossbridge_${version}_x64-setup.exe"
+          $signature = "$installer.sig"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Installer to sign is missing: $installer"
+          }
+          Remove-Item -LiteralPath $signature -Force -ErrorAction SilentlyContinue
+
+          pnpm tauri signer sign --app-version $version $installer
+          if ($LASTEXITCODE -ne 0) {
+            throw "tauri signer sign failed; refusing to publish."
+          }
+          if (-not (Test-Path -LiteralPath $signature -PathType Leaf)) {
+            throw "Tauri signature was not created: $signature"
+          }
+          if ((Get-Item -LiteralPath $signature).Length -eq 0) {
+            throw "Tauri signature is empty: $signature"
+          }
+
+      - name: Verify updater signature against configured public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:MOSSBRIDGE_VERSION
+          $installerName = "Mossbridge_${version}_x64-setup.exe"
+          $installer = Join-Path $PWD "release-artifacts/$installerName"
+          $signature = "$installer.sig"
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Installer for signature verification is missing: $installer"
+          }
+          if (-not (Test-Path -LiteralPath $signature -PathType Leaf)) {
+            throw "Signature for verification is missing: $signature"
+          }
+
+          $publicKeyEncoded = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).plugins.updater.pubkey
+          if ([string]::IsNullOrWhiteSpace($publicKeyEncoded)) {
+            throw "Updater public key is missing from src-tauri/tauri.conf.json."
+          }
+
+          $signatureText = (Get-Content -LiteralPath $signature -Raw).Trim()
+          try {
+            $signatureBytes = [Convert]::FromBase64String($signatureText)
+            $publicKeyBytes = [Convert]::FromBase64String($publicKeyEncoded.Trim())
+          } catch {
+            throw "Tauri updater signature or public key is not valid base64."
+          }
+
+          $decodedSignatureText = [Text.Encoding]::UTF8.GetString($signatureBytes)
+          if (-not $decodedSignatureText.Contains("`tfile:$installerName`tversion:$version")) {
+            throw "Updater signature trusted comment does not bind $installerName to version $version."
+          }
+
+          $verifyDirectory = Join-Path $env:RUNNER_TEMP "mossbridge-signature-verify"
+          New-Item -ItemType Directory -Path $verifyDirectory -Force | Out-Null
+          $decodedSignature = Join-Path $verifyDirectory "installer.minisig"
+          $decodedPublicKey = Join-Path $verifyDirectory "updater.pub"
+          [IO.File]::WriteAllBytes($decodedSignature, $signatureBytes)
+          [IO.File]::WriteAllBytes($decodedPublicKey, $publicKeyBytes)
+
+          $minisignVersion = "2.0.1"
+          $minisignZip = Join-Path $env:RUNNER_TEMP "minisign-${minisignVersion}-win64.zip"
+          $minisignRoot = Join-Path $env:RUNNER_TEMP "minisign-${minisignVersion}"
+          Invoke-WebRequest `
+            -Uri "https://github.com/jedisct1/minisign/releases/download/${minisignVersion}/minisign-${minisignVersion}-win64.zip" `
+            -OutFile $minisignZip
+          $expectedHash = "c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9"
+          $actualHash = (Get-FileHash -LiteralPath $minisignZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "minisign archive SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+          Expand-Archive -LiteralPath $minisignZip -DestinationPath $minisignRoot -Force
+          $minisign = Join-Path $minisignRoot "minisign-win64/x86_64/minisign.exe"
+          if (-not (Test-Path -LiteralPath $minisign -PathType Leaf)) {
+            throw "minisign verifier is missing after extraction: $minisign"
+          }
+
+          & $minisign -V -m $installer -x $decodedSignature -p $decodedPublicKey
+          if ($LASTEXITCODE -ne 0) {
+            throw "Updater signature does not verify for the installer with the configured public key."
+          }
+
+      - name: Generate latest.json and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          INSTALLER_NAME: ${{ steps.stage.outputs.installer_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:MOSSBRIDGE_VERSION
+          $tag = $env:RELEASE_TAG
+          $installerName = $env:INSTALLER_NAME
+          $artifactDirectory = Join-Path $PWD "release-artifacts"
+          $installer = Join-Path $artifactDirectory $installerName
+          $signature = "$installer.sig"
+          $latestPath = Join-Path $artifactDirectory "latest.json"
+
+          if ($tag -ne "v$version") {
+            throw "Release tag $tag does not match version v$version"
+          }
+          $configVersion = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $packageVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
+          if ($configVersion -ne $version -or $packageVersion -ne $version) {
+            throw "Release version mismatch: tauri.conf.json=$configVersion package.json=$packageVersion expected=$version"
+          }
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Installer is missing: $installer"
+          }
+          if (-not (Test-Path -LiteralPath $signature -PathType Leaf)) {
+            throw "Updater signature is missing: $signature"
+          }
+
+          $signatureText = (Get-Content -LiteralPath $signature -Raw).Trim()
+          if ([string]::IsNullOrWhiteSpace($signatureText)) {
+            throw "Updater signature file is empty: $signature"
+          }
+          $downloadUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$installerName"
+          $latest = [ordered]@{
+            version = $version
+            notes = "Mossbridge $version"
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signatureText
+                url = $downloadUrl
+              }
+            }
+          }
+          $latestJson = ($latest | ConvertTo-Json -Depth 8).Replace("`r`n", "`n")
+          [IO.File]::WriteAllText($latestPath, $latestJson + "`n", [Text.UTF8Encoding]::new($false))
+
+          $writtenLatest = Get-Content -LiteralPath $latestPath -Raw | ConvertFrom-Json
+          $platform = $writtenLatest.platforms.PSObject.Properties["windows-x86_64"]
+          if ($null -eq $platform) {
+            throw "latest.json is missing platforms.windows-x86_64"
+          }
+          if ([string]$writtenLatest.version -ne $version) {
+            throw "latest.json version $($writtenLatest.version) does not equal $version"
+          }
+          if ([string]$platform.Value.url -ne $downloadUrl) {
+            throw "latest.json windows-x86_64 URL $($platform.Value.url) does not equal $downloadUrl"
+          }
+          if ([string]$platform.Value.signature -ne $signatureText) {
+            throw "latest.json signature does not equal the contents of $installerName.sig"
+          }
+
+          $requiredNames = @(
+            $installerName,
+            "$installerName.sig",
+            "latest.json",
+            "launcher-cli.exe",
+            "mossbridge-server.exe"
+          )
+          foreach ($name in $requiredNames) {
+            if (-not (Test-Path -LiteralPath (Join-Path $artifactDirectory $name) -PathType Leaf)) {
+              throw "Required release artifact is missing: $name"
+            }
+          }
+
+          $manifestPath = Join-Path $artifactDirectory "SHA256SUMS.txt"
+          Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+          $presentNames = @(
+            Get-ChildItem -LiteralPath $artifactDirectory -File |
+              Where-Object Name -ne "SHA256SUMS.txt" |
+              Select-Object -ExpandProperty Name
+          )
+          $missingNames = @($requiredNames | Where-Object { $_ -notin $presentNames })
+          $unexpectedNames = @($presentNames | Where-Object { $_ -notin $requiredNames })
+          if ($missingNames.Count -gt 0) {
+            throw "SHA256SUMS input artifacts missing: $($missingNames -join ', ')"
+          }
+          if ($unexpectedNames.Count -gt 0) {
+            throw "Unexpected artifacts in release directory: $($unexpectedNames -join ', ')"
+          }
+
+          $manifestLines = foreach ($name in ($requiredNames | Sort-Object)) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $artifactDirectory $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          [IO.File]::WriteAllText(
+            $manifestPath,
+            ($manifestLines -join "`n") + "`n",
+            [Text.ASCIIEncoding]::new()
+          )
+          Get-Content -LiteralPath $latestPath
+          Get-Content -LiteralPath $manifestPath
+
+      - name: Upload signed Windows release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          path: release-artifacts/**
+
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - sign-release
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed Windows release artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-signed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-artifacts
+
+      - name: Validate release artifact set and checksums
+        shell: pwsh
+        env:
+          MOSSBRIDGE_VERSION: ${{ needs.sign-release.outputs.version }}
+          INSTALLER_NAME: ${{ needs.sign-release.outputs.installer_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:MOSSBRIDGE_VERSION
+          $installerName = $env:INSTALLER_NAME
+          $tag = $env:GITHUB_REF_NAME
+          $artifactDirectory = Join-Path $PWD "release-artifacts"
+          $requiredNames = @(
+            $installerName,
+            "$installerName.sig",
+            "latest.json",
+            "launcher-cli.exe",
+            "mossbridge-server.exe",
+            "SHA256SUMS.txt"
+          )
+          foreach ($name in $requiredNames) {
+            if (-not (Test-Path -LiteralPath (Join-Path $artifactDirectory $name) -PathType Leaf)) {
+              throw "Release asset is missing before publish: $name"
+            }
+          }
+          $presentNames = @(
+            Get-ChildItem -LiteralPath $artifactDirectory -File |
+              Select-Object -ExpandProperty Name
+          )
+          $unexpectedNames = @($presentNames | Where-Object { $_ -notin $requiredNames })
+          if ($unexpectedNames.Count -gt 0) {
+            throw "Unexpected release assets before publish: $($unexpectedNames -join ', ')"
+          }
+
+          $manifestPath = Join-Path $artifactDirectory "SHA256SUMS.txt"
+          $manifestNames = @()
+          foreach ($line in Get-Content -LiteralPath $manifestPath) {
+            if ([string]::IsNullOrWhiteSpace($line)) {
+              continue
+            }
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Invalid SHA256SUMS.txt line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $name = $Matches[2]
+            if ($name -eq "SHA256SUMS.txt") {
+              throw "SHA256SUMS.txt must not include itself."
+            }
+            if ($name -notin $requiredNames) {
+              throw "SHA256SUMS.txt references an unexpected file: $name"
+            }
+            $actualHash = (Get-FileHash -LiteralPath (Join-Path $artifactDirectory $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch for ${name}: expected $expectedHash, got $actualHash"
+            }
+            $manifestNames += $name
+          }
+          $manifestExpectedNames = @($requiredNames | Where-Object { $_ -ne "SHA256SUMS.txt" })
+          $missingManifestNames = @($manifestExpectedNames | Where-Object { $_ -notin $manifestNames })
+          if ($missingManifestNames.Count -gt 0) {
+            throw "SHA256SUMS.txt does not cover: $($missingManifestNames -join ', ')"
+          }
+          $duplicateManifestNames = @(
+            $manifestNames |
+              Group-Object |
+              Where-Object Count -gt 1 |
+              Select-Object -ExpandProperty Name
+          )
+          if ($duplicateManifestNames.Count -gt 0) {
+            throw "SHA256SUMS.txt contains duplicate entries: $($duplicateManifestNames -join ', ')"
+          }
+          $sortedManifestNames = @($manifestNames | Sort-Object)
+          if (($manifestNames -join "`n") -ne ($sortedManifestNames -join "`n")) {
+            throw "SHA256SUMS.txt entries must be sorted by file name."
+          }
+
+          $latest = Get-Content -LiteralPath (Join-Path $artifactDirectory "latest.json") -Raw | ConvertFrom-Json
+          $signatureText = (Get-Content -LiteralPath (Join-Path $artifactDirectory "$installerName.sig") -Raw).Trim()
+          $platform = $latest.platforms.PSObject.Properties["windows-x86_64"]
+          $expectedUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$installerName"
+          if ($null -eq $platform) {
+            throw "latest.json is missing platforms.windows-x86_64"
+          }
+          if ([string]$latest.version -ne $version) {
+            throw "latest.json version $($latest.version) does not equal $version"
+          }
+          if ([string]$platform.Value.url -ne $expectedUrl) {
+            throw "latest.json URL $($platform.Value.url) does not equal $expectedUrl"
+          }
+          if ([string]$platform.Value.signature -ne $signatureText) {
+            throw "latest.json signature does not equal $installerName.sig"
+          }
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Mossbridge ${{ needs.sign-release.outputs.version }}
+          files: |
+            release-artifacts/${{ needs.sign-release.outputs.installer_name }}
+            release-artifacts/${{ needs.sign-release.outputs.installer_name }}.sig
+            release-artifacts/latest.json
+            release-artifacts/launcher-cli.exe
+            release-artifacts/mossbridge-server.exe
+            release-artifacts/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          make_latest: true

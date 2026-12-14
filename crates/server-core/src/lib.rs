@@ -3,3 +3,4 @@
 
 pub mod admission;
 pub mod discovery;
+pub mod invitations;

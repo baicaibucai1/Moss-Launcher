@@ -15,6 +15,8 @@ Mossbridge 是一个 Minecraft Java 版桌面启动器。常规启动器能力�
 
 服务器功能必须复用通用启动器的实例、下载、安装、完整性和任务基础设施，不能把桌面端收缩成“只能运行某个私服的发行器”，也不能让服务器专用逻辑污染通用启动路径。
 
+[朋友联机与中继成本](friends-p2p.md) 是独立的设计讨论稿，记录 P2P 直连、可选中继和国内网络验证方案。技术选型与部署方式尚未确定。
+
 ## 2. 仓库结构与职责
 
 ```text
@@ -23,6 +25,7 @@ Mossbridge 是一个 Minecraft Java 版桌面启动器。常规启动器能力�
 ├─ src-tauri/                    Tauri 2 应用、命令、窗口、托盘和桌面集成
 ├─ crates/
 │  ├─ launcher-core/             与 Tauri 解耦的客户端核心
+│  ├─ server-core/               独立服务端领域逻辑，负责 V2 描述与准入判定
 │  └─ mossbridge-protocol/       客户端、服务端和 Tauri 共享的数据结构与校验
 ├─ tools/
 │  ├─ launcher-cli/              客户端调试/自动化 CLI
@@ -399,6 +402,8 @@ manifest 损坏时会尝试保留为 `.mossbridge/instance.json.corrupt-*` 并�
 实例目录被外部改名后，管理器会读取改名目录内经过校验的 manifest ID，并在唯一匹配时更新索引目录项；不会把任意未索引目录当成实例接管。索引损坏时的恢复只使用直接子目录、合法 manifest 和非 reparse point 路径。
 
 ## 11. 账户、服务器接入和 CLI
+
+[V2 服务协作协议与实现边界](protocol/README.md) 单列维护。当前可用 `mossbridge-server serve --server-id <uuid>` 和 `launcher-cli server discover <origin>` 做公开发现。准入函数只处理已验证的事实，发布计划只读取本地快照。以下私服账户与同步仍使用 V1。V2 会话、私有分发、游戏端强制校验与诊断上传尚未接入。
 
 - 微软账户：设备码登录、Xbox Live/XSTS、Minecraft Services；令牌保存在 Windows keyring。
 - 私服账户：`offline`、`managed`、`mixed` 模式；稳定账户 UUID、设备令牌、换绑码、PNG 皮肤；`managed` 模式要求 CLI 访问密钥。

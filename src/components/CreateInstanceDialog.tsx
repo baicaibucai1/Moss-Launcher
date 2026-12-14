@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   getLoaderVersions,
+  getJavaMatch,
   getMinecraftVersionJavaMajor,
   getMinecraftVersionCatalog,
   type CreateInstanceRequest,
+  type JavaMatchStatus,
   type LoaderKind,
   type LoaderVersionEntry,
   type MinecraftVersionCatalog,
@@ -77,6 +79,7 @@ export function CreateInstanceDialog({
     clearInstanceError,
     handleCreateGameInstance,
     handleInstallPackInstance,
+    handleInstallJava,
     activeTask,
     cancelActiveTask,
   } = controller;
@@ -90,7 +93,7 @@ export function CreateInstanceDialog({
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [versionFilter, setVersionFilter] = useState("");
-  const [showSnapshots, setShowSnapshots] = useState(false);
+  const [versionCategory, setVersionCategory] = useState<"release" | "preview" | "all">("release");
   const [minecraftVersion, setMinecraftVersion] = useState("");
   const [loaderKind, setLoaderKind] = useState<LoaderKind>("vanilla");
   const [loaderVersions, setLoaderVersions] = useState<LoaderVersionEntry[]>([]);
@@ -99,6 +102,11 @@ export function CreateInstanceDialog({
   const [loaderVersion, setLoaderVersion] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
   const [javaMajor, setJavaMajor] = useState<number | null>(null);
+  const [javaMajorFor, setJavaMajorFor] = useState<string | null>(null);
+  const [javaCheck, setJavaCheck] = useState<JavaMatchStatus | null>(null);
+  const [javaCheckBusy, setJavaCheckBusy] = useState(false);
+  const [javaCheckError, setJavaCheckError] = useState<string | null>(null);
+  const [javaProbeRevision, setJavaProbeRevision] = useState(0);
 
   const locked = instanceBusy;
   const packSource = usePackSource({
@@ -132,6 +140,7 @@ export function CreateInstanceDialog({
           return current;
         }
         return (
+          next.versions.find((version) => version.id === next.latestRelease)?.id ??
           next.versions.find(
             (version) => version.versionType === "release" && version.installed,
           )?.id ??
@@ -216,13 +225,16 @@ export function CreateInstanceDialog({
   useEffect(() => {
     if (!open || !tauriRuntime || !minecraftVersion) {
       setJavaMajor(null);
+      setJavaMajorFor(null);
       return;
     }
     let cancelled = false;
+    setJavaMajorFor(minecraftVersion);
+    setJavaMajor(null);
     const selected = catalog?.versions.find(
       (version) => version.id === minecraftVersion,
     );
-    if (selected?.javaMajor) {
+    if (selected?.javaMajor != null) {
       setJavaMajor(selected.javaMajor);
       return;
     }
@@ -242,27 +254,68 @@ export function CreateInstanceDialog({
     };
   }, [catalog, minecraftVersion, open, tauriRuntime]);
 
+  useEffect(() => {
+    if (!open || !tauriRuntime || javaMajor == null) {
+      setJavaCheck(null);
+      setJavaCheckError(null);
+      setJavaCheckBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setJavaCheckBusy(true);
+    setJavaCheck(null);
+    setJavaCheckError(null);
+    getJavaMatch(javaMajor)
+      .then((match) => {
+        if (!cancelled) {
+          setJavaCheck(match);
+        }
+      })
+      .catch((reason) => {
+        if (!cancelled) {
+          setJavaCheckError(errorMessage(reason));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setJavaCheckBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [javaMajor, javaProbeRevision, open, tauriRuntime]);
+
   const visibleVersions = useMemo(() => {
     const filter = versionFilter.trim().toLowerCase();
     return (catalog?.versions ?? [])
       .filter(
         (version) =>
-          version.versionType === "release" ||
-          (showSnapshots && version.versionType === "snapshot"),
+          versionCategory === "all" ||
+          (versionCategory === "release" && version.versionType === "release") ||
+          (versionCategory === "preview" && version.versionType !== "release"),
       )
       .filter(
         (version) => !filter || version.id.toLowerCase().includes(filter),
       )
       .slice(0, 240);
-  }, [catalog, showSnapshots, versionFilter]);
+  }, [catalog, versionCategory, versionFilter]);
 
-  const needsJava =
-    loaderKind === "forge" || loaderKind === "neoForge";
-  const javaReady = Boolean(status?.javaPath);
+  const javaRequirementKnown =
+    Boolean(minecraftVersion) &&
+    javaMajorFor === minecraftVersion &&
+    javaMajor != null;
+  const currentJavaCheck =
+    javaRequirementKnown && javaCheck?.requiredMajor === javaMajor
+      ? javaCheck
+      : null;
+  const javaReady = Boolean(currentJavaCheck?.found);
   const packInstallable =
     Boolean(selectedPack) &&
     (selectedPack?.inspection.installSupported ?? false);
   const sourceError = localError ?? packSource.error ?? instanceError;
+  const recommendedLoader = loaderVersions.find((version) => version.recommended && version.stable)
+    ?? loaderVersions.find((version) => version.stable);
 
   const close = () => {
     if (!locked) {
@@ -271,8 +324,8 @@ export function CreateInstanceDialog({
   };
 
   const submitDownload = async () => {
-    if (!name.trim() || !minecraftVersion) {
-      setLocalError("请填写实例名称并选择 Minecraft 版本");
+    if (!minecraftVersion) {
+      setLocalError("请选择 Minecraft 版本");
       return;
     }
     if (loaderKind !== "vanilla" && !loaderVersion) {
@@ -280,7 +333,7 @@ export function CreateInstanceDialog({
       return;
     }
     const request: CreateInstanceRequest = {
-      name: name.trim(),
+      name: name.trim() || `${minecraftVersion}${loaderKind === "vanilla" ? "" : ` ${LOADER_LABELS[loaderKind]}`}`,
       server: effectiveServer,
       autoJoin: effectiveAutoJoin,
       minecraftVersion,
@@ -339,7 +392,8 @@ export function CreateInstanceDialog({
     !locked &&
     tauriRuntime &&
     (source === "download"
-      ? Boolean(name.trim() && minecraftVersion) &&
+      ? Boolean(minecraftVersion) &&
+        (loaderKind === "vanilla" || loaderBusy || (!loaderError && loaderVersions.length > 0)) &&
         (loaderKind === "vanilla" || Boolean(loaderVersion))
       : Boolean(selectedPack) && Boolean(name.trim()) && packInstallable);
 
@@ -417,12 +471,12 @@ export function CreateInstanceDialog({
       {source === "download" ? (
         <div className="form-stack">
           <div className="form-grid">
-            <Field label="实例名称" hint="最多 40 个字符">
+          <Field label="实例名称" hint="留空时自动命名，最多 40 个字符">
               <input
                 type="text"
                 value={name}
                 maxLength={40}
-                placeholder="例如：原版生存"
+                placeholder={minecraftVersion ? `${minecraftVersion}${loaderKind === "vanilla" ? "" : ` ${LOADER_LABELS[loaderKind]}`}` : "例如：1.21.1 生存"}
                 autoComplete="off"
                 disabled={locked}
                 onChange={(event) => setName(event.target.value)}
@@ -439,10 +493,7 @@ export function CreateInstanceDialog({
                 placeholder="play.example.com:25565"
                 autoComplete="off"
                 disabled={locked}
-                onChange={(event) => {
-                  setServer(event.target.value);
-                  setAutoJoin(Boolean(event.target.value.trim()));
-                }}
+                onChange={(event) => setServer(event.target.value)}
               />
             </Field>
           </div>
@@ -507,15 +558,12 @@ export function CreateInstanceDialog({
                 disabled={locked}
                 onChange={(event) => setVersionFilter(event.target.value)}
               />
-              <label className="checkbox">
-                <input
-                  type="checkbox"
-                  checked={showSnapshots}
-                  disabled={locked}
-                  onChange={(event) => setShowSnapshots(event.target.checked)}
-                />
-                <span>显示快照</span>
-              </label>
+              <select aria-label="版本类别" value={versionCategory} disabled={locked}
+                onChange={(event) => setVersionCategory(event.target.value as typeof versionCategory)}>
+                <option value="release">正式版</option>
+                <option value="preview">快照与 Beta / Alpha</option>
+                <option value="all">全部</option>
+              </select>
             </div>
             {catalogError ? (
               <Notice tone="danger" title="版本清单读取失败">
@@ -541,6 +589,8 @@ export function CreateInstanceDialog({
                         : version.versionType === "snapshot"
                           ? "快照"
                           : version.versionType}
+                      {version.id === catalog?.latestRelease ? " · 最新稳定" : ""}
+                      {version.javaMajor ? ` · Java ${version.javaMajor}` : ""}
                       {version.releaseTime
                         ? ` · ${version.releaseTime.slice(0, 10)}`
                         : ""}
@@ -612,16 +662,54 @@ export function CreateInstanceDialog({
               {loaderError}
             </Notice>
           ) : null}
-          {needsJava && !javaReady ? (
-            <Notice tone="warning" title="需要 Java 21">
-              {LOADER_LABELS[loaderKind]} 安装器需要可用的 Java 21。请先在首页或设置中安装 Java；
-              原版与 Fabric/Quilt 客户端文件仍可先下载，但加载器安装会失败。
-            </Notice>
+          {minecraftVersion ? (
+            !javaRequirementKnown ? (
+              <Notice tone="warning" title="Java 要求未确认">
+                无法读取 Minecraft {minecraftVersion} 的 Java 要求。请稍后重试，或在设置中手动配置兼容的 Java。
+              </Notice>
+            ) : javaCheckBusy ? (
+              <Notice tone="info" title={`正在检查 Java ${javaMajor}`}>
+                正在确认本机是否已有与目标版本匹配的 Java 运行时。
+              </Notice>
+            ) : javaCheckError ? (
+              <Notice tone="warning" title={`Java ${javaMajor} 检测失败`}>
+                {javaCheckError}。仍可手动配置 Java 路径后重试。
+              </Notice>
+            ) : javaReady ? (
+              <Notice tone="success" title={`已匹配 Java ${javaMajor}`}>
+                {currentJavaCheck?.version
+                  ? `本机 Java ${currentJavaCheck.version} 与目标版本匹配。`
+                  : "本机已有与目标版本匹配的 Java。"}
+                {currentJavaCheck?.path ? (
+                  <span className="notice-detail">{currentJavaCheck.path}</span>
+                ) : null}
+              </Notice>
+            ) : (
+              <Notice tone="warning" title={`需要 Java ${javaMajor}`}>
+                本机没有找到目标版本要求的主版本 Java。Minecraft 不会自动假定其他主版本兼容。
+              </Notice>
+            )
           ) : null}
-          {javaMajor ? (
-            <p className="muted-note">
-              Minecraft {minecraftVersion} 的版本清单声明需要 Java {javaMajor}。
-            </p>
+          {javaMajor != null &&
+          javaRequirementKnown &&
+          !javaReady &&
+          !javaCheckBusy &&
+          !javaCheckError &&
+          status?.javaInstallSupported ? (
+            <button
+              type="button"
+              className="button button-secondary"
+              disabled={locked}
+              onClick={() => {
+                void (async () => {
+                  if (await handleInstallJava(javaMajor)) {
+                    setJavaProbeRevision((current) => current + 1);
+                  }
+                })();
+              }}
+            >
+              下载便携 Java {javaMajor}
+            </button>
           ) : null}
         </div>
       ) : null}
@@ -839,10 +927,7 @@ function PackDestinationFields({
             maxLength={255}
             placeholder={embeddedServer ?? "play.example.com:25565"}
             disabled={locked}
-            onChange={(event) => {
-              setServer(event.target.value);
-              setAutoJoin(Boolean(event.target.value.trim()));
-            }}
+              onChange={(event) => setServer(event.target.value)}
           />
         </Field>
       </div>

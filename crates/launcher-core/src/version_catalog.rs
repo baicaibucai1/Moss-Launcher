@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -358,15 +358,13 @@ pub fn installed_version_ids(versions_dir: &Path) -> Result<BTreeSet<String>> {
     let entries = fs::read_dir(versions_dir)
         .with_context(|| format!("read versions directory {}", versions_dir.display()))?;
     for entry in entries {
-        let entry = entry.with_context(|| format!("read entry in {}", versions_dir.display()))?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let entry_metadata = match fs::symlink_metadata(entry.path()) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("inspect installed version {}", entry.path().display())
-                });
-            }
+            Err(_) => continue,
         };
         if !entry_metadata.is_dir() || crate::paths::is_link_or_reparse(&entry_metadata) {
             continue;
@@ -377,16 +375,11 @@ pub fn installed_version_ids(versions_dir: &Path) -> Result<BTreeSet<String>> {
         if validate_version_id(&id).is_err() {
             continue;
         }
-        let version_json = entry.path().join(format!("{id}.json"));
-        match fs::symlink_metadata(&version_json) {
-            Ok(metadata) if metadata.is_file() && !crate::paths::is_link_or_reparse(&metadata) => {
-                installed.insert(id);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspect {}", version_json.display()));
-            }
+        if matches!(
+            crate::version::local_version_installation_state_in(versions_dir, &id),
+            Ok(crate::version::LocalVersionState::Ready)
+        ) {
+            installed.insert(id);
         }
     }
     Ok(installed)
@@ -427,6 +420,10 @@ pub fn read_java_major(version_json_path: &Path) -> Result<Option<u32>> {
         .with_context(|| format!("open {}", version_json_path.display()))?;
     let value: Value = serde_json::from_reader(BufReader::new(file))
         .with_context(|| format!("parse {}", version_json_path.display()))?;
+    java_major_from_value(&value, version_json_path)
+}
+
+fn java_major_from_value(value: &Value, version_json_path: &Path) -> Result<Option<u32>> {
     let Some(major) = value
         .get("javaVersion")
         .and_then(|java| java.get("majorVersion"))
@@ -448,13 +445,52 @@ pub fn read_java_major(version_json_path: &Path) -> Result<Option<u32>> {
     Ok(Some(major))
 }
 
+/// Read a Java requirement from a local version JSON, following
+/// `inheritsFrom` without creating directories or downloading anything.
+pub fn read_java_major_with_inherits(versions_dir: &Path, version_id: &str) -> Result<Option<u32>> {
+    let mut current = version_id.to_owned();
+    let mut visited = HashSet::new();
+    for _ in 0..=8 {
+        validate_version_id(&current)?;
+        if !visited.insert(current.clone()) {
+            bail!("version inheritance cycle while reading Java requirement");
+        }
+        let relative = format!("{current}/{current}.json");
+        let path = crate::paths::safe_destination_for_inspection(versions_dir, &relative)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", path.display()));
+            }
+        };
+        if crate::paths::is_link_or_reparse(&metadata) || !metadata.is_file() {
+            bail!("version JSON is not a regular file: {}", path.display());
+        }
+        let value: Value = serde_json::from_reader(BufReader::new(
+            File::open(&path).with_context(|| format!("open {}", path.display()))?,
+        ))
+        .with_context(|| format!("parse {}", path.display()))?;
+        if let Some(major) = java_major_from_value(&value, &path)? {
+            return Ok(Some(major));
+        }
+        let Some(parent) = value
+            .get("inheritsFrom")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+        else {
+            return Ok(None);
+        };
+        current = parent.to_owned();
+    }
+    bail!("version inheritance chain is too deep while reading Java requirement")
+}
+
 /// Read the Java major version from an installed version's
 /// `<versions_dir>/<id>/<id>.json` file.
 pub fn read_installed_java_major(versions_dir: &Path, version_id: &str) -> Result<Option<u32>> {
-    validate_version_id(version_id)?;
-    let relative = format!("{version_id}/{version_id}.json");
-    let version_json = crate::paths::safe_destination_for_inspection(versions_dir, &relative)?;
-    read_java_major(&version_json)
+    read_java_major_with_inherits(versions_dir, version_id)
 }
 
 /// Reject values that cannot safely be used as a version directory component.
@@ -748,8 +784,8 @@ mod tests {
     use super::{
         VERSION_CATALOG_SCHEMA_VERSION, VERSION_MANIFEST_VERSION, VersionCatalog, VersionType,
         load_catalog_with, mark_installed, parse_manifest_json, read_cached_catalog,
-        read_cached_catalog_in, read_installed_java_major, read_java_major, write_cache,
-        write_cache_in,
+        read_cached_catalog_in, read_installed_java_major, read_java_major,
+        read_java_major_with_inherits, write_cache, write_cache_in,
     };
     use anyhow::anyhow;
     use serde_json::json;
@@ -949,11 +985,13 @@ mod tests {
     }
 
     #[test]
-    fn marks_only_versions_with_matching_metadata() {
+    fn marks_only_versions_with_a_client_jar_and_metadata() {
         let temp = TemporaryDirectory::new("installed");
         let versions = temp.path().join("versions");
         fs::create_dir_all(versions.join("1.21.1")).expect("create installed version");
-        fs::write(versions.join("1.21.1/1.21.1.json"), b"{}").expect("write version JSON");
+        fs::write(versions.join("1.21.1/1.21.1.json"), br#"{"id":"1.21.1"}"#)
+            .expect("write version JSON");
+        fs::write(versions.join("1.21.1/1.21.1.jar"), b"jar").expect("write client jar");
         fs::create_dir_all(versions.join("1.21.1-rc1")).expect("create incomplete version");
         let mut catalog = fixture_catalog();
 
@@ -988,5 +1026,41 @@ mod tests {
             Some(21)
         );
         assert!(read_installed_java_major(&versions, "../escape").is_err());
+    }
+
+    #[test]
+    fn java_major_follows_local_inherits_from_without_writing() {
+        let temp = TemporaryDirectory::new("java-inherits");
+        let versions = temp.path().join("versions");
+        fs::create_dir_all(versions.join("1.21.1")).expect("create base version");
+        fs::create_dir_all(versions.join("neoforge-21.1.268")).expect("create loader version");
+        fs::write(
+            versions.join("1.21.1/1.21.1.json"),
+            serde_json::to_vec(&json!({"javaVersion": {"majorVersion": 21}}))
+                .expect("serialize base JSON"),
+        )
+        .expect("write base JSON");
+        fs::write(
+            versions.join("neoforge-21.1.268/neoforge-21.1.268.json"),
+            serde_json::to_vec(&json!({"inheritsFrom": "1.21.1"})).expect("serialize loader JSON"),
+        )
+        .expect("write loader JSON");
+        let mut tree_before = fs::read_dir(&versions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        tree_before.sort();
+
+        assert_eq!(
+            read_java_major_with_inherits(&versions, "neoforge-21.1.268")
+                .expect("read inherited Java"),
+            Some(21)
+        );
+        let mut tree_after = fs::read_dir(&versions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        tree_after.sort();
+        assert_eq!(tree_after, tree_before);
     }
 }

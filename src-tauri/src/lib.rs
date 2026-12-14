@@ -530,6 +530,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_launcher_status,
             commands::get_system_memory,
+            commands::get_java_match,
             commands::list_tasks,
             commands::get_task,
             commands::cancel_task,

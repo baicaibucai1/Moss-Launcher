@@ -1,0 +1,34 @@
+{
+  "displayName": "星野生存",
+  "icon": {
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "mime": "image/png",
+    "size": 1024,
+    "width": 64,
+    "height": 64
+  },
+  "cover": {
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "mime": "image/jpeg",
+    "size": 4096,
+    "width": 1600,
+    "height": 900
+  },
+  "announcements": [
+    {
+      "id": "season-1",
+      "revision": 2,
+      "title": "周五开服",
+      "body": "可提前下载客户端。\n请先备份本地配置。",
+      "publishedAt": 1797206400,
+      "expiresAt": 1797811200
+    },
+    {
+      "id": "maintenance_2",
+      "revision": 1,
+      "title": "维护说明",
+      "body": "维护期间不签发新的入服票据。",
+      "publishedAt": 1797200000
+    }
+  ]
+}

@@ -82,7 +82,7 @@ where
     cancel.check()?;
     match loader.kind {
         LoaderKind::NeoForge => {
-            let java = java.context("安装 NeoForge 需要可用的 Java 21")?;
+            let java = java.context("安装 NeoForge 需要兼容的 Java 运行时")?;
             install_neoforge_controlled(
                 client,
                 paths,
@@ -94,7 +94,7 @@ where
             )
         }
         LoaderKind::Forge => {
-            let java = java.context("安装 Forge 需要可用的 Java 21")?;
+            let java = java.context("安装 Forge 需要兼容的 Java 运行时")?;
             install_forge_controlled(
                 client,
                 paths,
@@ -326,7 +326,7 @@ where
     cancel.check()?;
 
     if let Some(existing) =
-        find_installed_loader_version(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
+        installed_loader_version_id(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
         && complete_marker_matches(
             &paths.version_dir(&existing),
             LoaderKind::Forge,
@@ -381,18 +381,14 @@ where
         cancel,
     )?;
 
-    let loader_id = find_installed_loader_version(
-        paths,
-        minecraft_version,
-        LoaderKind::Forge,
-        &loader_version,
-    )?
-    .with_context(|| {
-        format!(
-            "Forge 安装器未生成可识别的版本清单。日志：{}",
-            log_path.display()
-        )
-    })?;
+    let loader_id =
+        installed_loader_version_id(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
+            .with_context(|| {
+                format!(
+                    "Forge 安装器未生成可识别的版本清单。日志：{}",
+                    log_path.display()
+                )
+            })?;
     progress(LoaderInstallProgress {
         stage: "preparing",
         message: "Forge 已安装，正在校验加载器运行库".to_string(),
@@ -611,7 +607,7 @@ where
     Ok(())
 }
 
-fn find_installed_loader_version(
+pub fn installed_loader_version_id(
     paths: &GamePaths,
     minecraft_version: &str,
     kind: LoaderKind,
@@ -624,17 +620,22 @@ fn find_installed_loader_version(
     };
     let mut matches = Vec::new();
     for entry in versions.take(512) {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();
         let json_path = entry.path().join(format!("{id}.json"));
-        let profile = match serde_json::from_reader::<_, Value>(
-            File::open(&json_path).with_context(|| format!("打开 {} 失败", json_path.display()))?,
-        ) {
-            Ok(profile) => profile,
-            Err(_) => continue,
+        let Ok(file) = File::open(&json_path) else {
+            continue;
+        };
+        let Ok(profile) = serde_json::from_reader::<_, Value>(file) else {
+            continue;
         };
         if profile.get("inheritsFrom").and_then(Value::as_str) != Some(minecraft_version) {
             continue;
@@ -653,6 +654,15 @@ fn find_installed_loader_version(
             matches.join(", ")
         ),
     }
+}
+
+pub fn installed_loader_complete(
+    paths: &GamePaths,
+    version_id: &str,
+    kind: LoaderKind,
+    loader_version: &str,
+) -> bool {
+    complete_marker_matches(&paths.version_dir(version_id), kind, loader_version)
 }
 
 fn version_profile_matches(
@@ -994,10 +1004,11 @@ fn unix_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_marker_matches, forge_version_candidates, version_profile_matches,
-        write_complete_marker,
+        complete_marker_matches, forge_version_candidates, installed_loader_version_id,
+        version_profile_matches, write_complete_marker,
     };
     use crate::LoaderKind;
+    use crate::paths::GamePaths;
     use serde_json::json;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1098,6 +1109,41 @@ mod tests {
             "52.1.20"
         ));
         fs::remove_dir_all(directory).expect("remove marker directory");
+    }
+
+    #[test]
+    fn one_corrupt_version_directory_does_not_abort_loader_scan() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-loader-scan-{}-{unique}",
+            std::process::id()
+        ));
+        let paths = GamePaths::new(root.clone());
+        paths.ensure().expect("create game paths");
+        let good = "fabric-loader-0.16.14-1.21.1";
+        fs::create_dir_all(paths.version_dir(good)).expect("create loader directory");
+        fs::write(
+            paths.version_json(good),
+            serde_json::to_vec(&json!({
+                "inheritsFrom": "1.21.1",
+                "libraries": [{"name": "net.fabricmc:fabric-loader:0.16.14"}]
+            }))
+            .unwrap(),
+        )
+        .expect("write loader profile");
+        fs::create_dir_all(paths.version_dir("broken")).expect("create corrupt directory");
+        fs::write(paths.version_json("broken"), b"{not valid json").expect("write corrupt profile");
+
+        assert_eq!(
+            installed_loader_version_id(&paths, "1.21.1", LoaderKind::Fabric, "0.16.14")
+                .expect("scan valid profile"),
+            Some(good.to_string())
+        );
+
+        fs::remove_dir_all(root).expect("remove temporary root");
     }
 
     #[test]

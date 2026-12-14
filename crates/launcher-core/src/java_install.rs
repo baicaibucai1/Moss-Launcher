@@ -2,7 +2,9 @@ use crate::download::{
     self, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
 };
 use crate::http;
-use crate::java::{JavaRuntime, inspect_java};
+use crate::java::{
+    JavaRuntime, find_managed_java, inspect_java, managed_runtime_home, managed_runtime_root,
+};
 use crate::task::{CancelToken, TaskCancelled, TaskErrorCode};
 use anyhow::{Context, Result, bail};
 use mossbridge_protocol::validate_relative_path;
@@ -63,14 +65,11 @@ where
     }
     cancel.check()?;
 
-    let runtime_root = install_root.join("runtime");
+    let runtime_root = managed_runtime_root(install_root);
     crate::paths::safe_absolute_directory(&runtime_root)
         .with_context(|| format!("create Java runtime directory {}", runtime_root.display()))?;
-    let destination = runtime_root.join(format!("temurin-{major}"));
-    let destination_java = destination.join("bin").join(java_executable());
-    if let Ok(runtime) = inspect_java(&destination_java)
-        && runtime.major >= major
-    {
+    let destination = managed_runtime_home(install_root, major);
+    if let Some(runtime) = find_managed_java(install_root, Some(major)) {
         return Ok(runtime);
     }
 
@@ -139,15 +138,7 @@ where
         let java_home = unique_java_home(&staging, major)?;
         cancel.check()?;
         replace_runtime(&java_home, &destination, major)?;
-        let runtime = inspect_java(&destination.join("bin").join(java_executable()))
-            .context("verify installed Java runtime")?;
-        if runtime.major < major {
-            bail!(
-                "installed Java runtime is too old: Java {} (need {major}+)",
-                runtime.major
-            );
-        }
-        Ok(runtime)
+        find_managed_java(install_root, Some(major)).context("discover the installed Java runtime")
     })();
 
     let _ = fs::remove_file(&archive);

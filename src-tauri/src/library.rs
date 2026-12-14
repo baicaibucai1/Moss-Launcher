@@ -1,6 +1,6 @@
 use crate::commands::{
-    REQUIRED_JAVA_MAJOR, emit_stage_with_task, emit_task_snapshot, emit_task_stage, java_roots,
-    prepare_instance_runtime,
+    emit_stage_with_task, emit_task_snapshot, emit_task_stage, prepare_instance_runtime,
+    resolve_instance_java,
 };
 use crate::instances::{CreateInstanceRequest, InstanceView};
 use crate::tasks::AppTask;
@@ -8,8 +8,7 @@ use crate::{AppState, BusyGuard};
 use anyhow::Context;
 use launcher_core::paths::GamePaths;
 use launcher_core::{
-    InstalledVersion, LoaderKind, ManagedFileStore, detect_java, http, is_cancelled_error,
-    loader_catalog,
+    InstalledVersion, LoaderKind, ManagedFileStore, http, is_cancelled_error, loader_catalog,
     modrinth::{
         ModrinthClient, ModrinthInstallReport, ModrinthInstalledMods, ModrinthPlan,
         ModrinthPlanOptions, ModrinthReleasePolicy, ModrinthSearchIndex, ModrinthSearchQuery,
@@ -23,6 +22,52 @@ use launcher_core::{
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, State};
+
+struct GameInstallMarkerGuard {
+    state_root: PathBuf,
+    instance_id: String,
+    cancel: launcher_core::CancelToken,
+    settled: bool,
+}
+
+impl GameInstallMarkerGuard {
+    fn begin(
+        state_root: PathBuf,
+        instance_id: String,
+        cancel: launcher_core::CancelToken,
+    ) -> anyhow::Result<Self> {
+        launcher_core::begin_game_install(&state_root, &instance_id)
+            .context("记录实例安装状态失败")?;
+        Ok(Self {
+            state_root,
+            instance_id,
+            cancel,
+            settled: false,
+        })
+    }
+
+    fn finish(&mut self) -> anyhow::Result<()> {
+        let result = launcher_core::finish_game_install(&self.state_root, &self.instance_id)
+            .context("完成实例安装状态失败");
+        if result.is_ok() {
+            self.settled = true;
+        }
+        result
+    }
+}
+
+impl Drop for GameInstallMarkerGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let _ = if self.cancel.is_cancelled() {
+            launcher_core::interrupt_game_install(&self.state_root, &self.instance_id)
+        } else {
+            launcher_core::fail_game_install(&self.state_root, &self.instance_id)
+        };
+    }
+}
 
 fn default_install() -> bool {
     true
@@ -102,6 +147,9 @@ pub async fn list_minecraft_versions(
                     version_catalog::read_installed_java_major(&versions_dir, &version.id)
                         .ok()
                         .flatten()
+                        .and_then(|major| {
+                            launcher_core::java::resolve_java_major(&version.id, Some(major))
+                        })
                 } else {
                     None
                 };
@@ -162,8 +210,26 @@ pub async fn get_minecraft_version_java_major(
             .find_version(&version_id)
             .with_context(|| format!("Minecraft 版本 {version_id} 不在官方清单中"))?;
         let path = cached_version_json_path(&cache_dir, &version_id)?;
-        http::download_if_needed(&client, &summary.url, &path, Some(&summary.sha1), None)?;
-        version_catalog::read_java_major(&path)
+        let metadata =
+            http::download_if_needed(&client, &summary.url, &path, Some(&summary.sha1), None);
+        match metadata {
+            Ok(_) => {
+                let declared = version_catalog::read_java_major(&path)?;
+                Ok(launcher_core::java::resolve_java_major(
+                    &version_id,
+                    declared,
+                ))
+            }
+            Err(error) => {
+                if let Some(major) =
+                    launcher_core::java::default_java_major_for_minecraft(&version_id)
+                {
+                    Ok(Some(major))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     })
     .await
     .map_err(|error| format!("版本 Java 检查任务异常退出: {error}"))?
@@ -179,12 +245,11 @@ fn install_task(
     let context = task.context();
     let cancel = context.cancel_token();
     let instance = state.instance_by_id(&instance_id)?;
-    let view = state
-        .list_instances()?
-        .instances
-        .into_iter()
-        .find(|view| view.id == instance_id)
-        .ok_or_else(|| anyhow::anyhow!("实例不存在：{instance_id}"))?;
+    let mut install_marker = GameInstallMarkerGuard::begin(
+        instance.state_root.clone(),
+        instance.id.clone(),
+        cancel.clone(),
+    )?;
 
     context.set_phase("checking");
     emit_task_stage(
@@ -194,13 +259,11 @@ fn install_task(
         format!("正在检查「{}」的安装环境", instance.name),
         "info",
     );
-    let paths = GamePaths::with_runtime_root(
-        PathBuf::from(&view.game_root),
-        PathBuf::from(&view.runtime_root),
-    );
-    let java = detect_java(&java_roots(state), REQUIRED_JAVA_MAJOR)
-        .ok()
-        .map(|runtime| runtime.path);
+    let paths =
+        GamePaths::with_runtime_root(instance.game_root.clone(), instance.runtime_root.clone());
+    let java = resolve_instance_java(state, &instance)
+        .map(|runtime| runtime.path)
+        .ok();
     let client = http::client()?;
     let installed: InstalledVersion = prepare_instance_runtime(
         &client,
@@ -213,6 +276,7 @@ fn install_task(
         },
         &cancel,
     )?;
+    install_marker.finish()?;
     context.set_phase("completed");
     context.set_steps(1, 1);
     emit_task_stage(
@@ -222,7 +286,12 @@ fn install_task(
         format!("「{}」已准备完成：{}", instance.name, installed.id),
         "success",
     );
-    Ok(view)
+    state
+        .list_instances()?
+        .instances
+        .into_iter()
+        .find(|view| view.id == instance_id)
+        .ok_or_else(|| anyhow::anyhow!("实例不存在：{instance_id}"))
 }
 
 fn finish_install_task(
@@ -700,5 +769,75 @@ pub async fn install_modrinth(
             Err(message)
         }
         Err(error) => Err(format!("Modrinth 安装任务异常退出: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GameInstallMarkerGuard;
+    use launcher_core::{CancelToken, GameInstallStatus, read_game_install_status};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn game_install_guard_records_cancellation_failure_and_completion_independently() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let parent = std::env::temp_dir().join(format!(
+            "mossbridge-install-guard-{}-{unique}",
+            std::process::id()
+        ));
+        let cancelled_root = parent.join("cancelled");
+        let failed_root = parent.join("failed");
+        let completed_root = parent.join("completed");
+        for root in [&cancelled_root, &failed_root, &completed_root] {
+            fs::create_dir_all(root).expect("create state root");
+        }
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        {
+            let _guard = GameInstallMarkerGuard::begin(
+                cancelled_root.clone(),
+                "instance-cancelled".to_string(),
+                cancelled,
+            )
+            .expect("begin cancelled install");
+        }
+        assert_eq!(
+            read_game_install_status(&cancelled_root, "instance-cancelled").unwrap(),
+            Some(GameInstallStatus::Interrupted)
+        );
+
+        {
+            let _guard = GameInstallMarkerGuard::begin(
+                failed_root.clone(),
+                "instance-failed".to_string(),
+                CancelToken::new(),
+            )
+            .expect("begin failing install");
+        }
+        assert_eq!(
+            read_game_install_status(&failed_root, "instance-failed").unwrap(),
+            Some(GameInstallStatus::Failed)
+        );
+
+        {
+            let mut guard = GameInstallMarkerGuard::begin(
+                completed_root.clone(),
+                "instance-completed".to_string(),
+                CancelToken::new(),
+            )
+            .expect("begin completed install");
+            guard.finish().expect("finish install");
+        }
+        assert_eq!(
+            read_game_install_status(&completed_root, "instance-completed").unwrap(),
+            None
+        );
+
+        fs::remove_dir_all(parent).expect("remove test roots");
     }
 }

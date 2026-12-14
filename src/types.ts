@@ -96,6 +96,8 @@ export type UpdateStatus =
 export type JavaInstallPhase = "metadata" | "downloading" | "complete";
 
 export interface JavaInstallProgress {
+  major: number;
+  taskId?: string;
   phase: JavaInstallPhase;
   message: string;
   downloadedBytes: number | null;

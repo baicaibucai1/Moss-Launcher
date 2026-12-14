@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mossbridge",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "identifier": "com.mossbridge.launcher",
   "build": {
     "frontendDist": "../dist",
@@ -43,7 +43,7 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "publisher": "Mossbridge",
-    "shortDescription": "Minecraft Java 私服启动器",
+    "shortDescription": "Minecraft Java 版启动器，支持独立游玩和服务器接入",
     "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",

@@ -10,12 +10,12 @@ import {
   formatTaskTime,
   isTerminalTask,
   taskErrorCodeLabel,
+  taskDisplayTitle,
   taskPhaseLabel,
   taskProgress,
   taskStatusDetail,
   taskStatusLabel,
   taskStatusTone,
-  taskTitle,
 } from "../lib/tasks";
 import {
   ActivityIcon,
@@ -103,7 +103,13 @@ export function ActivityPage({ controller }: { controller: LauncherController })
     if (activeTask) {
       const progress = taskProgress(activeTask);
       return {
-        title: taskTitle(activeTask.kind),
+        title: taskDisplayTitle(
+          activeTask,
+          activeTask.kind === "java-install" &&
+            javaInstallProgress?.taskId === activeTask.id
+            ? javaInstallProgress?.major
+            : null,
+        ),
         stage: taskPhaseLabel(activeTask.phase),
         message:
           activeTask.error?.message ??
@@ -115,8 +121,9 @@ export function ActivityPage({ controller }: { controller: LauncherController })
       };
     }
     if (busy === "installingJava") {
+      const major = javaInstallProgress?.major;
       return {
-        title: "安装 Java 21",
+        title: major != null ? `安装 Java ${major}` : "正在安装 Java",
         stage: "下载并校验 Temurin JRE",
         message: javaInstallProgress?.message ?? "正在准备安装",
         value:
@@ -279,7 +286,16 @@ export function ActivityPage({ controller }: { controller: LauncherController })
         ) : (
           <ol className="task-history-list" aria-live="polite">
             {filteredTasks.map((task) => (
-              <TaskHistoryItem task={task} key={task.id} />
+              <TaskHistoryItem
+                task={task}
+                javaMajor={
+                  task.kind === "java-install" &&
+                  javaInstallProgress?.taskId === task.id
+                    ? javaInstallProgress?.major
+                    : null
+                }
+                key={task.id}
+              />
             ))}
           </ol>
         )}
@@ -368,13 +384,20 @@ export function ActivityPage({ controller }: { controller: LauncherController })
   );
 }
 
-function TaskHistoryItem({ task }: { task: TaskSnapshot }) {
+function TaskHistoryItem({
+  task,
+  javaMajor,
+}: {
+  task: TaskSnapshot;
+  javaMajor?: number | null;
+}) {
   const progress = taskProgress(task);
   const terminal = isTerminalTask(task);
+  const title = taskDisplayTitle(task, javaMajor);
   return (
     <li className={`task-history-item is-${taskStatusTone(task.status)}`}>
       <div className="task-history-head">
-        <strong>{taskTitle(task.kind)}</strong>
+        <strong>{title}</strong>
         <StatusBadge
           tone={taskStatusTone(task.status)}
           label={taskStatusLabel(task.status)}
@@ -395,7 +418,7 @@ function TaskHistoryItem({ task }: { task: TaskSnapshot }) {
       {!terminal || progress.value !== null ? (
         <ProgressBar
           value={progress.value}
-          label={taskTitle(task.kind)}
+          label={title}
           indeterminate={!terminal && progress.value === null}
         />
       ) : null}

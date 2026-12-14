@@ -9,17 +9,37 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多实例隔离与切换、真实 Mojang 版本目录与缓存、Fabric/Quilt/Forge/NeoForge 版本目录、普通实例创建与立即安装、本地模组扫描/启停/添加/删除、Modrinth 搜索/依赖解析/事务安装、服务器状态、Mossbridge 服务器托管账户与皮肤预览、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、整合包内置服务器地址、Tauri 签名自动更新、Mossbridge 客户端同步探测与服务端发布 CLI、NeoForge 登录桥接、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
-- 安装包：`target/release/bundle/nsis/Mossbridge_0.1.3_x64-setup.exe`
-- 最后更新：2026-12-11
+- 当前能力：官方 Minecraft 版本目录及缓存、正式版/历史/快照筛选、五种游戏环境创建、稳定 loader 推荐、多实例已安装状态、断后手动重试、按目标 Java 版本检测和便携安装、Mojang 资产与库校验复用、本地模组管理和 Modrinth 依赖事务安装；服务器账户、服务发现、整合包和同步 CLI 仍为可选能力。Forge/NeoForge 依赖目标 loader 官方 Java 兼容性。
+- 当前源码版本为 **0.1.4**，本地构建与[公开发行版](https://github.com/baicaibucai1/Mossbridge/releases/latest)可能不同。
+- 最后更新于 2026-12-14
+
+## 0.1.4 游玩测试
+
+1. 打开「实例列表 → 新建实例 → 下载游戏」，选择 Minecraft 1.21.1 和原版，留空服务器地址。首次下载需要联网，按提示选择或安装 Java 21。
+2. 启动游戏，创建一个临时单人世界，保存退出。重新打开同一实例，确认世界和设置仍在。
+3. 另建一个 Fabric 实例，在模组管理中从 Modrinth 安装兼容的模组，检查依赖后启动。使用新世界测试，避免用不同加载器打开已有存档。
+
+这一版按目标版本匹配 Java，支持在原实例重试安装。启动器会把空白或结构损坏的版本清单、长度与声明不符的客户端 JAR 标为需要修复。实例列表只做轻量检查，无法识别所有同长度的文件损坏。诊断预览现在保留 `26.1` 等新版版本号，尚未接入服务器上传。
+
+如遇失败，请记录实例名称、游戏与加载器版本、Java 主版本和失败步骤。先查看活动页的任务结果，进入游戏后再崩溃可查看实例目录的 `logs/latest.log` 和 `crash-reports/`。分享前请删去令牌、私服地址、聊天记录和个人路径。
 
 ## 产品原则
 
 启动器优先服务私人服务器和朋友群体，但通用启动器基础必须保持可用：Java、原版版本、加载器、实例、整合包和启动流程不能因服务器功能而被削减。服务器同步、账户、协议和 CLI 是主要差异化方向，并应复用同一套核心安装、下载、完整性和任务基础设施。
 
+## 常规游戏创建
+
+从「实例列表 → 新建实例 → 下载游戏」选择版本和加载器。默认选最新正式版，可搜索 Mojang 官方版本、切换「快照与 Beta / Alpha」或显示全部历史版本；本地版本标记为「已安装」。新实例名称可留空并自动按 Minecraft 版本及加载器命名。服务器地址可留空；自动加入是独立选项，不会因填写地址而自动勾选。加载器从官方目录按 Minecraft 版本筛选，优先推荐稳定版；无兼容版本和目录错误会显示原因，换游戏版本后重新查询。Java 需求从版本元数据读取。若本地缺少适合 Java，会提示下载 Temurin；Forge/NeoForge 也可以先安装游戏，再补 Java 并在实例页点「安装 / 修复」。创建进度可取消；失败保留实例，重试使用同一实例及缓存。已安装的 Modrinth 搜索、依赖解析和事务安装仍可从实例页按版本与加载器自行管理，不强制捆绑额外模组。
+
+基础创建默认使用 4 GiB 标准隔离，沿用原有完整隔离选项。已有实例的重命名、复制、删除和整合包待安装回收策略保持不变；默认实例和用户数据不会因安装失败自动删除。Java 按客户端主版本与实例加载器 profile 选择。便携 Temurin 安装器支持 Windows x64；非 Windows 用户必须自行配置合适的 Java。尚未在本轮验证 snapshot、各个历史 Alpha/Beta、大量内存配置或长时间断网重试。
+
+本轮真实安装验证在 `.tmp/minecraft-smoke` 隔离目录完成：Minecraft 1.21.1 Vanilla、Fabric 0.20.1、Quilt 0.24.0、NeoForge 21.1.268 安装成功，Temurin Java 21 安装成功。Forge 52.1.20 已从官方目录选出，但其 Maven 安装器 SHA-256 endpoint 超时；现有安全策略拒绝退回 SHA-1，故 Forge 安装未完成。没有启动游戏，也没有更改原有游戏数据。浏览器预览不代表 Tauri 桌面运行时的全路径端到端安装测试。
+
 ## 文档
 
 - [Mossbridge 架构与 V1 范围](docs/architecture.md)
+- [V2 服务发现、准入与发布计划（含本地联调和实现进度）](docs/protocol/README.md)
+- [朋友联机与中继成本（讨论稿）](docs/friends-p2p.md)
 - [客户端同步协议](docs/server-sync.md)
 - [微软登录](docs/microsoft-auth.md)
 - [服务器账户与皮肤](docs/accounts.md)
@@ -46,7 +66,7 @@
 ## 安装版
 
 ```powershell
-Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.3_x64-setup.exe'
+Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.4_x64-setup.exe'
 ```
 
 默认安装到当前用户目录 `%LOCALAPPDATA%\Mossbridge`。游戏数据位于 `%APPDATA%\Mossbridge\minecraft`，日志位于 `%LOCALAPPDATA%\com.mossbridge.launcher\logs`。
@@ -57,7 +77,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.3_x64-setup.exe'
 - `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的游戏目录；Modded 实例共享运行时缓存，Full 实例还会在此保存独立的 `.runtime`，Shared 实例只保存元数据并使用共享游戏根。
 - `%APPDATA%\Mossbridge\instances.json`：稳定实例 ID、显示名、目录和当前实例的索引。
 - `%APPDATA%\Mossbridge\instances\<instance-id>\.mossbridge\instance.json`：每实例 manifest，保存版本、加载器、服务器、隔离、Java/内存/参数和所有者修订；索引与 manifest 同时存在时以 manifest 为运行期设置权威来源。
-- `%APPDATA%\Mossbridge\java\runtime\temurin-21`：Mossbridge 管理的 Java 运行时，位于游戏目录之外，避免整合包覆盖文件被误当成 Java。
+- `%APPDATA%\Mossbridge\java\runtime\temurin-<主版本>` 保存启动器管理的 Java，各主版本独立存放在游戏目录之外。
 
 顶部「实例列表」是本地游戏环境的统一入口。新建实例提供「下载游戏 / 导入整合包 / 从服务器获取」三种来源：下载游戏使用真实 Mojang 版本目录和动态加载器版本；导入整合包可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；从服务器获取复用现有 Mossbridge Server CLI 目录、密钥、校验和安装流程。普通实例可以不填服务器地址并直接启动到单人游戏主界面；服务器地址和自动加入分别管理。每个实例可以打开独立的模组管理，扫描 `mods/` 元数据、启用/禁用、添加本地 JAR，并通过 Modrinth 搜索、解析依赖和事务安装。Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。实例可以重命名、复制、删除和导出可重新导入的 `.mrpack`，默认不含存档和个人设置。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口。点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
 
@@ -65,7 +85,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.3_x64-setup.exe'
 
 实例记录会保存 Minecraft 版本和加载器。当前默认实例使用 Minecraft `1.21.1` + NeoForge `21.1.268`；通过新建向导下载游戏时会立即安装所选版本和加载器，从整合包或服务端同步清单读到版本信息后也会更新实例记录。加载器安装按实例选择 NeoForge、Forge、Fabric 或 Quilt：NeoForge/Forge 调用官方 installer 的 headless `--installClient` 流程，并强制校验安装器 SHA-256；缺少 SHA-256 时 fail-closed，不降级到 SHA-1。Fabric/Quilt 使用官方 meta profile；日志写入游戏目录下的 `logs/loaders/`。加载器安装和整合包写入使用事务日志，失败会恢复旧版本目录和 `launcher_profiles.json`；安装期间会阻止重复启动任务。
 
-启动器会按以下顺序查找 Java 21：`MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、受管运行时、`JAVA_HOME`、Windows 注册表与常见安装目录、`PATH`。没有可用 Java 时，首页和设置页可以一键安装 Eclipse Temurin JRE 21：元数据来自 Adoptium，优先使用清华镜像下载，失败后回退到 Adoptium 官方 GitHub Release；安装前校验 Adoptium 提供的 SHA-256 与文件大小，安装后执行 `java -version` 复验。自动安装当前仅支持 Windows x64。
+启动器按游戏和加载器所需的 Java 主版本查找运行时。候选来源包括 `MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、受管运行时、`JAVA_HOME`、Windows 注册表与常见安装目录、`PATH`。Windows x64 用户可按提示安装对应的 Eclipse Temurin JRE。安装前校验 Adoptium 提供的 SHA-256 与文件大小，安装后执行 `java -version` 复验。
 
 ## 开发与构建
 
@@ -127,7 +147,7 @@ Windows runner 需要 MSVC v143、Windows SDK 和 WebView2；完整 CI 还需要
 服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供只读 HTTP 服务；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
 
 ```powershell
-cargo test -p mossbridge-protocol -p mossbridge-server
+cargo test -p mossbridge-protocol -p mossbridge-server-core -p mossbridge-server
 ```
 
 构建服务端二进制：

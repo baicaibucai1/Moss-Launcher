@@ -5,7 +5,11 @@ use crate::{
     UpdatePlan, build_update_plan,
 };
 use anyhow::{Result, ensure};
-use mossbridge_protocol::v2::{ReleaseRef, release::ReleaseManifest, release_owner};
+use mossbridge_protocol::v2::{
+    ReleaseRef,
+    release::{ReleaseManifest, in_release_directory},
+    release_owner,
+};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -59,11 +63,7 @@ pub fn plan_server_release(
     for record in &store.files {
         if record.owner.eq_ignore_ascii_case(&owner) {
             ensure!(
-                record.owner == owner
-                    && matches!(
-                        record.relative_path.split_once('/'),
-                        Some(("mods" | "config" | "defaultconfigs" | "resourcepacks", _))
-                    ),
+                record.owner == owner && in_release_directory(&record.relative_path),
                 "invalid previous V2 release ownership record"
             );
         }
@@ -72,9 +72,7 @@ pub fn plan_server_release(
     let desired: Vec<_> = manifest
         .files
         .iter()
-        .map(|file| {
-            DesiredManagedFile::new(&file.path, &source, &owner, Some(file.sha256.clone()))
-        })
+        .map(|file| DesiredManagedFile::new(&file.path, &source, &owner, Some(file.sha256.clone())))
         .collect();
     let mut update = build_update_plan(
         root,
@@ -87,9 +85,11 @@ pub fn plan_server_release(
     // Retain explicit per-file protection even outside the default protected
     // directories. A change of release must never reset it to Managed.
     for entry in &mut update.entries {
-        if entry.existing.as_ref().is_some_and(|old| {
-            old.owner == owner && old.protection == FileProtection::UserData
-        }) {
+        if entry
+            .existing
+            .as_ref()
+            .is_some_and(|old| old.owner == owner && old.protection == FileProtection::UserData)
+        {
             if let Some(file) = &mut entry.desired {
                 file.protection = FileProtection::UserData;
             }

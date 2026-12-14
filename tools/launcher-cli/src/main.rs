@@ -1,4 +1,5 @@
 mod cancel_control;
+mod release_plan;
 
 use anyhow::{Context, Result, bail};
 use launcher_core::{
@@ -103,6 +104,7 @@ fn wants_json(args: &[String]) -> bool {
             | (Some("pack"), Some("export"))
             | (Some("pack"), Some("inspect"))
             | (Some("server"), Some("discover"))
+            | (Some("server"), Some("release-plan"))
             | (Some("server"), Some("status"))
             | (Some("server"), Some("sync"))
     );
@@ -790,6 +792,7 @@ fn server_command(args: &[String]) -> Result<()> {
 
     match subcommand.as_str() {
         "discover" => server_discover(&args[1..]),
+        "release-plan" => release_plan::run(&args[1..]),
         "status" => server_status(&args[1..]),
         "sync" => server_sync_command(&args[1..]),
         "update" => server_update_command(&args[1..]),
@@ -1224,12 +1227,11 @@ fn find_java(explicit: Option<&str>, root: &std::path::Path) -> Result<PathBuf> 
     }
 
     detect_java(
-        &[
-            root.join("runtime"),
-            root.join("java"),
-            root.join(".runtime"),
-            PathBuf::from(".tools"),
-        ],
+        &{
+            let mut roots = launcher_core::java::managed_java_search_roots(root);
+            roots.push(PathBuf::from(".tools"));
+            roots
+        },
         MINIMUM_JAVA_MAJOR,
     )
     .map(|runtime| runtime.path)
@@ -1322,6 +1324,9 @@ Commands:
               [--include-user-files] [--json]
   server discover <origin> [--expect-server-id <uuid>] [--json]
            e.g. https://example.com (HTTP only for loopback)
+  server release-plan --manifest <local-file> --root <game-dir>
+           --expect-server-id <uuid> --channel <channel> --revision <sha256>
+           [--json]
   server status <host:port>
   server sync <host:port> [--root <dir>] [--manifest <url>]
   server update <host:port> [--root <dir>] [--manifest <url>] [--json]

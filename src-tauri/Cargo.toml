@@ -1,6 +1,6 @@
 [package]
 name = "mossbridge-app"
-version = "0.1.3"
+version = "0.1.4"
 description = "Private Minecraft Java server launcher"
 authors = ["Mossbridge contributors"]
 license = "MIT"

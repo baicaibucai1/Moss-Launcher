@@ -12,7 +12,7 @@
 
 tag 发布必须满足以下条件：
 
-1. tag 名称是 `v` 加 `src-tauri/tauri.conf.json` 中的版本，例如 `v0.1.3`。
+1. tag 名称是 `v` 加 `src-tauri/tauri.conf.json` 中的版本，例如 `v0.1.4`。
 2. `package.json`、根 `Cargo.toml`、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本一致。
 3. tag 指向的 commit 是受保护默认分支 `main` 的祖先。CI 在构建前执行 `git fetch origin main` 和 `git merge-base --is-ancestor`；不在 `main` 历史中的 tag 会直接失败。
 

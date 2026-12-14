@@ -405,6 +405,17 @@ impl Default for UpdateOptions {
 
 impl ManagedFileStore {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::read_store(root, true)
+    }
+
+    /// For previews. Interpret legacy owners in memory without persisting a
+    /// migration, repairing a damaged file or creating missing directories.
+    pub fn snapshot(root: &Path) -> Result<Self> {
+        paths::safe_destination_for_inspection(root, MANAGED_FILES_RELATIVE_PATH)?;
+        Self::read_store(root, false)
+    }
+
+    fn read_store(root: &Path, persist_migration: bool) -> Result<Self> {
         let path = managed_files_path(root)?;
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -428,7 +439,7 @@ impl ManagedFileStore {
             .with_context(|| format!("parse managed file store {}", path.display()))?;
         let migrated = store.migrate_legacy_owners();
         store.validate()?;
-        if migrated {
+        if migrated && persist_migration {
             write_store(root, &store).with_context(|| {
                 format!("persist migrated managed file store {}", path.display())
             })?;
@@ -1247,6 +1258,30 @@ mod tests {
             plan.entries_for("mods/example.jar").unwrap().change,
             UpdateChange::Conflict
         );
+    }
+
+    #[test]
+    fn snapshot_never_writes_migrations_or_recovers_corrupt_metadata() {
+        let temp = TemporaryDirectory::new("read-only-snapshot");
+        let root = &temp.0;
+        assert!(ManagedFileStore::snapshot(root).unwrap().files.is_empty());
+        assert!(!root.join(super::MANAGED_FILES_DIR).exists());
+        let hash = write(root, "mods/example.jar", b"managed");
+        let store = ManagedFileStore {
+            schema_version: LEGACY_MANAGED_FILES_SCHEMA_VERSION,
+            files: vec![record("mods/example.jar", "old", "pack:Example", &hash)],
+            ..ManagedFileStore::default()
+        };
+        write_store(root, &store).unwrap();
+        let path = root.join(MANAGED_FILES_RELATIVE_PATH);
+        let original = fs::read(&path).unwrap();
+        let snapshot = ManagedFileStore::snapshot(root).unwrap();
+        assert_eq!(snapshot.files[0].owner, "pack:legacy:example");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&path, b"damaged").unwrap();
+        assert!(ManagedFileStore::snapshot(root).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
