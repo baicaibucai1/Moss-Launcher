@@ -1,3 +1,5 @@
+import { InstanceModsDialog } from "../components/InstanceModsDialog";
+import { RecentCrash } from "../components/CrashDialog";
 import { useMemo, useState } from "react";
 import {
   STAGE_LABELS,
@@ -65,6 +67,7 @@ function taskMatchesFilter(task: TaskSnapshot, filter: TaskFilter): boolean {
 }
 
 export function ActivityPage({ controller }: { controller: LauncherController }) {
+  const [downloads,setDownloads] = useState(false);
   const {
     activities,
     activeTask,
@@ -177,10 +180,13 @@ export function ActivityPage({ controller }: { controller: LauncherController })
     <div className="page page-activity">
       <PageHeader
         kicker="DOWNLOADS & TASKS"
-        title="下载任务"
+        title="下载与任务"
+        actions={<button type="button" className="button button-primary" disabled={!controller.activeInstance} onClick={()=>setDownloads(true)}><DownloadIcon />下载模组与资源</button>}
         description="查看正在执行的下载、安装与准备任务，以及保留在后台的完成、失败和取消记录。"
       />
 
+      {downloads && controller.activeInstance && <InstanceModsDialog downloads instance={controller.activeInstance} open onClose={()=>setDownloads(false)}/>}
+      {controller.activeInstance && controller.tauriRuntime && <RecentCrash key={controller.activeInstance.id} instance={controller.activeInstance} />}
       <SectionCard
         title="当前任务"
         description={currentTask ? currentTask.stage : "没有正在进行的任务"}
@@ -289,6 +295,7 @@ export function ActivityPage({ controller }: { controller: LauncherController })
             {filteredTasks.map((task) => (
               <TaskHistoryItem
                 task={task}
+                onCancel={task.id === activeTask?.id ? undefined : () => void cancelActiveTask(task.id)}
                 javaMajor={
                   task.kind === "java-install" &&
                   javaInstallProgress?.taskId === task.id
@@ -387,9 +394,11 @@ export function ActivityPage({ controller }: { controller: LauncherController })
 
 function TaskHistoryItem({
   task,
+  onCancel,
   javaMajor,
 }: {
   task: TaskSnapshot;
+  onCancel?: () => void;
   javaMajor?: number | null;
 }) {
   const progress = taskProgress(task);
@@ -410,6 +419,11 @@ function TaskHistoryItem({
       </div>
       <div className="task-history-meta">
         <span>{taskPhaseLabel(task.phase)}</span>
+        {!terminal && onCancel && (
+          <button className="text-button" type="button" disabled={task.status === "cancelling"} onClick={onCancel}>
+            {task.status === "cancelling" ? "正在取消" : "取消任务"}
+          </button>
+        )}
         <span>{formatTaskDuration(task)}</span>
         {!terminal && task.speedBps > 0 ? (
           <span>{formatBytes(task.speedBps)}/s</span>

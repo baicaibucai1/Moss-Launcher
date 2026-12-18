@@ -11,7 +11,7 @@ import { WindowControls } from "./WindowControls";
 
 const navigation = [
   { id: "instances", label: "实例列表", icon: LayersIcon },
-  { id: "activity", label: "下载任务", icon: DownloadIcon },
+  { id: "activity", label: "下载与任务", icon: DownloadIcon },
   { id: "settings", label: "设置", icon: GearIcon },
 ] as const;
 

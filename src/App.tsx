@@ -1,3 +1,4 @@
+import { CrashDialog } from "./components/CrashDialog";
 import { useEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
 import { useAccounts } from "./hooks/useAccounts";
@@ -103,13 +104,13 @@ export default function App() {
 
           <div className="page-transition" key={page}>
             {page === "overview" ? (
-              <OverviewPage controller={controller} onNavigate={handleNavigate} />
+              <OverviewPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
             ) : null}
             {page === "account" ? (
               <AccountPage controller={controller} book={accountBook} />
             ) : null}
             {page === "instances" ? (
-              <InstancesPage controller={controller} onNavigate={handleNavigate} />
+              <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
             ) : null}
             {page === "activity" ? <ActivityPage controller={controller} /> : null}
             {page === "settings" ? <SettingsPage controller={controller} /> : null}
@@ -128,6 +129,15 @@ export default function App() {
         prompt={controller.devicePrompt}
         onClose={controller.dismissDevicePrompt}
       />
+
+      {controller.gameCrash && <CrashDialog
+        key={controller.gameCrash.startedAt}
+        name={controller.gameCrash.instanceName}
+        instance={controller.instanceList?.instances.find(i => i.id === controller.gameCrash?.instanceId)}
+        report={controller.gameCrash.crash}
+        code={controller.gameCrash.code}
+        onClose={controller.dismissCrash}
+      />}
 
       {bootMounted ? (
         <BootScreen

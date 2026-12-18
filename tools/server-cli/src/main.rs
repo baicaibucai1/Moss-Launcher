@@ -1,8 +1,10 @@
 mod accounts;
 mod args;
 mod builder;
+mod ops;
 mod pack;
 mod serve;
+mod verify;
 
 use anyhow::Result;
 use args::Command;
@@ -12,7 +14,7 @@ fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let json_errors = arguments
         .first()
-        .is_some_and(|command| command == "inspect")
+        .is_some_and(|command| matches!(command.as_str(), "inspect" | "verify"))
         && arguments.iter().any(|argument| argument == "--json");
     match run(arguments) {
         Ok(()) => ExitCode::SUCCESS,
@@ -28,6 +30,18 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: Vec<String>) -> Result<()> {
+    if let Some((cmd, rest)) = arguments.split_first()
+        && (matches!(
+            cmd.as_str(),
+            "init" | "publish" | "verify" | "status" | "doctor" | "account" | "invite"
+        ) || (cmd == "serve" && rest.iter().any(|a| a == "--dir")))
+    {
+        if rest.iter().any(|a| a == "--help" || a == "-h") {
+            print!("{}", args::help());
+            return Ok(());
+        }
+        return ops::run(cmd, rest.to_vec());
+    }
     match args::parse(arguments)? {
         Command::Build(options) => builder::build(&options),
         Command::Pack(options) => pack::build(&options),

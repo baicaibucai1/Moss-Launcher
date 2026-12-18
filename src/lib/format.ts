@@ -28,7 +28,7 @@ export function errorMessage(error: unknown): string {
   if (typeof error === "string") {
     return error;
   }
-  if (error instanceof Error) {
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
     return error.message;
   }
   return "发生未知错误";

@@ -32,9 +32,11 @@ import type { PageId } from "../types";
 export function InstancesPage({
   controller,
   onNavigate,
+  accountId,
 }: {
   controller: LauncherController;
   onNavigate: (page: PageId) => void;
+  accountId?: string;
 }) {
   const {
     activeTask,
@@ -448,7 +450,9 @@ export function InstancesPage({
         )}
       </SectionCard>
 
-      {coverTarget && <PostcardEditor instance={coverTarget} onClose={() => setCoverTarget(null)} />}
+      {coverTarget && <PostcardEditor instance={coverTarget}
+        accounts={[{ id: accountId ?? "local", name: controller.settings.username.trim() || "当前玩家" }]}
+        onClose={() => setCoverTarget(null)} />}
 
       <CreateInstanceDialog
         open={createOpen}

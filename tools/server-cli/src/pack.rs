@@ -238,21 +238,66 @@ mod tests {
         fs::create_dir_all(source.join("mods")).expect("create mods");
         fs::create_dir_all(source.join("config")).expect("create config");
         fs::create_dir_all(source.join(".mossbridge")).expect("create metadata dir");
+        fs::create_dir_all(source.join("resourcepacks")).expect("create resourcepacks");
+        fs::create_dir_all(source.join("shaderpacks")).expect("create shaderpacks");
+        fs::create_dir_all(source.join("versions/1.21.1")).expect("create versions");
+        fs::create_dir_all(source.join("server-resource-packs"))
+            .expect("create server resource packs");
+        fs::create_dir_all(source.join("runtime/bin")).expect("create runtime");
+        fs::create_dir_all(source.join("libraries")).expect("create libraries");
+        fs::create_dir_all(source.join("saves/world")).expect("create saves");
+        fs::create_dir_all(source.join("logs")).expect("create logs");
         File::create(source.join("mods/example.jar"))
             .expect("create mod")
             .write_all(b"jar")
             .expect("write mod");
+        File::create(source.join("mods/disabled.jar.disabled"))
+            .expect("create disabled mod")
+            .write_all(b"disabled")
+            .expect("write disabled mod");
         File::create(source.join("config/example.toml"))
             .expect("create config")
             .write_all(b"enabled = true")
             .expect("write config");
+        File::create(source.join("resourcepacks/example.zip"))
+            .expect("create resource pack")
+            .write_all(b"resource pack")
+            .expect("write resource pack");
+        File::create(source.join("shaderpacks/example.zip"))
+            .expect("create shader pack")
+            .write_all(b"shader pack")
+            .expect("write shader pack");
         File::create(source.join("options.txt"))
             .expect("create options")
             .write_all(b"fov:1")
             .expect("write options");
+        File::create(source.join("versions/1.21.1/1.21.1.json"))
+            .expect("create version")
+            .write_all(b"{}")
+            .expect("write version");
+        File::create(source.join("server-resource-packs/server.zip"))
+            .expect("create server resource pack")
+            .write_all(b"server")
+            .expect("write server resource pack");
+        File::create(source.join("runtime/bin/java"))
+            .expect("create runtime")
+            .write_all(b"runtime")
+            .expect("write runtime");
+        File::create(source.join("libraries/example.jar"))
+            .expect("create library")
+            .write_all(b"library")
+            .expect("write library");
+        File::create(source.join("saves/world/level.dat"))
+            .expect("create save")
+            .write_all(b"save")
+            .expect("write save");
+        File::create(source.join("logs/latest.log"))
+            .expect("create log")
+            .write_all(b"log")
+            .expect("write log");
         File::create(source.join(".mossbridge/server.json"))
             .expect("create old metadata")
-            .write_all(b"{}")
+            .write_all(br#"{"stale":"stale metadata"}"#)
             .expect("write old metadata");
 
         build(&PackOptions {
@@ -284,7 +329,20 @@ mod tests {
         assert!(names.contains(&"modrinth.index.json".to_string()));
         assert!(names.contains(&"overrides/mods/example.jar".to_string()));
         assert!(names.contains(&"overrides/config/example.toml".to_string()));
+        assert!(names.contains(&"overrides/resourcepacks/example.zip".to_string()));
+        assert!(names.contains(&"overrides/shaderpacks/example.zip".to_string()));
         assert!(!names.contains(&"overrides/options.txt".to_string()));
+        for excluded in [
+            "overrides/mods/disabled.jar.disabled",
+            "overrides/versions/1.21.1/1.21.1.json",
+            "overrides/server-resource-packs/server.zip",
+            "overrides/runtime/bin/java",
+            "overrides/libraries/example.jar",
+            "overrides/saves/world/level.dat",
+            "overrides/logs/latest.log",
+        ] {
+            assert!(!names.iter().any(|name| name == excluded), "{excluded}");
+        }
         assert!(
             !names
                 .iter()
@@ -301,6 +359,7 @@ mod tests {
         assert!(metadata.contains("\"server\": \"mc.example.com:35383\""));
         assert!(metadata.contains("\"name\": \"Rhyme MC\""));
         assert!(metadata.contains("\"autoJoin\": true"));
+        assert!(!metadata.contains("stale metadata"));
 
         let mut manifest = String::new();
         archive

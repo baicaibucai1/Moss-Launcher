@@ -8,6 +8,17 @@ import { formatBytes } from "./format";
 export type TaskTone = "neutral" | "info" | "success" | "warning" | "danger";
 
 export const TASK_TITLES: Record<string, string> = {
+  "content-download": "下载游戏资源",
+  "mod-batch-plan": "检查模组下载计划",
+  "mod-batch-install": "批量安装模组",
+  "modrinth-install": "安装模组",
+  "mod-identify": "识别模组",
+  "mod-update-check": "检查模组更新",
+  "mod-version-list": "查询模组版本",
+  "mod-install-resolve": "解析模组依赖",
+  "mod-recommendation-preview": "预览模组兼容性",
+  "mod-recommendation": "检查推荐版本",
+  "local-mod-import": "导入本地模组",
   "game-install": "安装游戏",
   "java-install": "安装 Java",
   "server-sync": "更新客户端文件",

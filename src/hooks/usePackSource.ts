@@ -109,6 +109,10 @@ export function usePackSource({
     const handleDragDrop = (event: {
       payload: { type: string; paths?: string[] };
     }) => {
+      if (document.querySelector("[data-mod-manager]")) {
+        setDragActive(false);
+        return;
+      }
       if (event.payload.type === "enter" || event.payload.type === "over") {
         setDragActive(true);
         return;

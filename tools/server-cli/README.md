@@ -8,6 +8,41 @@ Mossbridge 项目的正式服务端组件。它把一份客户端文件目录转
 
 清单同步协议见 [`docs/server-sync.md`](../../docs/server-sync.md)；账户 API 见下文。
 
+## 服主管理命令
+
+在空目录中初始化项目。下面的例子使用 Minecraft 端口 35383，更新服务默认使用下一个端口 35384，默认只监听回环地址。
+
+```bash
+mossbridge-server init --dir ./realm --server mc.example.com:35383
+# 编辑 realm/mossbridge.json，并将要分发的客户端文件放进 realm/client/
+mossbridge-server publish --dir ./realm
+mossbridge-server verify --dir ./realm --json
+mossbridge-server doctor --dir ./realm
+mossbridge-server serve --dir ./realm
+```
+
+- `init` 创建稳定的 serverId、配置文件和 client、public、packs、accounts 目录。再次运行会拒绝覆盖配置。服务端和管理命令应使用同一个系统用户。
+- 编辑配置中的 name、packVersion、minecraft、loaderKind 和 loaderVersion。NeoForge 可用 `"loaderKind":"neoforge"`。更改服务监听地址、账户模式、服务器发现信息或独立整合包目录后重启更新服务。
+- `publish` 从 client 生成 public 并复核本地文件。更新清单可在线发布。独立的 .mrpack 仍使用 `pack` 生成。运行库、启动器事务目录和 mods 下的 .disabled 文件默认排除，资源包内的 assets 目录保留。
+- `inspect` 用于查看清单。已有发布目录可直接执行 `verify --root ./public --json`，它检查 revision、统计、大小和 SHA-256，失败返回非零。外链仅校验 URL，不下载文件。
+- `doctor` 检查配置、清单一致性、账户存储及目录布局，提示非标准发现端口。它不验证公网 TLS 或 Minecraft 登录。远程客户端要求 HTTPS，请在更新服务前部署可信 HTTPS 反向代理。
+- 从另一终端执行 `status --dir ./realm` 或 `status --addr 127.0.0.1:35384` 检查更新服务的 HTTP 健康状态。游戏进程需单独检查。
+
+### 管理账户和注册邀请
+
+```bash
+mossbridge-server account list --dir ./realm
+mossbridge-server account disable <账户ID> --dir ./realm
+mossbridge-server account enable <账户ID> --dir ./realm
+mossbridge-server invite create --hours 24 --dir ./realm
+mossbridge-server invite list --dir ./realm
+mossbridge-server invite revoke <邀请ID> --dir ./realm
+```
+
+上述命令也支持用 `--accounts-dir` 代替 `--dir` 直指旧部署的账户目录。停用会拒绝后续账户认证和重新绑定，已进入游戏的玩家不会被踢出。Minecraft 侧强制准入仍需登录桥。
+
+邀请码适用于已设置 `MOSSBRIDGE_ACCESS_KEY` 的服务。在服务进程的环境里设置密钥后重启服务，managed 模式强制要求该配置。未设置密钥时，原有开放注册逻辑仍生效。通过 HTTPS 将邀请码作为 `POST /v1/accounts/enroll` 的 Bearer 值提交，注册成功后仅消费一次。它不会授予整合包目录权限。邀请码只在创建时显示，期限为 1 到 8760 小时，默认 24 小时。撤销已兑换的邀请不会停用账户，请直接使用 account disable。这里提供的是 V1 注册邀请，不代表已实现 V2 会员认证。
+
 ## 构建
 
 Windows 或本机调试：

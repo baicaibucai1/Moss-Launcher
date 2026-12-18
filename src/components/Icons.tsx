@@ -289,6 +289,14 @@ export function CopyIcon(props: IconProps) {
   );
 }
 
+export function TrophyIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M6.5 3.5h11V9a5.5 5.5 0 0 1-11 0zM6.5 5H3v1.5a5 5 0 0 0 4 5M17.5 5H21v1.5a5 5 0 0 1-4 5M12 14.5v3M8 21h8l-1-3H9z" />
+    </Icon>
+  );
+}
+
 export function ClockIcon(props: IconProps) {
   return (
     <Icon {...props}>

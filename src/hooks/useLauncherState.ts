@@ -35,6 +35,8 @@ import {
   type CreateInstanceRequest,
   type DeviceCodePrompt,
   type ExitedPayload,
+  pendingGameCrash,
+  dismissGameCrash,
   type GameInstance,
   type InstallPackInstanceRequest,
   type InstanceList,
@@ -210,6 +212,11 @@ function phaseFromStage(stage: StageKind): GamePhase | null {
   return null;
 }
 
+const backgroundQueries = new Set([
+  "mod-recommendation", "mod-install-resolve", "mod-recommendation-preview",
+  "mod-batch-plan", "mod-identify", "mod-update-check", "mod-version-list",
+]);
+
 function taskBusyState(kind: string): BusyState {
   if (kind === "java-install") {
     return "installingJava";
@@ -241,6 +248,8 @@ export interface LauncherController {
   accountError: string | null;
   devicePrompt: DeviceCodePrompt | null;
   dismissDevicePrompt: () => void;
+  gameCrash: ExitedPayload | null;
+  dismissCrash: () => void;
   settings: Settings;
   updateSettings: (patch: Partial<Settings>) => void;
   appVersion: string;
@@ -257,7 +266,7 @@ export interface LauncherController {
   activeTask: TaskSnapshot | null;
   tasks: TaskSnapshot[];
   activeTaskCount: number;
-  cancelActiveTask: () => Promise<void>;
+  cancelActiveTask: (id?: string) => Promise<void>;
   phase: GamePhase;
   error: string | null;
   clearError: () => void;
@@ -348,6 +357,7 @@ export function useLauncherState(): LauncherController {
   const [activeTask, setActiveTask] = useState<TaskSnapshot | null>(null);
   const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
   const [phase, setPhase] = useState<GamePhase>("idle");
+  const [gameCrash, setGameCrash] = useState<ExitedPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pid, setPid] = useState<number | null>(null);
   const activePidRef = useRef<number | null>(null);
@@ -478,6 +488,7 @@ export function useLauncherState(): LauncherController {
         return;
       }
       upsertTasks([snapshot]);
+      if (backgroundQueries.has(snapshot.kind)) return;
 
       const taskBusy = taskBusyState(snapshot.kind);
       if (!isTerminalTask(snapshot)) {
@@ -509,7 +520,7 @@ export function useLauncherState(): LauncherController {
   const applyTaskList = useCallback(
     (snapshots: TaskSnapshot[]) => {
       upsertTasks(snapshots);
-      const active = snapshots.find((task) => !isTerminalTask(task));
+      const active = snapshots.find((task) => !isTerminalTask(task) && !backgroundQueries.has(task.kind));
       const currentId = activeTaskIdRef.current;
       const current = currentId
         ? snapshots.find((task) => task.id === currentId)
@@ -534,11 +545,12 @@ export function useLauncherState(): LauncherController {
       setPhase("idle");
       setBusy(null);
       setPid(null);
+      if (!payload.success) setGameCrash(payload);
       pushActivity(
         "exited",
         payload.success
           ? "Minecraft 已正常退出"
-          : `Minecraft 异常退出，代码 ${payload.code ?? "未知"}`,
+          : `Minecraft 异常退出，代码 ${payload.code ?? "未知"} · ${payload.crash?.cause ?? "未找到本次崩溃报告"}`,
         payload.success ? "success" : "warning",
       );
     },
@@ -580,8 +592,8 @@ export function useLauncherState(): LauncherController {
     [pushActivity],
   );
 
-  const cancelActiveTask = useCallback(async () => {
-    const taskId = activeTaskIdRef.current;
+  const cancelActiveTask = useCallback(async (id?: string) => {
+    const taskId = id ?? activeTaskIdRef.current;
     if (!taskId) {
       return;
     }
@@ -1074,6 +1086,8 @@ export function useLauncherState(): LauncherController {
         }
         if (launchInFlightRef.current) {
           pendingExitedRef.current = payload;
+        } else if (!payload.success && !exitedLaunchesRef.current.has(launchKey(payload.pid, payload.startedAt))) {
+          applyExited(payload);
         }
       },
       onJavaInstall: (payload) => {
@@ -1104,6 +1118,11 @@ export function useLauncherState(): LauncherController {
           cleanup();
         } else {
           unsubscribe = cleanup;
+          void pendingGameCrash().then(payload => {
+            if (!disposed && payload && !exitedLaunchesRef.current.has(launchKey(payload.pid, payload.startedAt))) {
+              setGameCrash(payload);
+            }
+          }).catch(() => undefined);
           void Promise.all([listTasks(), getLaunchStatus()])
             .then(([tasks, launch]) => {
               if (disposed) {
@@ -2577,6 +2596,11 @@ export function useLauncherState(): LauncherController {
     accountError,
     devicePrompt,
     dismissDevicePrompt,
+    gameCrash,
+    dismissCrash: () => {
+      if (gameCrash) void dismissGameCrash(gameCrash).catch(() => undefined);
+      setGameCrash(null);
+    },
     settings,
     updateSettings,
     appVersion,

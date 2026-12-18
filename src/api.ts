@@ -173,6 +173,7 @@ export interface InstalledMod {
   description: string;
   loaders: string[];
   icon: string | null;
+  iconCacheKey: string | null;
   source: ModSource;
   owner: string | null;
   managed: boolean;
@@ -198,13 +199,265 @@ export interface InstanceModCount {
   count: number;
 }
 
+export type ModUpdateStatus =
+  | "upToDate"
+  | "updateAvailable"
+  | "newerThanRecommended"
+  | "incompatible"
+  | "unknown"
+  | "unmanaged"
+  | "disabled"
+  | "missing";
+
+export type ModInstallationSource =
+  | "modrinth"
+  | "manual"
+  | "pack"
+  | "server"
+  | "unknown";
+
+export type ModIdentificationSource =
+  | "installedMetadata"
+  | "modrinthHash"
+  | "cache"
+  | "localOnly";
+
+export interface ModIdentity {
+  relativePath: string;
+  fileName: string;
+  enabled: boolean;
+  size: number;
+  sha1: string | null;
+  sha256: string | null;
+  modId: string | null;
+  projectId: string | null;
+  versionId: string | null;
+  versionNumber: string | null;
+  projectName: string | null;
+  authors: string[];
+  description: string | null;
+  publishedAt: string | null;
+  iconUrl: string | null;
+  localIcon: string | null;
+  gameVersions: string[];
+  loaders: string[];
+  environment: string | null;
+  minecraftDependency: string | null;
+  loaderDependency: string | null;
+  installationSource: ModInstallationSource;
+  owner: string | null;
+  managed: boolean;
+  modified: boolean;
+  identificationSource: ModIdentificationSource;
+  identificationError: string | null;
+  parseError: string | null;
+  warning: string | null;
+}
+
+export interface ModVersionSummary {
+  versionId: string;
+  versionNumber: string;
+  name: string;
+  releaseType: ModrinthVersionType;
+  publishedAt: string;
+  gameVersions: string[];
+  loaders: string[];
+  downloadUrl: string;
+  fileName: string;
+  downloadSize: number;
+  sha1: string | null;
+  sha512: string | null;
+  changelog: string | null;
+  isCurrent: boolean;
+  isRecommended: boolean;
+  isStable: boolean;
+  isBeta: boolean;
+  isAlpha: boolean;
+  compatibilityStatus: RecommendationCompatibilityStatus | null;
+  recommended: boolean;
+  recommendationReason: string | null;
+  confidence: RecommendationConfidence | null;
+  requiresConfirmation: boolean;
+  installable: boolean;
+  blockingIssueCount: number;
+}
+
+export interface ModUpdateResult {
+  relativePath: string;
+  fileName: string;
+  enabled: boolean;
+  identity: ModIdentity;
+  projectId: string | null;
+  currentVersionId: string | null;
+  currentVersionNumber: string | null;
+  recommendedVersionId: string | null;
+  recommendedVersionNumber: string | null;
+  latestCompatibleVersion: ModVersionSummary | null;
+  recommendedVersion: ModVersionSummary | null;
+  currentVersion: ModVersionSummary | null;
+  releaseType: ModrinthVersionType;
+  publishedAt: string | null;
+  changelog: string | null;
+  downloadSize: number | null;
+  status: ModUpdateStatus;
+  reason: string;
+  checkedAt: number;
+  fromCache: boolean;
+  stale: boolean;
+  compatibilityStatus: RecommendationCompatibilityStatus | null;
+  confidence: RecommendationConfidence | null;
+  recommendationReason: string | null;
+  requiresConfirmation: boolean;
+  installable: boolean;
+  requiredDependencies: RecommendationDependency[];
+  optionalDependencies: RecommendationDependency[];
+  satisfiedDependencies: RecommendationDependency[];
+  conflicts: ModCompatibilityIssue[];
+  missingDependencies: ModrinthPlanIssue[];
+  replacements: ModrinthReplacement[];
+  affectedInstalledMods: AffectedDependent[];
+  alternativeVersions: ModVersionAlternative[];
+  blockingIssues: ModCompatibilityIssue[];
+  warnings: string[];
+  metadataConflicts: ModMetadataConflict[];
+  planToken: string | null;
+  compatibilityPreview: ModChangePreview | null;
+}
+
+export interface ModUpdateCandidate {
+  relativePath: string;
+  fileName: string;
+  currentFileName: string;
+  currentFileSha256: string | null;
+  projectId: string;
+  currentVersionId: string | null;
+  currentVersionNumber: string | null;
+  targetVersionId: string;
+  targetVersionNumber: string;
+  releaseType: ModrinthVersionType;
+  publishedAt: string;
+  changelog: string | null;
+  downloadSize: number;
+  downloadUrl: string;
+  targetFileName: string;
+  sha1: string | null;
+  sha512: string | null;
+  gameVersions: string[];
+  loaders: string[];
+  compatibilityStatus: RecommendationCompatibilityStatus | null;
+  confidence: RecommendationConfidence | null;
+  recommendationReason: string | null;
+  requiresConfirmation: boolean;
+  installable: boolean;
+  requiredDependencies: RecommendationDependency[];
+  optionalDependencies: RecommendationDependency[];
+  replacements: ModrinthReplacement[];
+  blockingIssues: ModCompatibilityIssue[];
+  metadataConflicts: ModMetadataConflict[];
+  affectedInstalledMods: AffectedDependent[];
+  planToken: string | null;
+}
+
+export interface ModIdentificationReport {
+  instanceId: string;
+  checkedAt: number;
+  fromCache: boolean;
+  stale: boolean;
+  warnings: string[];
+  mods: ModIdentity[];
+}
+
+export interface ModUpdateCheckReport {
+  instanceId: string;
+  gameVersion: string;
+  loader: string;
+  checkedAt: number;
+  includeBeta: boolean;
+  includeAlpha: boolean;
+  fromCache: boolean;
+  stale: boolean;
+  warnings: string[];
+  results: ModUpdateResult[];
+  candidates: ModUpdateCandidate[];
+}
+
+export interface CompatibleModVersionsReport {
+  instanceId: string;
+  relativePath: string;
+  projectId: string;
+  gameVersion: string;
+  loader: string;
+  checkedAt: number;
+  fromCache: boolean;
+  stale: boolean;
+  warnings: string[];
+  currentVersionId: string | null;
+  recommendedVersionId: string | null;
+  versions: ModVersionSummary[];
+}
+
+export interface CheckModUpdatesOptions {
+  relativePath?: string | null;
+  includeBeta?: boolean;
+  includeAlpha?: boolean;
+  refresh?: boolean;
+}
+
+export interface CompatibleModVersionsOptions {
+  includeBeta?: boolean;
+  includeAlpha?: boolean;
+  refresh?: boolean;
+}
+
 export type ModrinthSide = "required" | "optional" | "unsupported" | "unknown";
 export type ModrinthVersionType = "release" | "beta" | "alpha" | "unknown";
 export type ModrinthDependencyType =
   | "required"
   | "optional"
   | "incompatible"
-  | "embedded";
+  | "embedded"
+  | "unknown";
+export type ModrinthErrorCode =
+  | "invalid_plan"
+  | "not_found"
+  | "incompatible"
+  | "dependency_conflict"
+  | "compatibility_conflict"
+  | "unsafe_file"
+  | "replacement_confirmation_required"
+  | "replacement_confirmation_stale"
+  | "modified_managed_file"
+  | "foreign_owned_file"
+  | "unmanaged_file"
+  | "duplicate_managed_file"
+  | "non_regular_file"
+  | "download_failed"
+  | "verification_failed"
+  | "cancelled"
+  | "io"
+  | "other";
+export type ModrinthPlanIssueKind =
+  | "missing"
+  | "unresolved"
+  | "incompatible"
+  | "conflict"
+  | "cycle"
+  | "resource_limit"
+  | "unsafe_file";
+export type ModrinthReplacementType =
+  | "upgrade"
+  | "downgrade"
+  | "reinstall"
+  | "dependency_replacement";
+export type ModrinthInstalledFileStatus =
+  | "healthy"
+  | "disabled"
+  | "missing"
+  | "modified"
+  | "corrupt"
+  | "non_regular"
+  | "duplicate";
+export type ModEnvironment = "client" | "server" | "both";
 
 export interface ModrinthSearchHit {
   projectId: string;
@@ -262,6 +515,27 @@ export interface ModrinthVersion {
   downloads: number;
   files: ModrinthFile[];
   dependencies: ModrinthDependency[];
+  changelog?: string | null;
+}
+
+export interface ModrinthProject {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  projectType: string;
+  published: string;
+  updated: string;
+  dateModified: string;
+  downloads: number;
+  followers: number;
+  iconUrl: string | null;
+  categories: string[];
+  gameVersions: string[];
+  loaders: string[];
+  versions: string[];
+  clientSide: ModrinthSide;
+  serverSide: ModrinthSide;
 }
 
 export interface ModrinthPlanEntry {
@@ -278,13 +552,92 @@ export interface ModrinthPlanEntry {
   depth: number;
 }
 
+export interface ModrinthDownload {
+  projectId: string;
+  versionId: string;
+  filename: string;
+  relativePath: string;
+  url: string;
+  size: number;
+  sha1: string | null;
+  sha512: string | null;
+}
+
 export interface ModrinthPlanIssue {
-  kind: string;
+  kind: ModrinthPlanIssueKind;
   projectId: string | null;
   versionId: string | null;
   dependencyType: ModrinthDependencyType | null;
   message: string;
   blocking: boolean;
+  code: ModrinthErrorCode | null;
+  technicalDetails: string | null;
+}
+
+export interface ModrinthInstalledFileState {
+  projectId: string;
+  versionId: string;
+  recordRelativePath: string;
+  actualRelativePath: string;
+  actualFileName: string;
+  expectedSha256: string;
+  appliedSha256: string;
+  actualSha256: string | null;
+  exists: boolean;
+  enabled: boolean;
+  modified: boolean;
+  duplicate: boolean;
+  protection: "managed" | "userData";
+  status: ModrinthInstalledFileStatus;
+}
+
+export interface ModrinthReplacement {
+  projectId: string;
+  projectName: string;
+  installedVersionId: string;
+  installedVersionNumber: string;
+  targetVersionId: string;
+  targetVersionNumber: string;
+  installedFileName: string;
+  targetFileName: string;
+  installedRelativePath: string;
+  targetRelativePath: string;
+  installedSha256: string | null;
+  installedExpectedSha256: string | null;
+  installedAppliedSha256: string | null;
+  installedEnabled: boolean;
+  installedStatus: ModrinthInstalledFileStatus;
+  targetSize: number;
+  targetSha1: string | null;
+  targetSha512: string | null;
+  replacementType: ModrinthReplacementType;
+  reason: string;
+  requiresConfirmation: boolean;
+  canConfirm: boolean;
+  confirmationToken: string;
+  technicalDetails: string | null;
+}
+
+export type ModReplacement = ModrinthReplacement;
+
+export interface ModrinthReplacementConfirmation {
+  projectId: string;
+  installedVersionId: string;
+  targetVersionId: string;
+  installedFileName: string;
+  targetFileName: string;
+  installedSha256: string | null;
+  installedEnabled: boolean;
+  replacementType: ModrinthReplacementType;
+  confirmationToken: string;
+}
+
+export interface ModrinthPlanEnvironment {
+  gameVersion: string;
+  loader: string;
+  loaderVersion: string | null;
+  javaMajor: number | null;
+  side: ModEnvironment;
 }
 
 export interface ModrinthPlan {
@@ -299,35 +652,399 @@ export interface ModrinthPlan {
   conflicts: ModrinthPlanIssue[];
   cycles: ModrinthPlanIssue[];
   totalBytes: number;
-  downloadItems: Array<{
-    projectId: string;
-    versionId: string;
-    filename: string;
-    relativePath: string;
-    url: string;
-    size: number;
-    sha1: string | null;
-    sha512: string | null;
-  }>;
+  downloadItems: ModrinthDownload[];
+  replacements: ModrinthReplacement[];
+  requiresConfirmation: boolean;
+  planToken: string;
+  compatibilityContext: ModCompatibilityContext;
+  compatibilityFingerprint: string;
+  environment: ModrinthPlanEnvironment;
+}
+
+export interface ModrinthInstalledFile {
+  relativePath: string;
+  projectId: string;
+  versionId: string;
+  sha256: string;
+  size: number;
+}
+
+export interface ModrinthInstallSkip {
+  relativePath: string;
+  projectId: string;
+  versionId: string;
+  reason: string;
 }
 
 export interface ModrinthInstallReport {
-  installed: Array<{
-    relativePath: string;
-    projectId: string;
-    versionId: string;
-    sha256: string;
-    size: number;
-  }>;
-  skipped: Array<{
-    relativePath: string;
-    projectId: string;
-    versionId: string;
-    reason: string;
-  }>;
+  installed: ModrinthInstalledFile[];
+  skipped: ModrinthInstallSkip[];
   conflicts: ModrinthPlanIssue[];
   bytes: number;
   ownershipRevision: number;
+  replaced: ModrinthReplacement[];
+  removedFiles: string[];
+  rescan: ModScanReport | null;
+  rescanError: string | null;
+  compatibility: ModChangePreview | null;
+}
+
+export interface ModrinthInstallError {
+  code: ModrinthErrorCode;
+  message: string;
+  technicalDetails: string | null;
+  plan: ModrinthPlan | null;
+  unconfirmedReplacements: ModrinthReplacement[];
+  rejectedReplacements: ModrinthReplacement[];
+  conflicts: ModrinthPlanIssue[];
+}
+
+export type ModIssueSeverity = "error" | "warning" | "info" | "unknown";
+export type ModSuggestedAction =
+  | "installDependency"
+  | "enableDependency"
+  | "updateDependency"
+  | "downgradeDependency"
+  | "disableMod"
+  | "removeDuplicate"
+  | "changeLoader"
+  | "manualReview";
+export type ModCompatibilityIssueCode =
+  | "missingRequiredDependency"
+  | "missingRecommendedDependency"
+  | "missingOptionalDependency"
+  | "missingEmbeddedDependency"
+  | "disabledRequiredDependency"
+  | "disabledDependency"
+  | "incompatibleDependencyVersion"
+  | "duplicateMod"
+  | "explicitIncompatible"
+  | "modConflict"
+  | "incompatibleMinecraftVersion"
+  | "incompatibleLoader"
+  | "incompatibleLoaderVersion"
+  | "incompatibleJavaVersion"
+  | "serverOnlyModOnClient"
+  | "clientOnlyModOnServer"
+  | "dependencyCycle"
+  | "unrecognizedMetadata"
+  | "unsupportedDependencyDeclaration"
+  | "unknownVersionRequirement"
+  | "embeddedDependencyConflict"
+  | "analysisIncomplete";
+
+export interface ModCompatibilityIssue {
+  code: ModCompatibilityIssueCode;
+  severity: ModIssueSeverity;
+  blocking: boolean;
+  modId: string;
+  modName: string;
+  installedVersion?: string;
+  relatedModId?: string;
+  relatedModName?: string;
+  requiredVersion?: string;
+  actualVersion?: string;
+  message: string;
+  suggestedAction: ModSuggestedAction;
+  source: string;
+  affectedFiles: string[];
+}
+
+export type ModrinthMappingSource =
+  | "modrinthOwnership"
+  | "officialMetadata"
+  | "userConfirmed";
+
+export interface ModrinthProjectMapping {
+  modId: string;
+  projectId: string;
+  versionId?: string;
+  source: ModrinthMappingSource;
+}
+
+export interface ModrinthOfficialDependency {
+  projectId: string;
+  versionId?: string;
+  dependencyType: ModrinthDependencyType;
+}
+
+export interface ModrinthOfficialMetadata {
+  providerModId: string;
+  projectId: string;
+  versionId?: string;
+  dependencies: ModrinthOfficialDependency[];
+}
+
+export interface ModCompatibilityContext {
+  trustedProjectMappings: ModrinthProjectMapping[];
+  officialMetadata: ModrinthOfficialMetadata[];
+}
+
+export type ModrinthHintSource =
+  | "officialDependency"
+  | "trustedMapping"
+  | "searchSuggestion";
+
+export interface ModrinthDependencyHint {
+  targetModId: string;
+  requestedByModId: string;
+  requiredVersion?: string;
+  projectId?: string;
+  versionId?: string;
+  searchQuery: string;
+  gameVersion?: string;
+  loader?: string;
+  autoInstallAllowed: boolean;
+  source: ModrinthHintSource;
+  message: string;
+}
+
+export interface ModRuntimeEnvironment {
+  instanceId: string;
+  minecraftVersion: string | null;
+  loader: PackLoader | null;
+  javaMajor: number | null;
+  side: ModEnvironment;
+}
+
+export interface ModCompatibilityReport {
+  instanceId: string;
+  minecraftVersion?: string;
+  loader?: PackLoader;
+  side: ModEnvironment;
+  javaMajor?: number;
+  totalMods: number;
+  enabledMods: number;
+  disabledMods: number;
+  errorCount: number;
+  warningCount: number;
+  unknownCount: number;
+  issues: ModCompatibilityIssue[];
+  dependencyHints: ModrinthDependencyHint[];
+}
+
+export type ModChangeKind =
+  | "add"
+  | "replace"
+  | "upgrade"
+  | "downgrade"
+  | "disable"
+  | "delete";
+
+export interface ModrinthModReference {
+  projectId: string;
+  versionId?: string;
+}
+
+export type ModChangeOperation =
+  | {
+      kind: "add";
+      sourcePath: string;
+      destination?: string;
+      enabled?: boolean;
+      modrinth?: ModrinthModReference;
+    }
+  | {
+      kind: "replace" | "upgrade" | "downgrade";
+      relativePath: string;
+      sourcePath: string;
+      enabled?: boolean;
+      modrinth?: ModrinthModReference;
+    }
+  | { kind: "disable"; relativePath: string }
+  | { kind: "delete"; relativePath: string };
+
+export interface AppliedModChange {
+  kind: ModChangeKind;
+  relativePath: string;
+  previousRelativePath?: string;
+  sourcePath?: string;
+  modId?: string;
+  modName?: string;
+  previousVersion?: string;
+  resultingVersion?: string;
+}
+
+export type DependencyResolutionStatus =
+  | "satisfied"
+  | "missing"
+  | "disabled"
+  | "incompatibleLow"
+  | "incompatibleHigh"
+  | "incompatible"
+  | "unknown";
+
+export interface AffectedDependent {
+  changedModId: string;
+  changedModName: string;
+  changedFile: string;
+  operation: ModChangeKind;
+  dependentModId: string;
+  dependentModName: string;
+  dependentFile: string;
+  requiredVersion?: string;
+  previousVersion?: string;
+  resultingVersion?: string;
+  beforeStatus: DependencyResolutionStatus;
+  afterStatus: DependencyResolutionStatus;
+  message: string;
+}
+
+export interface ModChangePreview {
+  instanceId: string;
+  minecraftVersion?: string;
+  loader?: PackLoader;
+  changes: AppliedModChange[];
+  before: ModCompatibilityReport;
+  after: ModCompatibilityReport;
+  introducedIssues: ModCompatibilityIssue[];
+  resolvedIssues: ModCompatibilityIssue[];
+  affectedDependents: AffectedDependent[];
+  hasNewBlockingIssues: boolean;
+}
+
+export type RecommendationCompatibilityStatus =
+  | "compatible"
+  | "compatibleWithDependencies"
+  | "requiresChanges"
+  | "unverified"
+  | "incompatible"
+  | "unavailable";
+export type RecommendationConfidence =
+  | "verified"
+  | "high"
+  | "medium"
+  | "low"
+  | "unknown";
+export type MetadataConflictKind =
+  | "officialVersionMismatch"
+  | "releaseChannelMismatch"
+  | "minecraftConstraintMismatch"
+  | "loaderConstraintMismatch"
+  | "javaConstraintMismatch"
+  | "dependencyConstraintMismatch"
+  | "unknownMetadata";
+
+export interface ModMetadataConflict {
+  kind: MetadataConflictKind;
+  message: string;
+  officialValue?: string;
+  actualValue?: string;
+  blocking: boolean;
+  source: string;
+}
+
+export interface RecommendationDependency {
+  projectId: string;
+  versionId: string;
+  versionNumber: string;
+  displayVersion: string;
+  rawVersion?: string;
+  name: string;
+  fileName: string;
+  relativePath: string;
+  downloadSize: number;
+  releaseType: ModrinthVersionType;
+  alreadyInstalled: boolean;
+  requiresReplacement: boolean;
+}
+
+export interface ModVersionAlternative {
+  versionId: string;
+  versionNumber: string;
+  displayVersion: string;
+  releaseType: ModrinthVersionType;
+  publishedAt: string;
+  changelog?: string;
+  isCurrent: boolean;
+  compatibilityStatus: RecommendationCompatibilityStatus;
+  recommended: boolean;
+  recommendationReason: string;
+  requiresConfirmation: boolean;
+  downloadSize: number;
+  isStable: boolean;
+  isBeta: boolean;
+  isAlpha: boolean;
+}
+
+export interface ModVersionRecommendation {
+  projectId: string;
+  versionId: string;
+  versionNumber: string;
+  displayVersion: string;
+  rawVersion: string | null;
+  releaseType: ModrinthVersionType;
+  publishedAt: string;
+  changelog?: string;
+  compatibilityStatus: RecommendationCompatibilityStatus;
+  recommended: boolean;
+  recommendationReason: string;
+  confidence: RecommendationConfidence;
+  requiresConfirmation: boolean;
+  requiredDependencies: RecommendationDependency[];
+  optionalDependencies: RecommendationDependency[];
+  satisfiedDependencies: RecommendationDependency[];
+  conflicts: ModCompatibilityIssue[];
+  missingDependencies: ModrinthPlanIssue[];
+  replacements: ModrinthReplacement[];
+  affectedInstalledMods: AffectedDependent[];
+  alternativeVersions: ModVersionAlternative[];
+  blockingIssues: ModCompatibilityIssue[];
+  warnings: string[];
+  metadataConflicts: ModMetadataConflict[];
+  downloadSize: number;
+  planToken: string;
+  isCurrent: boolean;
+  installable: boolean;
+  compatibilityPreview?: ModChangePreview;
+}
+
+export interface ModRecommendationReport {
+  instanceId: string;
+  projectId: string;
+  minecraftVersion?: string;
+  loader?: PackLoader;
+  javaMajor: number | null;
+  side: ModEnvironment;
+  generatedAt: number;
+  fromCache: boolean;
+  stale: boolean;
+  baseline: ModCompatibilityReport;
+  recommendedVersionId: string | null;
+  candidates: ModVersionRecommendation[];
+  warnings: string[];
+  cacheFingerprint: string;
+}
+
+export interface ResolvedModInstallation {
+  instanceId: string;
+  projectId: string;
+  requestedVersionId: string | null;
+  selected: ModVersionRecommendation | null;
+  plan: ModrinthPlan | null;
+  installable: boolean;
+  requiresConfirmation: boolean;
+  blockingIssues: ModCompatibilityIssue[];
+  warnings: string[];
+  fromCache: boolean;
+  stale: boolean;
+}
+
+export interface ModRecommendationOptions {
+  versionId?: string | null;
+  includeBeta?: boolean;
+  includeAlpha?: boolean;
+  refresh?: boolean;
+  maxCandidates?: number;
+  maxDepth?: number;
+  maxEntries?: number;
+  context?: ModCompatibilityContext | null;
+}
+
+export interface ModrinthInstallCompatibilityOptions {
+  maxDepth?: number;
+  maxEntries?: number;
+  context?: ModCompatibilityContext | null;
 }
 
 export interface LaunchRequest {
@@ -615,7 +1332,18 @@ export interface StagePayload {
   taskId?: string;
 }
 
+export interface CrashReport {
+  exception?: string | null;
+  title: string;
+  cause: string;
+  advice: string;
+  evidence: string[];
+  source: string;
+}
 export interface ExitedPayload {
+  instanceId: string;
+  instanceName: string;
+  crash: CrashReport | null;
   pid: number;
   startedAt: number;
   code: number | null;
@@ -1375,6 +2103,113 @@ export async function listInstanceModCounts(): Promise<InstanceModCount[]> {
   return invoke<InstanceModCount[]>("list_instance_mod_counts");
 }
 
+export async function identifyInstanceMods(
+  instanceId: string,
+  refresh = false,
+): Promise<ModIdentificationReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组版本识别需要在桌面应用中使用");
+  }
+  return invoke<ModIdentificationReport>("identify_instance_mods", {
+    instanceId,
+    refresh,
+  });
+}
+
+export async function checkModUpdates(
+  instanceId: string,
+  options: CheckModUpdatesOptions = {},
+): Promise<ModUpdateCheckReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组更新检查需要在桌面应用中使用");
+  }
+  return invoke<ModUpdateCheckReport>("check_mod_updates", {
+    instanceId,
+    relativePath: options.relativePath ?? null,
+    includeBeta: options.includeBeta ?? false,
+    includeAlpha: options.includeAlpha ?? false,
+    refresh: options.refresh ?? false,
+  });
+}
+
+export async function listCompatibleModVersions(
+  instanceId: string,
+  relativePath: string,
+  options: CompatibleModVersionsOptions = {},
+): Promise<CompatibleModVersionsReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("查询模组兼容版本需要在桌面应用中使用");
+  }
+  return invoke<CompatibleModVersionsReport>("list_compatible_mod_versions", {
+    instanceId,
+    relativePath,
+    includeBeta: options.includeBeta ?? true,
+    includeAlpha: options.includeAlpha ?? true,
+    refresh: options.refresh ?? false,
+  });
+}
+
+function modRecommendationArgs(
+  instanceId: string,
+  projectId: string,
+  options: ModRecommendationOptions,
+) {
+  return {
+    instanceId,
+    projectId,
+    versionId: options.versionId ?? null,
+    includeBeta: options.includeBeta ?? false,
+    includeAlpha: options.includeAlpha ?? false,
+    refresh: options.refresh ?? false,
+    maxCandidates: options.maxCandidates ?? null,
+    maxDepth: options.maxDepth ?? null,
+    maxEntries: options.maxEntries ?? null,
+    context: options.context ?? null,
+  };
+}
+
+export async function recommendModVersions(
+  instanceId: string,
+  projectId: string,
+  options: ModRecommendationOptions = {},
+): Promise<ModRecommendationReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("模组版本推荐需要在桌面应用中使用");
+  }
+  return invoke<ModRecommendationReport>(
+    "recommend_mod_versions",
+    modRecommendationArgs(instanceId, projectId, options),
+  );
+}
+
+export async function resolveModInstallation(
+  instanceId: string,
+  projectId: string,
+  options: ModRecommendationOptions = {},
+): Promise<ResolvedModInstallation> {
+  if (!isTauriRuntime()) {
+    throw new Error("解析模组安装方案需要在桌面应用中使用");
+  }
+  return invoke<ResolvedModInstallation>(
+    "resolve_mod_installation",
+    modRecommendationArgs(instanceId, projectId, options),
+  );
+}
+
+export async function previewModRecommendation(
+  instanceId: string,
+  projectId: string,
+  options: ModRecommendationOptions = {},
+): Promise<ModChangePreview | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("生成模组兼容性预览需要在桌面应用中使用");
+  }
+  return invoke<ModChangePreview | null>(
+    "preview_mod_recommendation",
+    modRecommendationArgs(instanceId, projectId, options),
+  );
+}
+
 // The browser preview only reads public metadata. Desktop installs use Tauri.
 async function previewModrinth(path: string, params: URLSearchParams): Promise<unknown> {
   const response = await fetch("https://api.modrinth.com/v2/" + path + "?" + params, {
@@ -1430,6 +2265,7 @@ export async function planModrinthInstall(
   versionId: string,
   includeBeta = false,
   includeAlpha = false,
+  options: ModrinthInstallCompatibilityOptions = {},
 ): Promise<ModrinthPlan> {
   if (!isTauriRuntime()) {
     throw new Error("Modrinth 安装计划需要在桌面应用中使用");
@@ -1439,6 +2275,9 @@ export async function planModrinthInstall(
     versionId,
     includeBeta,
     includeAlpha,
+    maxDepth: options.maxDepth ?? null,
+    maxEntries: options.maxEntries ?? null,
+    context: options.context ?? null,
   });
 }
 
@@ -1446,16 +2285,27 @@ export async function installModrinth(
   instanceId: string,
   versionId: string,
   includeBeta = false,
-  includeAlpha = false,
+  includeAlpha: boolean,
+  planToken: string,
+  confirmed: ModReplacement[],
+  options: ModrinthInstallCompatibilityOptions = {},
 ): Promise<ModrinthInstallReport> {
   if (!isTauriRuntime()) {
     throw new Error("Modrinth 安装需要在桌面应用中使用");
   }
   return invoke<ModrinthInstallReport>("install_modrinth", {
+    planToken,
+    replacementConfirmations: confirmed.map(({ projectId, installedVersionId, targetVersionId,
+      installedFileName, targetFileName, installedSha256, installedEnabled, replacementType, confirmationToken }) =>
+      ({ projectId, installedVersionId, targetVersionId, installedFileName, targetFileName,
+        installedSha256, installedEnabled, replacementType, confirmationToken })),
     instanceId,
     versionId,
     includeBeta,
     includeAlpha,
+    maxDepth: options.maxDepth ?? null,
+    maxEntries: options.maxEntries ?? null,
+    context: options.context ?? null,
   });
 }
 
@@ -1608,14 +2458,14 @@ export async function choosePackFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export async function chooseModFile(): Promise<string | null> {
+export async function chooseModFiles(): Promise<string[] | null> {
   if (!isTauriRuntime()) {
     throw new Error("添加本地模组需要在桌面应用中使用");
   }
 
   const selected = await open({
     title: "选择 Minecraft 模组",
-    multiple: false,
+    multiple: true,
     directory: false,
     filters: [
       {
@@ -1625,7 +2475,7 @@ export async function chooseModFile(): Promise<string | null> {
     ],
   });
 
-  return typeof selected === "string" ? selected : null;
+  return selected;
 }
 
 export async function choosePackDestination(
@@ -1760,6 +2610,13 @@ export async function launchGame(
   }
 
   return invoke<LaunchStarted>("launch_game", { request });
+}
+
+export async function pendingGameCrash() {
+  return isTauriRuntime() ? invoke<ExitedPayload|null>("pending_game_crash") : null;
+}
+export async function dismissGameCrash({pid, startedAt}: ExitedPayload) {
+  if (isTauriRuntime()) await invoke("dismiss_game_crash", {pid, startedAt});
 }
 
 export async function getLaunchStatus(): Promise<ActiveLaunch | null> {

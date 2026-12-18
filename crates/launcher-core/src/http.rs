@@ -1,4 +1,5 @@
 use crate::process::hide_console_window;
+use crate::task::CancelToken;
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
@@ -189,6 +190,10 @@ pub fn sha1_file(path: &Path) -> Result<String> {
     hash_file(path, HashAlgorithm::Sha1)
 }
 
+pub fn sha1_file_with_cancel(path: &Path, cancel: &CancelToken) -> Result<String> {
+    hash_file_with_control(path, HashAlgorithm::Sha1, Some(cancel))
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
     hash_file(path, HashAlgorithm::Sha256)
 }
@@ -198,10 +203,24 @@ pub fn sha512_file(path: &Path) -> Result<String> {
 }
 
 fn hash_file(path: &Path, algorithm: HashAlgorithm) -> Result<String> {
+    hash_file_with_control(path, algorithm, None)
+}
+
+fn hash_file_with_control(
+    path: &Path,
+    algorithm: HashAlgorithm,
+    cancel: Option<&CancelToken>,
+) -> Result<String> {
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = FileHasher::new(algorithm);
     let mut buffer = [0_u8; 64 * 1024];
     loop {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -483,6 +502,8 @@ fn temporary_path(destination: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task::{CancelToken, is_cancelled_error};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn proxy_display_omits_userinfo() {
@@ -515,5 +536,33 @@ mod tests {
 
         let previous = vec![https; 3];
         assert!(validate_redirect_chain(&previous, &https_mirror, 3).is_err());
+    }
+
+    #[test]
+    fn cancellable_sha1_preserves_hash_and_reports_cancellation() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-http-sha1-cancel-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create test directory");
+        let path = root.join("mod.jar");
+        fs::write(&path, b"test mod payload").expect("write test file");
+
+        let expected = sha1_file(&path).expect("hash file");
+        assert_eq!(
+            sha1_file_with_cancel(&path, &CancelToken::new()).expect("hash uncancelled file"),
+            expected
+        );
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let error = sha1_file_with_cancel(&path, &cancel).expect_err("cancelled hash must fail");
+        assert!(is_cancelled_error(&error));
+
+        fs::remove_dir_all(root).expect("remove test directory");
     }
 }

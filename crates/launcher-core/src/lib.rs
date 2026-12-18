@@ -14,6 +14,17 @@ pub mod java_install;
 pub mod launch;
 pub mod loader;
 pub mod loader_catalog;
+pub mod mod_cache;
+pub mod mod_compatibility;
+pub mod mod_dependencies;
+pub mod mod_icons;
+pub mod mod_import;
+pub mod mod_metadata;
+pub mod mod_recommendation;
+pub mod mod_updates;
+
+#[cfg(test)]
+mod mod_test_support;
 pub mod modrinth;
 pub mod mods;
 pub mod ownership;
@@ -30,6 +41,7 @@ pub mod task;
 pub mod transaction;
 pub mod version;
 pub mod version_catalog;
+pub mod visual_pack;
 
 pub use curseforge_key::{
     CURSEFORGE_API_KEY_ENV, clear_curseforge_api_key, configured_curseforge_api_key,

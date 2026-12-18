@@ -12,7 +12,7 @@ use launcher_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const GAME_VERSION: &str = "1.21.1";
 pub(crate) const REQUIRED_JAVA_MAJOR: u32 = 21;
@@ -161,7 +161,10 @@ struct StagePayload {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ExitedPayload {
+pub(crate) struct ExitedPayload {
+    instance_id: String,
+    instance_name: String,
+    crash: Option<crate::crash::CrashReport>,
     pid: u32,
     started_at: u64,
     code: Option<i32>,
@@ -235,6 +238,57 @@ pub fn get_launch_status(state: State<'_, AppState>) -> Result<Option<ActiveLaun
         .map_err(|error| format!("读取启动状态失败: {error:#}"))
 }
 
+#[tauri::command]
+pub async fn latest_game_crash(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<Option<crate::crash::CrashReport>, String> {
+    let instance = state
+        .instance_by_id(&instance_id)
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || crate::crash::latest(&instance.game_root))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn pending_game_crash(state: State<'_, AppState>) -> Option<ExitedPayload> {
+    state
+        .pending_crash
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[tauri::command]
+pub(crate) fn dismiss_game_crash(state: State<'_, AppState>, pid: u32, started_at: u64) {
+    let mut pending = state
+        .pending_crash
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pending
+        .as_ref()
+        .is_some_and(|p| p.pid == pid && p.started_at == started_at)
+    {
+        *pending = None;
+    }
+}
+
+fn report_exit(app: &AppHandle, mut payload: ExitedPayload) {
+    if payload.crash.is_some() {
+        payload.success = false;
+    }
+    if !payload.success {
+        // The webview may still be subscribing when a restored process exits.
+        *app.state::<AppState>()
+            .pending_crash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload.clone());
+        crate::show_main_window(app);
+    }
+    let _ = app.emit("launcher://exited", payload);
+}
+
 pub(crate) fn monitor_restored_launch(app: AppHandle, state: AppState, pid: u32, started_at: u64) {
     std::thread::spawn(move || {
         loop {
@@ -250,13 +304,25 @@ pub(crate) fn monitor_restored_launch(app: AppHandle, state: AppState, pid: u32,
                 continue;
             }
 
-            let payload = ExitedPayload {
-                pid,
-                started_at,
-                code: None,
-                success: false,
-            };
-            let _ = app.emit("launcher://exited", payload);
+            let crash = state
+                .instance_by_id(&launch.instance_id)
+                .ok()
+                .and_then(|instance| {
+                    crate::crash::analyze(&instance.game_root, started_at, pid, None)
+                });
+            // A recovered process has no wait handle. Only report a crash with evidence.
+            report_exit(
+                &app,
+                ExitedPayload {
+                    pid,
+                    started_at,
+                    instance_id: launch.instance_id,
+                    instance_name: launch.instance_name,
+                    code: None,
+                    success: crash.is_none(),
+                    crash,
+                },
+            );
             if let Err(error) = state.clear_active_launch(pid) {
                 log::error!("could not clear restored launch state for PID {pid}: {error:#}");
                 return;
@@ -1323,16 +1389,16 @@ pub async fn launch_game(
             "正在创建 Minecraft 进程",
             "info",
         );
-        let mut child = launch(&installed, &paths, &config)?;
-        let pid = child.id();
         let started_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or_default();
+        let mut child = launch(&installed, &paths, &config)?;
+        let pid = child.id();
         if let Err(error) = launch_state.set_active_launch(ActiveLaunch {
             pid,
-            instance_id,
-            instance_name,
+            instance_id: instance_id.clone(),
+            instance_name: instance_name.clone(),
             started_at,
             process_created_at_100ns: None,
         }) {
@@ -1350,31 +1416,24 @@ pub async fn launch_game(
         std::thread::spawn(move || {
             let _busy = busy;
             let result = child.wait();
-
-            let payload = match result {
-                Ok(status) => ExitedPayload {
+            let code = result.as_ref().ok().and_then(|status| status.code());
+            let success = result.as_ref().is_ok_and(|status| status.success());
+            if let Err(error) = &result {
+                log::warn!("Minecraft wait failed: {error}");
+            }
+            let crash = crate::crash::analyze(&config.game_dir, started_at, pid, code);
+            report_exit(
+                &app_for_task,
+                ExitedPayload {
                     pid,
                     started_at,
-                    code: status.code(),
-                    success: status.success(),
+                    instance_id,
+                    instance_name,
+                    code,
+                    success,
+                    crash,
                 },
-                Err(error) => {
-                    emit_stage(
-                        &app_for_task,
-                        "error",
-                        format!("无法等待 Minecraft 进程: {error}"),
-                        "error",
-                    );
-                    ExitedPayload {
-                        pid,
-                        started_at,
-                        code: None,
-                        success: false,
-                    }
-                }
-            };
-
-            let _ = app_for_task.emit("launcher://exited", payload);
+            );
             if let Err(error) = launch_state.clear_active_launch(pid) {
                 log::error!("could not clear launch state for PID {pid}: {error:#}");
             }
@@ -1416,6 +1475,16 @@ pub(crate) fn emit_stage_with_task(
     message: impl Into<String>,
     level: &str,
 ) {
+    // Query snapshots still reach the activity list. Their stages must not
+    // change the global game launch phase or present unrelated errors.
+    if app
+        .state::<AppState>()
+        .tasks
+        .snapshot(task_id)
+        .is_some_and(|task| crate::tasks::is_background_query(&task.kind))
+    {
+        return;
+    }
     let _ = app.emit(
         "launcher://stage",
         StagePayload {
@@ -1800,6 +1869,9 @@ mod tests {
         assert_eq!(started["startedAt"], 1_700_000_000_123_u64);
 
         let exited = serde_json::to_value(ExitedPayload {
+            instance_id: "test".into(),
+            instance_name: "Test".into(),
+            crash: None,
             pid: 42,
             started_at: 1_700_000_000_123,
             code: Some(0),

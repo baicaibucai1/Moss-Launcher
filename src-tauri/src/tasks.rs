@@ -1,29 +1,46 @@
-use crate::{AppState, mark_idle, try_mark_busy};
+use crate::{AppState, BusyGuard};
 use launcher_core::{TaskContext, TaskHandle, TaskId, TaskRun, TaskSnapshot, classify_task_error};
 
+pub(crate) fn is_background_query(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mod-recommendation"
+            | "mod-install-resolve"
+            | "mod-recommendation-preview"
+            | "mod-batch-plan"
+            | "mod-identify"
+            | "mod-update-check"
+            | "mod-version-list"
+    )
+}
+
 pub(crate) struct AppTask {
-    state: AppState,
+    // Drop the run before releasing the exclusive guard, including on panic.
     run: Option<TaskRun>,
+    _busy: Option<BusyGuard>,
 }
 
 impl AppTask {
     pub(crate) fn begin(state: &AppState, kind: &str) -> Result<Self, String> {
-        if !try_mark_busy(state) {
-            return Err("已有任务正在进行，请等待当前操作结束".to_string());
-        }
-        let run = state.tasks.start(kind);
-        // Exit may have been confirmed between acquiring busy and registering the task.
+        let busy = if is_background_query(kind) {
+            None
+        } else {
+            Some(BusyGuard::acquire(state).ok_or("已有任务正在进行，请等待当前操作结束")?)
+        };
+        // Register under the exit gate so cancel_all cannot miss a new query.
+        let _gate = state
+            .busy_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state
             .exit_requested
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            run.cancelled();
-            mark_idle(state);
             return Err("启动器正在退出".to_string());
         }
         Ok(Self {
-            state: state.clone(),
-            run: Some(run),
+            run: Some(state.tasks.start(kind)),
+            _busy: busy,
         })
     }
 
@@ -51,7 +68,6 @@ impl AppTask {
         if let Some(run) = self.run.take() {
             run.complete();
         }
-        mark_idle(&self.state);
         handle.snapshot()
     }
 
@@ -60,7 +76,6 @@ impl AppTask {
         if let Some(run) = self.run.take() {
             run.cancelled();
         }
-        mark_idle(&self.state);
         handle.snapshot()
     }
 
@@ -71,18 +86,7 @@ impl AppTask {
         if let Some(run) = self.run.take() {
             run.fail(code, message);
         }
-        mark_idle(&self.state);
         handle.snapshot()
-    }
-}
-
-impl Drop for AppTask {
-    fn drop(&mut self) {
-        let unsettled = self.run.is_some();
-        drop(self.run.take());
-        if unsettled {
-            mark_idle(&self.state);
-        }
     }
 }
 
@@ -111,6 +115,30 @@ mod tests {
         let accounts = ServerAccountStore::load(root.join("server-accounts.json")).unwrap();
         let state = AppState::new(install_root, root.join("java"), manager, accounts);
         (state, root)
+    }
+
+    #[test]
+    fn mod_queries_never_acquire_or_release_the_writer_guard() {
+        let (state, root) = test_state("background");
+        let query = AppTask::begin(&state, "mod-recommendation").unwrap();
+        let writer = AppTask::begin(&state, "modrinth-install").unwrap();
+        let other = AppTask::begin(&state, "mod-batch-plan").unwrap();
+        query.complete();
+        drop(other);
+        assert!(AppTask::begin(&state, "game-install").is_err());
+        writer.complete();
+        let pending = AppTask::begin(&state, "mod-update-check").unwrap();
+        assert!(state.tasks.has_active_tasks());
+        state.tasks.cancel_all();
+        assert!(pending.context().cancel_token().is_cancelled());
+        pending.cancel();
+        assert!(!state.tasks.has_active_tasks());
+        state
+            .exit_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(AppTask::begin(&state, "mod-recommendation").is_err());
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

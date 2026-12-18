@@ -33,6 +33,8 @@ const MAX_TRACKED_IPS: usize = 4096;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountRecord {
+    #[serde(default)]
+    disabled: bool,
     account_id: String,
     player_name: String,
     player_uuid: String,
@@ -69,6 +71,8 @@ impl AccountRecord {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountsFile {
+    #[serde(default)]
+    invites: Vec<Invite>,
     schema_version: u32,
     #[serde(default)]
     accounts: Vec<AccountRecord>,
@@ -79,6 +83,7 @@ impl Default for AccountsFile {
         Self {
             schema_version: STORE_VERSION,
             accounts: Vec::new(),
+            invites: Vec::new(),
         }
     }
 }
@@ -105,7 +110,7 @@ pub struct Accounts {
     mode: AccountMode,
     server: Option<String>,
     enrollment_requires_key: bool,
-    file: Mutex<AccountsFile>,
+
     rebind_limiter: Mutex<RebindLimiter>,
 }
 
@@ -152,6 +157,7 @@ impl Accounts {
                 .context("restrict skin directory permissions")?;
         }
 
+        let _guard = writer(&dir)?;
         let accounts_path = dir.join(ACCOUNTS_FILE);
         if let Ok(metadata) = fs::symlink_metadata(&accounts_path)
             && metadata.file_type().is_symlink()
@@ -178,14 +184,10 @@ impl Accounts {
             mode,
             server,
             enrollment_requires_key,
-            file: Mutex::new(file),
+
             rebind_limiter: Mutex::new(RebindLimiter::new()),
         };
         if !accounts_path.exists() {
-            let file = {
-                let guard = lock(&accounts.file);
-                clone_file(&guard)
-            };
             accounts.persist(&file)?;
         }
         Ok(accounts)
@@ -206,12 +208,20 @@ impl Accounts {
     }
 
     pub fn account_count(&self) -> usize {
-        lock(&self.file).accounts.len()
+        snapshot(&self.dir).map_or(0, |f| f.accounts.len())
     }
 
-    pub fn enroll(
+    #[cfg(test)]
+    fn enroll(
         &self,
         request: &EnrollAccountRequest,
+    ) -> std::result::Result<EnrollAccountResponse, AccountError> {
+        self.enroll_with_invite(request, None)
+    }
+    pub fn enroll_with_invite(
+        &self,
+        request: &EnrollAccountRequest,
+        invite: Option<&str>,
     ) -> std::result::Result<EnrollAccountResponse, AccountError> {
         let player_name = request.player_name.trim();
         let device_name = request.device_name.trim();
@@ -220,7 +230,26 @@ impl Accounts {
         validate_device_name(device_name)
             .map_err(|error| AccountError::BadRequest(error.to_string()))?;
 
-        let mut file = lock(&self.file);
+        let _guard = writer(&self.dir).map_err(AccountError::internal)?;
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
+        let mut next = clone_file(&file);
+        let invitation = if let Some(code) = invite {
+            let now = unix_now()?;
+            let digest = invite_digest(code);
+            Some(
+                next.invites
+                    .iter_mut()
+                    .find(|i| {
+                        !i.revoked
+                            && i.used_by.is_none()
+                            && now < i.expires_at
+                            && constant_time_eq(i.digest.as_bytes(), digest.as_bytes())
+                    })
+                    .ok_or(AccountError::Unauthorized)?,
+            )
+        } else {
+            None
+        };
         let normalized_name = player_name.to_ascii_lowercase();
         if file
             .accounts
@@ -241,6 +270,7 @@ impl Accounts {
         let account_id = generate_account_id(&file.accounts)?;
         let now = unix_now()?;
         let record = AccountRecord {
+            disabled: false,
             account_id: account_id.clone(),
             player_name: player_name.to_string(),
             player_uuid: account_id,
@@ -253,10 +283,11 @@ impl Accounts {
             updated_at: now,
         };
 
-        let mut next = clone_file(&file);
+        if let Some(i) = invitation {
+            i.used_by = Some(record.account_id.clone());
+        }
         next.accounts.push(record.clone());
         self.persist(&next).map_err(AccountError::internal)?;
-        *file = next;
 
         Ok(EnrollAccountResponse {
             account: record.identity(),
@@ -282,10 +313,11 @@ impl Accounts {
         validate_device_name(device_name)
             .map_err(|error| AccountError::BadRequest(error.to_string()))?;
 
-        let mut file = lock(&self.file);
+        let _guard = writer(&self.dir).map_err(AccountError::internal)?;
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
         let mut matched = None;
         for (index, account) in file.accounts.iter().enumerate() {
-            if verify_recovery_code(&recovery_code, &account.recovery_hash)? {
+            if !account.disabled && verify_recovery_code(&recovery_code, &account.recovery_hash)? {
                 matched = Some(index);
                 break;
             }
@@ -309,7 +341,7 @@ impl Accounts {
             device_token,
         };
         self.persist(&next).map_err(AccountError::internal)?;
-        *file = next;
+
         Ok(response)
     }
 
@@ -317,7 +349,7 @@ impl Accounts {
         &self,
         device_token: &str,
     ) -> std::result::Result<ServerAccountIdentity, AccountError> {
-        let file = lock(&self.file);
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
         let index = authenticate(&file, device_token)?;
         Ok(file.accounts[index].identity())
     }
@@ -327,7 +359,8 @@ impl Accounts {
         device_token: &str,
         player_name: &str,
     ) -> std::result::Result<ServerAccountIdentity, AccountError> {
-        let mut file = lock(&self.file);
+        let _guard = writer(&self.dir).map_err(AccountError::internal)?;
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
         let index = authenticate(&file, device_token)?;
         let player_name = player_name.trim();
         validate_player_name(player_name)
@@ -348,7 +381,7 @@ impl Accounts {
         record.updated_at = now;
         let identity = record.identity();
         self.persist(&next).map_err(AccountError::internal)?;
-        *file = next;
+
         Ok(identity)
     }
 
@@ -358,7 +391,8 @@ impl Accounts {
         bytes: &[u8],
         model: SkinModel,
     ) -> std::result::Result<ServerAccountIdentity, AccountError> {
-        let mut file = lock(&self.file);
+        let _guard = writer(&self.dir).map_err(AccountError::internal)?;
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
         let index = authenticate(&file, device_token)?;
         if bytes.len() as u64 > MAX_SKIN_BYTES {
             return Err(AccountError::PayloadTooLarge);
@@ -392,9 +426,9 @@ impl Accounts {
         record.updated_at = now;
         let identity = record.identity();
         self.persist(&next).map_err(AccountError::internal)?;
-        *file = next;
+
         if let Some(previous_hash) = previous_hash {
-            remove_unreferenced_skin(&self.skins_dir, &file, &previous_hash);
+            remove_unreferenced_skin(&self.skins_dir, &next, &previous_hash);
         }
         Ok(identity)
     }
@@ -403,7 +437,8 @@ impl Accounts {
         &self,
         device_token: &str,
     ) -> std::result::Result<ServerAccountIdentity, AccountError> {
-        let mut file = lock(&self.file);
+        let _guard = writer(&self.dir).map_err(AccountError::internal)?;
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
         let index = authenticate(&file, device_token)?;
         let now = unix_now()?;
         let mut next = clone_file(&file);
@@ -416,9 +451,9 @@ impl Accounts {
         record.updated_at = now;
         let identity = record.identity();
         self.persist(&next).map_err(AccountError::internal)?;
-        *file = next;
+
         if let Some(previous_hash) = previous_hash {
-            remove_unreferenced_skin(&self.skins_dir, &file, &previous_hash);
+            remove_unreferenced_skin(&self.skins_dir, &next, &previous_hash);
         }
         Ok(identity)
     }
@@ -427,7 +462,7 @@ impl Accounts {
         let player_name = player_name.trim();
         validate_player_name(player_name).ok()?;
         let normalized_name = player_name.to_ascii_lowercase();
-        let file = lock(&self.file);
+        let file = snapshot(&self.dir).ok()?;
         file.accounts
             .iter()
             .find(|account| account.player_name.to_ascii_lowercase() == normalized_name)
@@ -435,7 +470,14 @@ impl Accounts {
     }
 
     pub fn verify(&self, request: &VerifySessionRequest) -> VerifySessionResponse {
-        let file = lock(&self.file);
+        let Ok(file) = snapshot(&self.dir) else {
+            return VerifySessionResponse {
+                allowed: false,
+                mode: self.mode,
+                account: None,
+                reason: Some("account store unavailable".into()),
+            };
+        };
         let device_token = request.device_token.trim();
         let requested_name = request
             .player_name
@@ -444,7 +486,7 @@ impl Accounts {
             .filter(|name| !name.is_empty());
         let mut account = None;
         if !device_token.is_empty() && validate_device_token(device_token).is_ok() {
-            account = authenticate(&file, device_token)
+            account = token_index(&file, device_token)
                 .ok()
                 .map(|index| file.accounts[index].identity());
         }
@@ -473,6 +515,18 @@ impl Accounts {
         }
 
         if let Some(identity) = account {
+            if file
+                .accounts
+                .iter()
+                .any(|a| a.disabled && a.account_id == identity.account_id)
+            {
+                return VerifySessionResponse {
+                    allowed: false,
+                    mode: self.mode,
+                    account: None,
+                    reason: Some("account disabled".into()),
+                };
+            }
             if let Some(player_name) = requested_name
                 && !player_name.eq_ignore_ascii_case(&identity.player_name)
             {
@@ -554,6 +608,137 @@ impl Accounts {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Invite {
+    id: String,
+    digest: String,
+    expires_at: u64,
+    #[serde(default)]
+    revoked: bool,
+    used_by: Option<String>,
+}
+
+fn writer(dir: &Path) -> Result<fs::File> {
+    let handle = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("accounts.lock"))?;
+    handle.lock()?;
+    Ok(handle)
+}
+
+fn snapshot(dir: &Path) -> Result<AccountsFile> {
+    let path = dir.join(ACCOUNTS_FILE);
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        bail!("accounts file must not be a link")
+    }
+    let data = serde_json::from_slice(&fs::read(path)?)?;
+    validate_accounts_file(&data)?;
+    Ok(data)
+}
+
+fn invite_digest(code: &str) -> String {
+    hex::encode(Sha256::digest(code.as_bytes()))
+}
+
+pub fn manage(dir: &Path, action: &[String]) -> Result<serde_json::Value> {
+    use serde_json::json;
+    // Atomic replacement by root would leave a private file unreadable by the service.
+    #[cfg(target_os = "linux")]
+    if action.get(1).is_some_and(|op| op != "list") {
+        use std::os::unix::fs::MetadataExt;
+        let owner = fs::metadata(dir.join(ACCOUNTS_FILE))?.uid();
+        if fs::metadata("/proc/self")?.uid() != owner {
+            bail!("run account administration as the service user (uid {owner})")
+        }
+    }
+    let _guard = writer(dir)?;
+    let mut data = snapshot(dir).context("read account store, run init or serve first")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let args: Vec<_> = action.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["account", "list"] => {
+            let rows: Vec<_> = data
+                .accounts
+                .iter()
+                .map(|a| {
+                    json!({
+                    "id":a.account_id,
+                    "name":a.player_name,
+                    "disabled":a.disabled,
+                    "createdAt":a.created_at
+                    })
+                })
+                .collect();
+            return Ok(rows.into());
+        }
+        ["account", op @ ("disable" | "enable"), id] => {
+            let a = data
+                .accounts
+                .iter_mut()
+                .find(|a| a.account_id == *id)
+                .context("unknown account ID")?;
+            a.disabled = *op == "disable";
+            a.updated_at = now;
+            json!({"id":a.account_id,"disabled":a.disabled})
+        }
+        ["invite", "create"] | ["invite", "create", "--hours", _] => {
+            let hours = args.get(3).unwrap_or(&"24").parse::<u64>()?;
+            if !(1..=8760).contains(&hours) {
+                bail!("hours must be 1..8760")
+            }
+            let id = hex::encode(random_bytes::<12>()?);
+            let code = format!("mbi_{}", hex::encode(random_bytes::<32>()?));
+            let expires_at = now + hours * 3600;
+            data.invites.push(Invite {
+                id: id.clone(),
+                digest: invite_digest(&code),
+                expires_at,
+                revoked: false,
+                used_by: None,
+            });
+            json!({"id":id,"code":code,"expiresAt":expires_at})
+        }
+        ["invite", "list"] => {
+            let rows: Vec<_> = data
+                .invites
+                .iter()
+                .map(|i| {
+                    let status = if i.used_by.is_some() {
+                        "used"
+                    } else if i.revoked {
+                        "revoked"
+                    } else if i.expires_at <= now {
+                        "expired"
+                    } else {
+                        "active"
+                    };
+                    json!({"id":i.id,"expiresAt":i.expires_at,"status":status})
+                })
+                .collect();
+            return Ok(rows.into());
+        }
+        ["invite", "revoke", id] => {
+            let invite = data
+                .invites
+                .iter_mut()
+                .find(|i| i.id == *id)
+                .context("unknown invitation ID")?;
+            if invite.used_by.is_some() {
+                bail!("already redeemed")
+            }
+            invite.revoked = true;
+            json!({"id":id,"status":"revoked"})
+        }
+        _ => bail!("invalid administration command; see --help"),
+    };
+    atomic_write(&dir.join(ACCOUNTS_FILE), &serde_json::to_vec_pretty(&data)?)?;
+    Ok(result)
+}
+
 fn validate_accounts_file(file: &AccountsFile) -> Result<()> {
     if file.schema_version != STORE_VERSION {
         bail!(
@@ -612,7 +797,7 @@ fn validate_accounts_file(file: &AccountsFile) -> Result<()> {
     Ok(())
 }
 
-fn authenticate(
+fn token_index(
     file: &AccountsFile,
     device_token: &str,
 ) -> std::result::Result<usize, AccountError> {
@@ -626,6 +811,13 @@ fn authenticate(
         .ok_or(AccountError::Unauthorized)
 }
 
+fn authenticate(file: &AccountsFile, token: &str) -> std::result::Result<usize, AccountError> {
+    let index = token_index(file, token)?;
+    if file.accounts[index].disabled {
+        return Err(AccountError::Unauthorized);
+    }
+    Ok(index)
+}
 fn authenticate_proof(file: &AccountsFile, normalized_proof: &str) -> Option<usize> {
     let digest = hash_device_proof(normalized_proof);
     file.accounts.iter().position(|account| {
@@ -978,6 +1170,53 @@ mod tests {
         (response.recovery_code, response.device_token)
     }
 
+    #[test]
+    fn live_admin_and_single_use_invites() {
+        let temporary = TemporaryDirectory::new("admin");
+        let accounts = open_accounts(&temporary, AccountMode::Managed);
+        let admin = |a: &[&str]| {
+            super::manage(
+                accounts.dir(),
+                &a.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let created = admin(&["invite", "create"]);
+        let code = created["code"].as_str().unwrap();
+        let req = EnrollAccountRequest {
+            player_name: "Tester".into(),
+            device_name: "Test".into(),
+        };
+        let account = accounts.enroll_with_invite(&req, Some(code)).unwrap();
+        assert!(accounts.enroll_with_invite(&req, Some(code)).is_err());
+        assert!(
+            !fs::read_to_string(accounts.dir().join("accounts.json"))
+                .unwrap()
+                .contains(code)
+        );
+        assert_eq!(admin(&["invite", "list"])[0]["status"], "used");
+        let id = &account.account.account_id;
+        let token = &account.device_token;
+        admin(&["account", "disable", id]);
+        assert!(accounts.me(token).is_err());
+        assert!(
+            !accounts
+                .verify(&VerifySessionRequest {
+                    device_token: String::new(),
+                    device_proof: Some(device_proof_from_token(token).unwrap()),
+                    player_name: None
+                })
+                .allowed
+        );
+        admin(&["account", "enable", id]);
+        assert!(accounts.me(token).is_ok());
+        let other = admin(&["invite", "create"]);
+        admin(&["invite", "revoke", other["id"].as_str().unwrap()]);
+        assert!(matches!(
+            accounts.enroll_with_invite(&req, other["code"].as_str()),
+            Err(super::AccountError::Unauthorized)
+        ));
+    }
     #[test]
     fn persists_only_hashed_secrets_and_stable_identity_fields() {
         let temporary = TemporaryDirectory::new("persist");

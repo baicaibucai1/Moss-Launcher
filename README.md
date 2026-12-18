@@ -250,7 +250,15 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 识别阶段不会解压或执行包内文件；安装阶段会下载 client/both 文件并解压 overrides 或完整实例 ZIP 中的客户端文件，绝不执行包内程序。完整实例 ZIP 会跳过 `versions/`、`libraries/`、`assets/`、`logs/`、存档、`options.txt`、`servers.dat` 和启动器账号文件；未声明 Minecraft 版本，或包含 `mods/` 但无法识别加载器时会阻止安装。所有格式都会拒绝路径穿越、重复/大小写冲突路径、符号链接、Windows 保留设备名和明显的服务端目录。
 
-CurseForge 安装需要个人 API key。可以在“设置 → 整合包下载”中保存到 Windows 凭据管理器，也可以设置 `MOSSBRIDGE_CURSEFORGE_API_KEY`；项目不内置任何第三方 key。
+首页「下载」合并 Modrinth 与 CurseForge 搜索结果，可按类别下载适配当前 Minecraft 版本的 ZIP 文件。光影保存到实例的 `shaderpacks/`，资源包保存到 `resourcepacks/`，需在游戏内启用。文件会校验长度、SHA-1 和 ZIP 结构，同名不同内容不会覆盖。
+
+「获取模组」会同时按实例加载器和游戏版本搜索两个平台，无需切换平台。仅在 CurseForge 提供的模组下载后先预览 JAR 的兼容性并确认导入，前置需另行安装。作者关闭第三方分发时，请使用项目页。
+
+光影、资源包和 CurseForge 模组默认优先使用 [MCIM 国内镜像](https://www.mcimirror.top/)，请求失败时尝试官方源，也可切换到「仅官方源」。密钥仅发给 CurseForge 官方 API。
+
+游戏异常结束时，启动器会回到前台并显示退出代码、本次崩溃的关键报错和处理建议。「下载与任务」中的「分析最近一次崩溃」可重新查看当前实例已有的崩溃报告。
+
+CurseForge 官方 API 和整合包安装需要个人 API key。可以在“设置 → 整合包下载”中保存到 Windows 凭据管理器，也可以设置 `MOSSBRIDGE_CURSEFORGE_API_KEY`；项目不内置任何第三方 key。
 
 服务端 CLI 的 `pack` 命令可以把客户端目录打成带服务器元数据的 `.mrpack`。元数据位于 `overrides/.mossbridge/server.json`，客户端识别后会直接填入服务器地址；从服务端整合包目录下载时，也会使用目录响应中的 `server` 字段作为回退。`.mossbridge/` 只用于识别和实例配置，安装时不会写入游戏目录。
 

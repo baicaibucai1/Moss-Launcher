@@ -1,6 +1,12 @@
 mod commands;
+mod content;
+mod crash;
 mod instances;
 mod library;
+mod mod_batch;
+mod mod_presentation;
+mod mod_updates;
+mod mod_wiki;
 mod pack_portal;
 mod server_accounts;
 mod system_memory;
@@ -34,6 +40,7 @@ pub struct AppState {
     pub(crate) server_accounts: Arc<RwLock<launcher_core::ServerAccountStore>>,
     pub(crate) tasks: launcher_core::TaskRegistry,
     launch: Arc<Mutex<Option<ActiveLaunch>>>,
+    pending_crash: Arc<Mutex<Option<commands::ExitedPayload>>>,
     launch_store_path: Option<PathBuf>,
     busy: Arc<AtomicBool>,
     busy_guard: Arc<Mutex<()>>,
@@ -69,6 +76,7 @@ impl AppState {
             server_accounts: Arc::new(RwLock::new(server_accounts)),
             tasks: launcher_core::TaskRegistry::default(),
             launch: Arc::new(Mutex::new(None)),
+            pending_crash: Arc::default(),
             launch_store_path,
             busy: Arc::new(AtomicBool::new(false)),
             busy_guard: Arc::new(Mutex::new(())),
@@ -192,7 +200,12 @@ impl AppState {
         if self.exit_requested.load(Ordering::Acquire) {
             anyhow::bail!("启动器正在退出，已取消切换实例隔离模式");
         }
-        if self.tasks.has_active_tasks() {
+        if self
+            .tasks
+            .list()
+            .iter()
+            .any(|task| !task.is_terminal() && !tasks::is_background_query(&task.kind))
+        {
             anyhow::bail!("仍有任务正在进行，请等待任务结束后再切换隔离模式");
         }
         if self.active_launch()?.is_some() {
@@ -597,7 +610,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                if window.state::<AppState>().busy.load(Ordering::Acquire) {
+                let state = window.state::<AppState>();
+                if state.busy.load(Ordering::Acquire) || state.tasks.has_active_tasks() {
                     request_exit(window.app_handle());
                     return;
                 }
@@ -614,6 +628,9 @@ pub fn run() {
             commands::get_task,
             commands::cancel_task,
             commands::get_launch_status,
+            commands::latest_game_crash,
+            commands::pending_game_crash,
+            commands::dismiss_game_crash,
             commands::get_instances,
             commands::switch_instance,
             commands::create_instance,
@@ -629,10 +646,30 @@ pub fn run() {
             library::set_game_source,
             library::list_loader_versions,
             library::get_minecraft_version_java_major,
+            content::search_content,
+            content::content_versions,
+            content::download_content,
+            mod_wiki::mod_wiki_summary,
             library::list_instance_mods,
+            library::analyze_instance_mods,
+            library::preview_mod_changes,
+            mod_updates::identify_instance_mods,
+            mod_updates::check_mod_updates,
+            mod_updates::list_compatible_mod_versions,
+            mod_updates::recommend_mod_versions,
+            mod_updates::resolve_mod_installation,
+            mod_updates::preview_mod_recommendation,
             library::set_instance_mod_enabled,
             library::delete_instance_mod,
             library::add_instance_mod,
+            library::inspect_local_mods,
+            library::import_local_mods,
+            mod_batch::plan_mod_batch,
+            mod_batch::install_mod_batch,
+            mod_presentation::mod_project_icon,
+            library::get_mod_icon,
+            library::get_mod_cache_stats,
+            library::clear_mod_cache,
             library::list_instance_mod_counts,
             library::search_modrinth_mods,
             library::list_modrinth_project_versions,

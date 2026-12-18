@@ -3,6 +3,8 @@
 //! This module only reads metadata and regular files. It never extracts or
 //! executes archive entries.
 
+use crate::mod_cache::{ModAnalysisOutcome, ModCache};
+use crate::mod_metadata::{ArchiveAnalysis, ArchiveMetadata};
 use crate::ownership::{
     FileProtection, MANAGED_FILES_RELATIVE_PATH, ManagedFileRecord, ManagedFileStore,
 };
@@ -21,12 +23,11 @@ use zip::ZipArchive;
 
 pub const MODS_DIRECTORY: &str = "mods";
 pub const MAX_MODS_ENTRIES: usize = 4096;
-pub const MAX_ARCHIVE_ENTRIES: usize = 65_536;
-pub const MAX_MOD_METADATA_BYTES: u64 = 1024 * 1024;
+pub use crate::mod_icons::MAX_INLINE_ICON_CHARS;
+pub use crate::mod_metadata::{MAX_ARCHIVE_ENTRIES, MAX_MOD_METADATA_BYTES};
 pub const MAX_LOCAL_MOD_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_SCAN_MOD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_ICON_PATH_CHARS: usize = 512;
-pub const MAX_INLINE_ICON_CHARS: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -68,7 +69,10 @@ pub struct InstalledMod {
     pub authors: Vec<String>,
     pub description: String,
     pub loaders: Vec<String>,
+    pub mod_ids: Vec<String>,
+    pub minecraft_versions: Vec<String>,
     pub icon: Option<String>,
+    pub icon_cache_key: Option<String>,
     pub source: ModSource,
     pub owner: Option<String>,
     pub managed: bool,
@@ -105,6 +109,8 @@ pub struct ModScanReport {
     pub warnings: Vec<String>,
     pub skipped_entries: usize,
     pub truncated: bool,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
 }
 
 impl ModScanReport {
@@ -164,6 +170,7 @@ fn operation_error<T>(kind: ModOperationErrorKind, message: impl Into<String>) -
     Err(anyhow::Error::new(ModOperationError::new(kind, message)))
 }
 
+#[allow(dead_code)]
 #[derive(Default)]
 struct ParsedModMetadata {
     name: Option<String>,
@@ -178,6 +185,7 @@ struct ParsedModMetadata {
     loader_dependency: Option<String>,
 }
 
+#[allow(dead_code)]
 struct ParsedArchiveMetadata {
     metadata: ParsedModMetadata,
     parse_error: Option<String>,
@@ -189,6 +197,7 @@ enum ScanOwnership {
     Corrupt,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum ManifestKind {
     Fabric,
@@ -237,22 +246,33 @@ pub fn count_instance_mods(game_root: &Path) -> Result<usize> {
             break;
         }
         let entry = entry.with_context(|| format!("read entry in {}", mods_path.display()))?;
-        let metadata = entry
-            .metadata()
+        let metadata = fs::symlink_metadata(entry.path())
             .with_context(|| format!("inspect {}", entry.path().display()))?;
-        if metadata.is_file() && classify_mod_file(&entry.file_name().to_string_lossy()).is_some() {
+        if !is_link_or_reparse(&metadata)
+            && metadata.is_file()
+            && classify_mod_file(&entry.file_name().to_string_lossy()).is_some()
+        {
             count += 1;
         }
     }
     Ok(count)
 }
 
-/// Scans only `<game_root>/mods`.
-///
-/// A missing mods directory is an empty result. Unsafe entries are skipped
-/// with a warning; malformed or unsupported archive metadata never fails the
-/// whole scan.
 pub fn scan_instance_mods(game_root: &Path) -> Result<ModScanReport> {
+    scan_instance_mods_internal(game_root, None)
+}
+
+pub fn scan_instance_mods_with_cache(
+    game_root: &Path,
+    cache: &mut ModCache,
+) -> Result<ModScanReport> {
+    scan_instance_mods_internal(game_root, Some(cache))
+}
+
+fn scan_instance_mods_internal(
+    game_root: &Path,
+    mut cache: Option<&mut ModCache>,
+) -> Result<ModScanReport> {
     let mods_path = mods_dir(game_root);
     let mut report = ModScanReport {
         mods_dir: mods_path.clone(),
@@ -260,7 +280,10 @@ pub fn scan_instance_mods(game_root: &Path) -> Result<ModScanReport> {
         warnings: Vec::new(),
         skipped_entries: 0,
         truncated: false,
+        cache_hits: 0,
+        cache_misses: 0,
     };
+    let cache_enabled = cache.is_some();
 
     match fs::symlink_metadata(game_root) {
         Ok(metadata) if is_link_or_reparse(&metadata) => {
@@ -338,18 +361,6 @@ pub fn scan_instance_mods(game_root: &Path) -> Result<ModScanReport> {
 
         let size = metadata.len();
         let relative_path = format!("{MODS_DIRECTORY}/{file_name}");
-        let parsed = if size > MAX_SCAN_MOD_BYTES {
-            ParsedArchiveMetadata {
-                metadata: ParsedModMetadata::default(),
-                parse_error: Some(format!(
-                    "mod file is larger than the {MAX_SCAN_MOD_BYTES}-byte inspection limit"
-                )),
-                warning: Some("using filename because the archive was not inspected".to_string()),
-            }
-        } else {
-            parse_archive_metadata(&path)
-        };
-
         let sha256 = match sha256_file(&path) {
             Ok(hash) => hash,
             Err(error) => {
@@ -359,45 +370,99 @@ pub fn scan_instance_mods(game_root: &Path) -> Result<ModScanReport> {
                 String::new()
             }
         };
-
+        let parsed = if size > MAX_SCAN_MOD_BYTES {
+            ModAnalysisOutcome {
+                analysis: ArchiveAnalysis {
+                    metadata: ArchiveMetadata::default(),
+                    parse_error: Some(format!(
+                        "mod file is larger than the {MAX_SCAN_MOD_BYTES}-byte inspection limit"
+                    )),
+                    warning: Some(
+                        "using filename because the archive was not inspected".to_string(),
+                    ),
+                    safe_to_import: false,
+                    safety_error: Some(format!("模组文件超过 {MAX_SCAN_MOD_BYTES} 字节扫描上限")),
+                    icon: None,
+                },
+                cache_hit: false,
+                icon_data_url: None,
+            }
+        } else if cache_enabled && !sha256.is_empty() {
+            let outcome = cache
+                .as_deref_mut()
+                .expect("cache presence checked")
+                .load_or_analyze(&path, &sha256);
+            if outcome.cache_hit {
+                report.cache_hits = report.cache_hits.saturating_add(1);
+            } else {
+                report.cache_misses = report.cache_misses.saturating_add(1);
+            }
+            outcome
+        } else {
+            ModCache::analyze_without_cache(&path)
+        };
+        let ModAnalysisOutcome {
+            analysis,
+            icon_data_url,
+            ..
+        } = parsed;
+        let ArchiveAnalysis {
+            metadata,
+            parse_error,
+            warning,
+            icon: archived_icon,
+            ..
+        } = analysis;
         let fallback = fallback_mod_name(&file_name);
+        let name = metadata.name.clone().unwrap_or_else(|| fallback.clone());
+        let mod_id = metadata.mod_id.clone().unwrap_or_else(|| fallback.clone());
+        let mut mod_ids = metadata.mod_ids.clone();
+        if mod_ids.is_empty() {
+            mod_ids.push(mod_id.clone());
+        } else if !mod_ids
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&mod_id))
+        {
+            mod_ids.insert(0, mod_id.clone());
+        }
+        let icon = icon_data_url;
+        let icon_cache_key = if cache_enabled {
+            archived_icon.map(|icon| icon.key)
+        } else {
+            None
+        };
         let mut mod_entry = InstalledMod {
             file_name: file_name.clone(),
             relative_path: relative_path.clone(),
             enabled,
             size,
             sha256: sha256.clone(),
-            name: parsed
-                .metadata
-                .name
-                .clone()
-                .unwrap_or_else(|| fallback.clone()),
-            version: parsed.metadata.version.clone().unwrap_or_default(),
-            mod_id: parsed
-                .metadata
-                .mod_id
-                .clone()
-                .unwrap_or_else(|| fallback.clone()),
-            authors: parsed.metadata.authors.clone(),
-            description: parsed.metadata.description.clone(),
-            loaders: parsed.metadata.loaders.clone(),
-            icon: parsed.metadata.icon.clone(),
+            name,
+            version: metadata.version.unwrap_or_default(),
+            mod_id,
+            authors: metadata.authors,
+            description: metadata.description,
+            loaders: metadata.loaders,
+            mod_ids,
+            minecraft_versions: metadata.minecraft_versions,
+            icon,
+            icon_cache_key,
             source: ModSource::Player,
             owner: None,
             managed: false,
             modified: false,
             ownership: None,
-            environment: parsed.metadata.environment.clone(),
-            minecraft_dependency: parsed.metadata.minecraft_dependency.clone(),
-            loader_dependency: parsed.metadata.loader_dependency.clone(),
-            parse_error: parsed.parse_error,
-            warning: parsed.warning,
+            environment: metadata.environment,
+            minecraft_dependency: metadata.minecraft_dependency,
+            loader_dependency: metadata.loader_dependency,
+            parse_error,
+            warning,
         };
 
         match &ownership {
             ScanOwnership::Trusted(records) => {
                 if let Some(record) = managed_record_for_path(records, &relative_path, &file_name) {
-                    let source = source_from_owner(&record.owner);
+                    let source = source_from_owner(&record.owner, &record.source);
                     let modified = if sha256.is_empty() {
                         false
                     } else {
@@ -541,7 +606,9 @@ fn load_scan_ownership(game_root: &Path, warnings: &mut Vec<String>) -> ScanOwne
     }
 }
 
-fn index_managed_records(store: ManagedFileStore) -> BTreeMap<String, ManagedFileRecord> {
+pub(crate) fn index_managed_records(
+    store: ManagedFileStore,
+) -> BTreeMap<String, ManagedFileRecord> {
     let mut records = BTreeMap::new();
     for record in store.files {
         records
@@ -551,7 +618,7 @@ fn index_managed_records(store: ManagedFileStore) -> BTreeMap<String, ManagedFil
     records
 }
 
-fn managed_record_for_path<'a>(
+pub(crate) fn managed_record_for_path<'a>(
     records: &'a BTreeMap<String, ManagedFileRecord>,
     relative_path: &str,
     file_name: &str,
@@ -582,7 +649,7 @@ fn managed_record_for_path<'a>(
     None
 }
 
-fn source_from_owner(owner: &str) -> ModSource {
+fn source_from_owner(owner: &str, record_source: &str) -> ModSource {
     let owner = owner.trim();
     if owner
         .get(..5)
@@ -603,11 +670,22 @@ fn source_from_owner(owner: &str) -> ModSource {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("modrinth:"))
     {
         let rest = &owner[9..];
-        let (project_id, version_id) = rest
+        let (project_id, owner_version_id) = rest
             .split_once(':')
             .map_or((rest.trim(), ""), |(project, version)| {
                 (project.trim(), version.trim())
             });
+        let record_source = record_source.trim();
+        let record_version_id = record_source
+            .get(..9)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("modrinth:"))
+            .map(|_| record_source[9..].trim())
+            .unwrap_or_default();
+        let version_id = if owner_version_id.is_empty() {
+            record_version_id
+        } else {
+            owner_version_id
+        };
         if !project_id.is_empty() {
             return ModSource::Modrinth {
                 project_id: project_id.to_string(),
@@ -618,7 +696,7 @@ fn source_from_owner(owner: &str) -> ModSource {
     ModSource::Unknown
 }
 
-fn classify_mod_file(file_name: &str) -> Option<bool> {
+pub(crate) fn classify_mod_file(file_name: &str) -> Option<bool> {
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".jar") && lower.len() > 4 {
         return Some(true);
@@ -632,7 +710,7 @@ fn classify_mod_file(file_name: &str) -> Option<bool> {
     None
 }
 
-fn fallback_mod_name(file_name: &str) -> String {
+pub(crate) fn fallback_mod_name(file_name: &str) -> String {
     let mut stem = file_name;
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".disabled") {
@@ -649,6 +727,7 @@ fn fallback_mod_name(file_name: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn parse_archive_metadata(path: &Path) -> ParsedArchiveMetadata {
     let mut archive = match File::open(path) {
         Ok(file) => match ZipArchive::new(file) {
@@ -751,10 +830,12 @@ fn parse_archive_metadata(path: &Path) -> ParsedArchiveMetadata {
     }
 }
 
+#[allow(dead_code)]
 fn normalize_archive_name(name: &str) -> String {
     name.trim_start_matches('/').replace('\\', "/")
 }
 
+#[allow(dead_code)]
 fn find_archive_entry(names: &[String], expected: &str) -> Option<String> {
     names
         .iter()
@@ -762,6 +843,7 @@ fn find_archive_entry(names: &[String], expected: &str) -> Option<String> {
         .cloned()
 }
 
+#[allow(dead_code)]
 fn read_small_archive_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
@@ -797,6 +879,7 @@ fn read_small_archive_entry<R: Read + std::io::Seek>(
     Ok(bytes)
 }
 
+#[allow(dead_code)]
 fn parse_manifest(kind: ManifestKind, bytes: &[u8]) -> Result<ParsedModMetadata> {
     let bytes = strip_utf8_bom(bytes);
     match kind {
@@ -807,10 +890,12 @@ fn parse_manifest(kind: ManifestKind, bytes: &[u8]) -> Result<ParsedModMetadata>
     }
 }
 
+#[allow(dead_code)]
 fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
+#[allow(dead_code)]
 fn parse_fabric_metadata(bytes: &[u8]) -> Result<ParsedModMetadata> {
     let value: Value =
         serde_json::from_slice(bytes).context("fabric.mod.json is not valid JSON")?;
@@ -841,6 +926,7 @@ fn parse_fabric_metadata(bytes: &[u8]) -> Result<ParsedModMetadata> {
     })
 }
 
+#[allow(dead_code)]
 fn parse_quilt_metadata(bytes: &[u8]) -> Result<ParsedModMetadata> {
     let value: Value = serde_json::from_slice(bytes).context("quilt.mod.json is not valid JSON")?;
     let root = value
@@ -886,6 +972,7 @@ fn parse_quilt_metadata(bytes: &[u8]) -> Result<ParsedModMetadata> {
     })
 }
 
+#[allow(dead_code)]
 fn required_json_string(value: Option<&Value>, label: &str) -> Result<String> {
     json_text(value)
         .map(|value| value.trim().to_string())
@@ -893,6 +980,7 @@ fn required_json_string(value: Option<&Value>, label: &str) -> Result<String> {
         .with_context(|| format!("{label} is missing or empty"))
 }
 
+#[allow(dead_code)]
 fn json_text(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(value) => {
@@ -917,6 +1005,7 @@ fn json_text(value: Option<&Value>) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 fn json_author_list(value: Option<&Value>) -> Vec<String> {
     let mut authors = Vec::new();
     match value {
@@ -936,6 +1025,7 @@ fn json_author_list(value: Option<&Value>) -> Vec<String> {
     deduplicate_authors(authors)
 }
 
+#[allow(dead_code)]
 fn deduplicate_authors(authors: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();
@@ -954,6 +1044,7 @@ fn deduplicate_authors(authors: Vec<String>) -> Vec<String> {
     result
 }
 
+#[allow(dead_code)]
 fn parse_fabric_dependencies(value: Option<&Value>) -> (Option<String>, Option<String>) {
     let Some(depends) = value.and_then(Value::as_object) else {
         return (None, None);
@@ -976,6 +1067,7 @@ fn parse_fabric_dependencies(value: Option<&Value>) -> (Option<String>, Option<S
     (minecraft, loader)
 }
 
+#[allow(dead_code)]
 fn parse_icon(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(icon) => normalize_icon(icon),
@@ -1008,6 +1100,7 @@ fn parse_icon(value: Option<&Value>) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 fn normalize_icon(icon: &str) -> Option<String> {
     let icon = icon.trim();
     if icon.is_empty() {
@@ -1030,6 +1123,7 @@ fn normalize_icon(icon: &str) -> Option<String> {
     Some(normalized)
 }
 
+#[allow(dead_code)]
 fn clean_text(value: &str, max_chars: usize) -> String {
     let mut result = String::new();
     for character in value.trim().chars().take(max_chars) {
@@ -1041,6 +1135,7 @@ fn clean_text(value: &str, max_chars: usize) -> String {
     result.trim().to_string()
 }
 
+#[allow(dead_code)]
 fn parse_toml_metadata(bytes: &[u8], loader: &str) -> Result<ParsedModMetadata> {
     let text = std::str::from_utf8(bytes).context("mods.toml is not UTF-8")?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -1136,6 +1231,7 @@ fn parse_toml_metadata(bytes: &[u8], loader: &str) -> Result<ParsedModMetadata> 
     })
 }
 
+#[allow(dead_code)]
 fn find_unquoted_equals(line: &str) -> Option<usize> {
     let mut quote = None;
     let mut escaped = false;
@@ -1156,6 +1252,7 @@ fn find_unquoted_equals(line: &str) -> Option<usize> {
     None
 }
 
+#[allow(dead_code)]
 fn normalize_toml_key(key: &str) -> String {
     key.trim()
         .trim_matches('"')
@@ -1164,6 +1261,7 @@ fn normalize_toml_key(key: &str) -> String {
         .to_ascii_lowercase()
 }
 
+#[allow(dead_code)]
 fn parse_toml_value(first: &str, lines: &[&str], index: usize) -> Result<(String, usize)> {
     let first = first.trim_start();
     if let Some(delimiter) = triple_quote_delimiter(first) {
@@ -1206,6 +1304,7 @@ fn parse_toml_value(first: &str, lines: &[&str], index: usize) -> Result<(String
     Ok((strip_toml_comment(first).trim().to_string(), index))
 }
 
+#[allow(dead_code)]
 fn triple_quote_delimiter(value: &str) -> Option<&'static str> {
     if value.starts_with("\"\"\"") {
         Some("\"\"\"")
@@ -1216,6 +1315,7 @@ fn triple_quote_delimiter(value: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(dead_code)]
 fn parse_toml_basic_string(value: &str) -> Result<String> {
     let value = value.trim_start();
     let Some(mut input) = value.strip_prefix('"') else {
@@ -1239,6 +1339,7 @@ fn parse_toml_basic_string(value: &str) -> Result<String> {
     bail!("unterminated TOML string")
 }
 
+#[allow(dead_code)]
 fn parse_toml_literal_string(value: &str) -> Result<String> {
     let value = value.trim_start();
     let Some(input) = value.strip_prefix('\'') else {
@@ -1250,6 +1351,7 @@ fn parse_toml_literal_string(value: &str) -> Result<String> {
     Ok(input[..end].to_string())
 }
 
+#[allow(dead_code)]
 fn decode_toml_string(value: &str, basic: bool) -> Result<String> {
     if !basic {
         return Ok(value.to_string());
@@ -1271,6 +1373,7 @@ fn decode_toml_string(value: &str, basic: bool) -> Result<String> {
     Ok(result)
 }
 
+#[allow(dead_code)]
 fn decode_toml_escape(escaped: char, input: &mut &str) -> Result<String> {
     let decoded = match escaped {
         'b' => "\u{0008}".to_string(),
@@ -1287,6 +1390,7 @@ fn decode_toml_escape(escaped: char, input: &mut &str) -> Result<String> {
     Ok(decoded)
 }
 
+#[allow(dead_code)]
 fn decode_toml_unicode(input: &mut &str, digits: usize) -> Result<String> {
     if input.len() < digits {
         bail!("short TOML Unicode escape");
@@ -1301,6 +1405,7 @@ fn decode_toml_unicode(input: &mut &str, digits: usize) -> Result<String> {
     Ok(character.to_string())
 }
 
+#[allow(dead_code)]
 fn collect_toml_array(first: &str, lines: &[&str], index: usize) -> Result<(String, usize)> {
     let mut collected = strip_toml_comment(first).trim().to_string();
     if toml_array_is_closed(&collected) {
@@ -1319,6 +1424,7 @@ fn collect_toml_array(first: &str, lines: &[&str], index: usize) -> Result<(Stri
     bail!("unterminated TOML array")
 }
 
+#[allow(dead_code)]
 fn toml_array_is_closed(value: &str) -> bool {
     let mut depth = 0_i32;
     let mut quote = None;
@@ -1346,6 +1452,7 @@ fn toml_array_is_closed(value: &str) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn strip_toml_comment(value: &str) -> &str {
     let mut quote = None;
     let mut escaped = false;
@@ -1366,6 +1473,7 @@ fn strip_toml_comment(value: &str) -> &str {
     value
 }
 
+#[allow(dead_code)]
 fn toml_author_list(value: &str) -> Vec<String> {
     let value = value.trim();
     let mut authors = Vec::new();
@@ -1417,6 +1525,7 @@ fn toml_author_list(value: &str) -> Vec<String> {
     deduplicate_authors(authors)
 }
 
+#[allow(dead_code)]
 fn consume_quoted_prefix(input: &str, quote: char) -> &str {
     let mut escaped = false;
     for (index, character) in input.char_indices().skip(1) {
@@ -1435,7 +1544,7 @@ fn consume_quoted_prefix(input: &str, quote: char) -> &str {
     ""
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open mod file {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -1504,7 +1613,7 @@ fn normalize_mod_relative_path(relative_path: &str) -> Result<NormalizedModPath>
     Ok(NormalizedModPath { within_mods })
 }
 
-fn ensure_game_root(game_root: &Path) -> Result<()> {
+pub(crate) fn ensure_game_root(game_root: &Path) -> Result<()> {
     if game_root.as_os_str().is_empty() {
         return operation_error(
             ModOperationErrorKind::InvalidPath,
@@ -1565,7 +1674,7 @@ fn existing_mods_directory(game_root: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
-fn ensure_mods_directory(game_root: &Path) -> Result<PathBuf> {
+pub(crate) fn ensure_mods_directory(game_root: &Path) -> Result<PathBuf> {
     ensure_game_root(game_root)?;
     let directory = mods_dir(game_root);
     match fs::symlink_metadata(&directory) {
@@ -1806,7 +1915,7 @@ pub fn delete_mod_with_options(
             Ok(store) => {
                 let records = index_managed_records(store);
                 if let Some(record) = managed_record_for_path(&records, &relative, file_name) {
-                    let source = source_from_owner(&record.owner);
+                    let source = source_from_owner(&record.owner, &record.source);
                     let sha256 = sha256_file(&target)?;
                     let modified = !sha256.eq_ignore_ascii_case(&record.applied_sha256);
                     let protected_source = matches!(
@@ -1963,7 +2072,7 @@ pub fn add_local_mod_with_copy(game_root: &Path, source: &Path, copy: bool) -> R
     Ok(destination)
 }
 
-fn validate_local_jar_name(file_name: &str) -> Result<()> {
+pub(crate) fn validate_local_jar_name(file_name: &str) -> Result<()> {
     let lower = file_name.to_ascii_lowercase();
     if !lower.ends_with(".jar") || lower.len() <= ".jar".len() {
         return operation_error(
@@ -2050,6 +2159,8 @@ mod tests {
         add_local_mod_with_copy, delete_mod, delete_mod_allow_managed, mod_operation_error_kind,
         scan_instance_mods, set_mod_enabled,
     };
+    use crate::mod_cache::{ModCache, ModCacheLimits};
+    use crate::mod_icons::test_png;
     use crate::ownership::{FileProtection, ManagedFileRecord, ManagedFileStore};
     use serde_json::json;
     use std::fs::{self, File};
@@ -2202,17 +2313,20 @@ logoFile = 'neo-logo.png'
         let fabric = report.find("mods/fabric.jar").expect("fabric mod");
         assert_eq!(fabric.name, "Fabric Test");
         assert_eq!(fabric.mod_id, "fabric_test");
+        assert_eq!(fabric.mod_ids, ["fabric_test"]);
         assert_eq!(fabric.version, "1.2.3");
         assert_eq!(fabric.authors, ["Alice", "Bob"]);
-        assert_eq!(fabric.icon.as_deref(), Some("assets/icon.png"));
+        assert!(fabric.icon.is_none());
+        assert!(fabric.icon_cache_key.is_none());
         assert_eq!(fabric.loaders, ["fabric"]);
         assert_eq!(fabric.minecraft_dependency.as_deref(), Some("1.21.x"));
+        assert_eq!(fabric.minecraft_versions, ["1.21.x"]);
 
         let quilt = report.find("mods/quilt.jar").expect("quilt mod");
         assert_eq!(quilt.name, "Quilt Test");
         assert_eq!(quilt.mod_id, "quilt_test");
         assert_eq!(quilt.authors, ["Carol"]);
-        assert_eq!(quilt.icon.as_deref(), Some("quilt-64.png"));
+        assert!(quilt.icon.is_none());
         assert_eq!(quilt.loaders, ["quilt"]);
 
         let forge = report.find("mods/forge.jar").expect("forge mod");
@@ -2221,7 +2335,7 @@ logoFile = 'neo-logo.png'
         assert_eq!(forge.version, "3.1.4");
         assert_eq!(forge.authors, ["Dave", "Erin"]);
         assert!(forge.description.contains("A forge"));
-        assert_eq!(forge.icon.as_deref(), Some("forge-logo.png"));
+        assert!(forge.icon.is_none());
         assert_eq!(forge.loaders, ["forge"]);
 
         let neoforge = report.find("mods/neoforge.jar").expect("neoforge mod");
@@ -2229,7 +2343,7 @@ logoFile = 'neo-logo.png'
         assert_eq!(neoforge.mod_id, "neoforge_test");
         assert_eq!(neoforge.authors, ["Frank", "Grace"]);
         assert!(neoforge.description.contains("A neo"));
-        assert_eq!(neoforge.icon.as_deref(), Some("neo-logo.png"));
+        assert!(neoforge.icon.is_none());
         assert_eq!(neoforge.loaders, ["neoforge"]);
     }
 
@@ -2261,6 +2375,65 @@ logoFile = 'neo-logo.png'
     }
 
     #[test]
+    fn uncached_scan_extracts_validated_png_instead_of_internal_paths() {
+        let temp = TestDirectory::new("icon-data-url");
+        let root = temp.game_root();
+        let png = test_png(32, 32);
+        let metadata = serde_json::to_vec(&json!({
+            "id": "icon_test",
+            "version": "1.0.0",
+            "name": "Icon Test",
+            "icon": "assets/icon.png"
+        }))
+        .unwrap();
+        write_jar(
+            &root.join("mods/icon.jar"),
+            &[("fabric.mod.json", &metadata), ("assets/icon.png", &png)],
+        );
+        let report = scan_instance_mods(&root).unwrap();
+        let installed = report.find("mods/icon.jar").unwrap();
+        let icon = installed.icon.as_deref().expect("verified icon data URL");
+        assert!(icon.starts_with("data:image/png;base64,"));
+        assert!(!icon.contains("assets/icon.png"));
+        assert!(installed.icon_cache_key.is_none());
+    }
+
+    #[test]
+    fn cached_scan_returns_data_url_fallback_when_icon_cache_cannot_persist() {
+        let temp = TestDirectory::new("cached-icon-fallback");
+        let root = temp.game_root();
+        let png = test_png(48, 48);
+        let metadata = serde_json::to_vec(&json!({
+            "id": "fallback_test",
+            "version": "1.0.0",
+            "name": "Fallback Test",
+            "icon": "assets/icon.png"
+        }))
+        .unwrap();
+        write_jar(
+            &root.join("mods/fallback.jar"),
+            &[("fabric.mod.json", &metadata), ("assets/icon.png", &png)],
+        );
+        let mut cache = ModCache::with_limits(
+            temp.path.join("tiny-cache"),
+            ModCacheLimits {
+                max_total_bytes: 1,
+                max_metadata_entries: 1,
+                max_icon_entries: 1,
+            },
+        );
+        let report = super::scan_instance_mods_with_cache(&root, &mut cache).unwrap();
+        let installed = report.find("mods/fallback.jar").unwrap();
+        assert!(installed.icon_cache_key.is_none());
+        assert!(
+            installed
+                .icon
+                .as_deref()
+                .is_some_and(|icon| icon.starts_with("data:image/png;base64,"))
+        );
+    }
+
+    #[test]
     fn disabled_suffix_detection_and_roundtrip_work() {
         let temp = TestDirectory::new("disabled");
         let root = temp.game_root();
@@ -2279,12 +2452,11 @@ logoFile = 'neo-logo.png'
 
         let report = scan_instance_mods(&root).expect("scan disabled");
         assert_eq!(report.mods.len(), 2);
-        assert!(
-            !report
-                .find("mods/example.jar.disabled")
-                .expect("disabled")
-                .enabled
-        );
+        let disabled = report.find("mods/example.jar.disabled").expect("disabled");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.mod_id, "disabled_test");
+        assert_eq!(disabled.version, "1.0.0");
+        assert_eq!(disabled.name, "Disabled Test");
         assert!(
             !report
                 .find("mods/alternate.disabled")
@@ -2419,6 +2591,48 @@ logoFile = 'neo-logo.png'
         assert_eq!(
             report.find("mods/player.jar").expect("player").source,
             ModSource::Unknown
+        );
+    }
+
+    #[test]
+    fn modrinth_ownership_reads_project_and_version_from_owner_and_record_source() {
+        let temp = TestDirectory::new("modrinth-ownership");
+        let root = temp.game_root();
+        fs::write(root.join("mods/current.jar"), b"current").expect("write current mod");
+        fs::write(root.join("mods/legacy.jar"), b"legacy").expect("write legacy mod");
+        let current_hash =
+            super::sha256_file(&root.join("mods/current.jar")).expect("hash current");
+        let legacy_hash = super::sha256_file(&root.join("mods/legacy.jar")).expect("hash legacy");
+
+        let mut current_record =
+            ownership_record("mods/current.jar", "modrinth:project-a", current_hash);
+        current_record.source = "modrinth:version-a".to_string();
+        let mut legacy_record = ownership_record(
+            "mods/legacy.jar",
+            "modrinth:project-b:version-b",
+            legacy_hash,
+        );
+        legacy_record.source = "legacy-source".to_string();
+        let mut store = ManagedFileStore {
+            files: vec![current_record, legacy_record],
+            ..ManagedFileStore::default()
+        };
+        store.persist(&root).expect("persist ownership store");
+
+        let report = scan_instance_mods(&root).expect("scan Modrinth ownership");
+        assert_eq!(
+            report.find("mods/current.jar").expect("current").source,
+            ModSource::Modrinth {
+                project_id: "project-a".to_string(),
+                version_id: "version-a".to_string(),
+            }
+        );
+        assert_eq!(
+            report.find("mods/legacy.jar").expect("legacy").source,
+            ModSource::Modrinth {
+                project_id: "project-b".to_string(),
+                version_id: "version-b".to_string(),
+            }
         );
     }
 

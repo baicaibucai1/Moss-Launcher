@@ -475,13 +475,19 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         if method != "POST" {
             return send_method_not_allowed(stream, include_body);
         }
-        if !is_authorized(&request.header, state.access_key.as_deref()) {
+        let invite = if is_authorized(&request.header, state.access_key.as_deref()) {
+            None
+        } else if let Some(token) =
+            bearer_token(&request.header).filter(|t| t.starts_with("mbi_") && t.len() == 68)
+        {
+            Some(token)
+        } else {
             return send_unauthorized(stream, include_body);
-        }
+        };
         let Some(enroll) = parse_json::<EnrollAccountRequest>(&request.body) else {
             return send_error(stream, 400, "invalid JSON body", include_body);
         };
-        return match state.accounts.enroll(&enroll) {
+        return match state.accounts.enroll_with_invite(&enroll, invite) {
             Ok(response) => send_json(stream, 200, &response, "no-store", include_body),
             Err(error) => send_account_error(stream, error, include_body),
         };

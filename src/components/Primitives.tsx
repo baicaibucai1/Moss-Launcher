@@ -316,6 +316,8 @@ export function useModalBehaviour({
     focusTarget?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs.length && dialogs[dialogs.length - 1] !== scopeRef.current) return;
       if (event.key === "Escape") {
         if (!closeOnEscape) {
           return;

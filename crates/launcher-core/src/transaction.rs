@@ -11,6 +11,12 @@ const JOURNAL_FILE: &str = "journal.json";
 const COMMITTED_FILE: &str = "committed";
 const LOCK_FILE: &str = "root.lock";
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExpectedPath {
+    Absent,
+    FileSha256(String),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct JournalEntry {
     relative: String,
@@ -64,14 +70,27 @@ impl FileTransaction {
     }
 
     pub fn prepare_path(&mut self, destination: &Path) -> Result<()> {
-        self.prepare_path_inner(destination, false)
+        self.prepare_path_inner(destination, false, None)
     }
 
     pub fn prepare_path_preserve(&mut self, destination: &Path) -> Result<()> {
-        self.prepare_path_inner(destination, true)
+        self.prepare_path_inner(destination, true, None)
     }
 
-    fn prepare_path_inner(&mut self, destination: &Path, preserve: bool) -> Result<()> {
+    pub fn prepare_path_verified(
+        &mut self,
+        destination: &Path,
+        expected: ExpectedPath,
+    ) -> Result<()> {
+        self.prepare_path_inner(destination, false, Some(expected))
+    }
+
+    fn prepare_path_inner(
+        &mut self,
+        destination: &Path,
+        preserve: bool,
+        expected: Option<ExpectedPath>,
+    ) -> Result<()> {
         if self.committed {
             bail!("事务已经提交，不能再准备路径");
         }
@@ -104,6 +123,20 @@ impl FileTransaction {
         }
         if preserve && metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
             bail!("保留式事务目标必须是文件：{}", destination.display());
+        }
+        match &expected {
+            Some(ExpectedPath::Absent) if metadata.is_some() => {
+                bail!("事务目标在操作前已出现：{}", destination.display());
+            }
+            Some(ExpectedPath::FileSha256(_)) => {
+                let Some(metadata) = metadata.as_ref() else {
+                    bail!("事务目标在操作前已消失：{}", destination.display());
+                };
+                if is_link_or_reparse(metadata) || !metadata.is_file() {
+                    bail!("事务目标不是普通文件：{}", destination.display());
+                }
+            }
+            _ => {}
         }
 
         let backup = metadata
@@ -177,6 +210,23 @@ impl FileTransaction {
             }
             if let Err(error) = self.persist() {
                 return Err(error).context("persist transaction backup state");
+            }
+            if let Some(ExpectedPath::FileSha256(expected_sha256)) = expected.as_ref() {
+                let verified_path = if preserve { destination } else { &backup_path };
+                let actual_sha256 =
+                    crate::download::hash_file_sha256(verified_path).with_context(|| {
+                        format!("校验事务目标 {} 的当前摘要失败", destination.display())
+                    })?;
+                if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+                    let rollback = self.rollback();
+                    if let Err(rollback_error) = rollback {
+                        return Err(anyhow::anyhow!(
+                            "事务目标在确认后发生变化：{}；回滚也失败：{rollback_error:#}",
+                            destination.display()
+                        ));
+                    }
+                    bail!("事务目标在确认后发生变化：{}", destination.display());
+                }
             }
         }
 
@@ -721,7 +771,7 @@ fn unix_nanos() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMITTED_FILE, FileTransaction, Journal, JournalEntry};
+    use super::{COMMITTED_FILE, ExpectedPath, FileTransaction, Journal, JournalEntry};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -758,6 +808,31 @@ mod tests {
 
         assert_eq!(fs::read(&existing).unwrap(), b"old");
         assert!(!created.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verified_prepare_rolls_back_when_the_expected_digest_or_absence_changes() {
+        let root = temporary_root("verified-prepare");
+        let existing = root.join("mods").join("old.jar");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"old-content").unwrap();
+
+        let mut transaction = FileTransaction::new(&root, "mismatch").unwrap();
+        let error = transaction
+            .prepare_path_verified(&existing, ExpectedPath::FileSha256("0".repeat(64)))
+            .expect_err("digest mismatch must abort the transaction");
+        assert!(format!("{error:#}").contains("发生变化"));
+        assert_eq!(fs::read(&existing).unwrap(), b"old-content");
+        drop(transaction);
+
+        let mut transaction = FileTransaction::new(&root, "unexpected-file").unwrap();
+        let error = transaction
+            .prepare_path_verified(&existing, ExpectedPath::Absent)
+            .expect_err("an existing destination must not satisfy an absence expectation");
+        assert!(format!("{error:#}").contains("已出现"));
+        assert_eq!(fs::read(&existing).unwrap(), b"old-content");
+        drop(transaction);
         let _ = fs::remove_dir_all(root);
     }
 

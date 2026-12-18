@@ -20,6 +20,7 @@ const MAX_PATH_BYTES: usize = 1024;
 const IGNORED_DIRECTORIES: &[&str] = &[
     ".git",
     ".mossbridge",
+    ".mossbridge-tx",
     "crash-reports",
     "debug",
     "downloads",
@@ -27,13 +28,27 @@ const IGNORED_DIRECTORIES: &[&str] = &[
     "saves",
     "screenshots",
 ];
+const RESERVED_ROOTS: &[&str] = &[
+    ".runtime",
+    ".tools",
+    "assets",
+    "libraries",
+    "runtime",
+    "versions",
+    "java",
+    "server-resource-packs",
+];
 
 const IGNORED_FILES: &[&str] = &[
     ".ds_store",
     "launcher_accounts.json",
+    "launcher_accounts_microsoft_store.json",
     "launcher_profiles.json",
     "options.txt",
     "optionsof.txt",
+    "quickplay.log",
+    "quickplay.log.gz",
+    "realms_persistence.json",
     "servers.dat",
     "servers.dat_old",
     "usercache.json",
@@ -228,6 +243,9 @@ fn walk_directory(
         if file_type.is_symlink() {
             bail!("symlinks are not supported: {}", path.display());
         }
+        if current == root && RESERVED_ROOTS.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+            continue;
+        }
         if file_type.is_dir() {
             if IGNORED_DIRECTORIES
                 .iter()
@@ -249,6 +267,9 @@ fn walk_directory(
         }
 
         let relative = relative_path(root, &path)?;
+        if is_disabled_mod(&relative) {
+            continue;
+        }
         if patterns
             .iter()
             .any(|pattern| wildcard_match(pattern, &relative) || wildcard_match(pattern, &name))
@@ -289,6 +310,24 @@ fn relative_path(root: &Path, path: &Path) -> Result<String> {
         }
     }
     Ok(segments.join("/"))
+}
+
+pub(crate) fn reserved(relative: &str) -> bool {
+    let first = relative.split('/').next().unwrap_or_default();
+    RESERVED_ROOTS
+        .iter()
+        .chain(IGNORED_DIRECTORIES)
+        .any(|name| first.eq_ignore_ascii_case(name))
+        || IGNORED_FILES
+            .iter()
+            .any(|name| relative.eq_ignore_ascii_case(name))
+}
+fn is_disabled_mod(relative: &str) -> bool {
+    relative.split_once('/').is_some_and(|(first, rest)| {
+        first.eq_ignore_ascii_case("mods")
+            && !rest.is_empty()
+            && rest.to_ascii_lowercase().ends_with(".disabled")
+    })
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String)> {
@@ -472,7 +511,7 @@ fn loader_kind_label(kind: LoaderKind) -> &'static str {
     }
 }
 
-fn published_url(relative: &str, digest: &str) -> String {
+pub(crate) fn published_url(relative: &str, digest: &str) -> String {
     format!("files/{digest}/{}", percent_encode_path(relative))
 }
 
@@ -575,7 +614,9 @@ fn sync_directory(_path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build, civil_from_days, percent_encode_path, utc_timestamp, wildcard_match};
+    use super::{
+        build, civil_from_days, collect_files, percent_encode_path, utc_timestamp, wildcard_match,
+    };
     use crate::args::BuildOptions;
     use mossbridge_protocol::{LoaderKind, ServerManifest};
     use std::fs;
@@ -698,6 +739,96 @@ mod tests {
         let revision = manifest.revision;
         build(&options).unwrap();
         assert_eq!(read_manifest(&output).revision, revision);
+    }
+
+    #[test]
+    fn build_filters_reserved_paths_and_disabled_mods_but_keeps_packs() {
+        let temporary = TemporaryDirectory::new("filters");
+        let source = temporary.path().join("source");
+        let output = temporary.path().join("output");
+        fs::create_dir_all(&source).unwrap();
+
+        for relative in [
+            "mods/enabled.jar",
+            "mods/nested/enabled.jar",
+            "config/settings.toml",
+            "resourcepacks/custom/assets/demo/icon.png",
+            "resourcepacks/example.zip",
+            "resourcepacks/client-disabled.zip.disabled",
+            "shaderpacks/example.zip",
+        ] {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, relative.as_bytes()).unwrap();
+        }
+        for relative in [
+            "mods/disabled.jar.disabled",
+            "mods/nested/also.jar.DISABLED",
+            ".git/HEAD",
+            ".mossbridge/server.json",
+            ".mossbridge-tx/journal.json",
+            ".runtime/java",
+            ".tools/tool",
+            "assets/indexes/1.21.json",
+            "crash-reports/crash.txt",
+            "debug/debug.log",
+            "downloads/archive.zip",
+            "java/bin/java",
+            "libraries/example/library.jar",
+            "logs/latest.log",
+            "runtime/bin/java",
+            "saves/world/level.dat",
+            "screenshots/screen.png",
+            "server-resource-packs/server.zip",
+            "versions/1.21.1/1.21.1.json",
+            ".DS_Store",
+            "launcher_accounts.json",
+            "launcher_accounts_microsoft_store.json",
+            "launcher_profiles.json",
+            "options.txt",
+            "optionsof.txt",
+            "quickplay.log",
+            "quickplay.log.gz",
+            "realms_persistence.json",
+            "servers.dat",
+            "servers.dat_old",
+            "usercache.json",
+            "usernamecache.json",
+        ] {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"excluded").unwrap();
+        }
+
+        let expected = vec![
+            "config/settings.toml",
+            "mods/enabled.jar",
+            "mods/nested/enabled.jar",
+            "resourcepacks/client-disabled.zip.disabled",
+            "resourcepacks/custom/assets/demo/icon.png",
+            "resourcepacks/example.zip",
+            "shaderpacks/example.zip",
+        ];
+        let collected = collect_files(&source, &[]).unwrap();
+        assert_eq!(
+            collected
+                .iter()
+                .map(|file| file.relative.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        build(&options(source, output.clone())).unwrap();
+        let manifest = read_manifest(&output);
+        assert_eq!(
+            manifest
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(manifest.file_count, Some(expected.len()));
     }
 
     #[test]

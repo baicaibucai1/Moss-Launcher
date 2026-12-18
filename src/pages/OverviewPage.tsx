@@ -22,7 +22,8 @@ const previewStats = [
   { onlinePlayers: 12, maxPlayers: 24, latencyMs: 26, playerNames: [] },
 ];
 
-export function OverviewPage({ controller, onNavigate }: {
+export function OverviewPage({ controller, onNavigate, accountId }: {
+  accountId?: string;
   controller: LauncherController;
   onNavigate: (page: PageId) => void;
 }) {
@@ -33,7 +34,7 @@ export function OverviewPage({ controller, onNavigate }: {
     handleLaunch, handleSync, handleSwitchInstance, refreshServerStatus,
     refreshServerSync, updateSettings,
   } = controller;
-  const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "cover" | null>(null);
+  const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "downloads" | "cover" | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [homeRefresh, setHomeRefresh] = useState(0);
   useEffect(() => {
@@ -117,9 +118,9 @@ export function OverviewPage({ controller, onNavigate }: {
   const ready = tauriRuntime && !disabled && !needsUpdate && !recheck;
   return (
     <div className="page-overview">
-      <WorldPostcard instances={instances} index={index} locked={locked} traveling={traveling}
+      <WorldPostcard instances={instances} index={index} locked={locked}
         address={serverAddressPending ? "" : activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null} refresh={homeRefresh}
-        progress={progress} onSwitch={switchTo}>
+        accountId={accountId} onSwitch={switchTo}>
         <button className="world-version" type="button" title="查看运行环境" onClick={() => setDialog("details")}>
           <PackageIcon /><span>Minecraft {minecraft ?? "—"}</span><span>{loaderLabel}</span>
         </button>
@@ -178,6 +179,7 @@ export function OverviewPage({ controller, onNavigate }: {
         <nav aria-label="实例快捷操作">
           <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("manage")}><LayersIcon />实例管理</button>
           <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("mods")}><PackageIcon />Mod 列表</button>
+          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("downloads")}><DownloadIcon />下载</button>
         </nav>
         <button type="button" title="查看下载任务" onClick={() => onNavigate("activity")}>
           {ready ? <CheckIcon /> : <InfoIcon />}<span role="status">{statusLabel()}</span>
@@ -187,8 +189,8 @@ export function OverviewPage({ controller, onNavigate }: {
       {dialog === "manage" && activeInstance && (
         <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance} onClose={() => setDialog(null)} />
       )}
-      {dialog === "mods" && activeInstance && (
-        <InstanceModsDialog instance={activeInstance} open onClose={() => setDialog(null)} />
+      {(dialog === "mods" || dialog === "downloads") && activeInstance && (
+        <InstanceModsDialog downloads={dialog === "downloads"} instance={activeInstance} open onClose={() => setDialog(null)} />
       )}
       <Modal open={dialog === "switch"} onClose={() => setDialog(null)} title="切换实例" size="small"
         footer={<>
@@ -205,7 +207,9 @@ export function OverviewPage({ controller, onNavigate }: {
           </button>
         ))}
       </Modal>
-      {dialog === "cover" && activeInstance && <PostcardEditor instance={activeInstance} onClose={() => setDialog(null)} />}
+      {dialog === "cover" && activeInstance && <PostcardEditor instance={activeInstance}
+        accounts={[{ id: accountId ?? "local", name: settings.username.trim() || "当前玩家" }]}
+        onClose={() => setDialog(null)} />}
       <Modal open={dialog === "details"} onClose={() => setDialog(null)} title="服务器与运行环境" description={name}
         footer={<button type="button" className="button" onClick={() => onNavigate("settings")}>全部设置</button>}>
         <Field label="服务器地址">

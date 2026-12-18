@@ -253,16 +253,10 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         }
         index += 1;
     }
-    if access_key.is_none() {
-        match std::env::var("MOSSBRIDGE_ACCESS_KEY") {
-            Ok(value) => access_key = Some(value),
-            Err(std::env::VarError::NotPresent) => {}
-            Err(std::env::VarError::NotUnicode(_)) => {
-                bail!("MOSSBRIDGE_ACCESS_KEY must be valid UTF-8 text")
-            }
-        }
-    }
-    let access_key = access_key.map(normalize_access_key).transpose()?;
+    let access_key = match access_key {
+        Some(key) => Some(normalize_access_key(key)?),
+        None => environment_key()?,
+    };
     if account_mode == AccountMode::Managed && access_key.is_none() {
         bail!(
             "--account-mode managed requires --access-key or MOSSBRIDGE_ACCESS_KEY so registration cannot be claimed by guests"
@@ -289,6 +283,13 @@ fn parse_account_mode(value: &str) -> Result<AccountMode> {
     }
 }
 
+pub fn environment_key() -> Result<Option<String>> {
+    match std::env::var("MOSSBRIDGE_ACCESS_KEY") {
+        Ok(v) => Ok(Some(normalize_access_key(v)?)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 fn normalize_access_key(value: String) -> Result<String> {
     let value = value.trim().to_string();
     if !(8..=512).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
@@ -320,6 +321,15 @@ fn parse_loader(value: String) -> Result<LoaderKind> {
 
 pub fn help() -> &'static str {
     "Mossbridge client update and server account service
+
+Project commands (default directory is current directory):
+  init --server <host:port> [--dir <dir>]
+  publish | doctor | serve --dir <dir>
+  verify [--root <publish-dir> | --dir <dir>] [--json]
+  status [--dir <dir> | --addr <IP:port>]
+  account list | enable <id> | disable <id> [--dir <dir> | --accounts-dir <dir>]
+  invite create [--hours 24] | list | revoke <id> [--dir <dir> | --accounts-dir <dir>]
+  Managed mode requires an access key. Invitations authorize one enrollment only on keyed servers.
 
 Usage:
   mossbridge-server build --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]

@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from "react";
 import type { GameInstance } from "../api";
-import { defaultCard, savePostcard, scenes, useCardImage, usePostcard, type Postcard } from "../lib/postcards";
+import { savePostcard, scenes, useCardImage, usePostcard, type Postcard } from "../lib/postcards";
 import { Field, Modal, Notice } from "./Primitives";
 import { homeByteLimit, homeDocument, HomeFrame } from "./Homepage";
 
-const modes = [["server", "跟随服务器"], ["custom", "自定义网页"], ["card", "明信片"]] as const;
+const modes = [["server", "跟随服务器"], ["custom", "自定义网页"], ["card", "壁纸"]] as const;
 const starter = `<style>
   body { margin: 0; padding: 9vh 7vw; background: #f5f4ef; color: #222; }
   h1 { font-size: min(6vw, 20vh); margin: 0 0 6vh; }
@@ -18,21 +18,22 @@ const starter = `<style>
 </details>`;
 
 export function InstanceThumbnail({ id }: { id: string }) {
-  const { src, isLineArt } = useCardImage(usePostcard(id));
-  return <img className={`instance-thumbnail${isLineArt ? " is-line" : ""}`} src={src} alt="" loading="lazy" />;
+  const { src, focus } = useCardImage(usePostcard(id));
+  return <img className="instance-thumbnail" style={{ objectPosition: focus }} src={src} alt="" loading="lazy" />;
 }
 
-export function PostcardEditor({ instance, onClose }: { instance: GameInstance; onClose: () => void }) {
+export function PostcardEditor({ instance, accounts = [], onClose }: { instance: GameInstance; accounts?: Array<{ id: string; name: string }>; onClose: () => void }) {
   const saved = usePostcard(instance.id);
   const [draft, setDraft] = useState<Postcard>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const htmlPicker = useRef<HTMLInputElement>(null);
+  const statsPicker = useRef<HTMLInputElement>(null);
   const card = draft ?? saved;
   const mode = card.mode ?? "card";
   const preview = useMemo(() => mode === "custom" ? homeDocument(card.html ?? "") : null, [mode, card.html]);
-  const { src, isLineArt } = useCardImage(card);
+  const { src } = useCardImage(card);
 
   async function chooseHtml(file: File) {
     if (file.size > homeByteLimit) {
@@ -65,10 +66,36 @@ export function PostcardEditor({ instance, onClose }: { instance: GameInstance; 
     try {
       const image = await createImageBitmap(file);
       image.close();
-      setDraft({ ...card, photo: file, scene: isLineArt ? "pine" : card.scene,
-        title: isLineArt ? instance.name.slice(0, 24) : card.title });
+      setDraft({ ...card, photo: file });
     } catch {
       setError("无法读取这张图片，请换一张。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function chooseStats(file: File) {
+    setError("");
+    if (file.size > 5 * 1024 * 1024 || !file.name.toLowerCase().endsWith(".json")) {
+      setError("请选择 5 MB 以内的 Minecraft Java 成就进度文件。");
+      return;
+    }
+    setBusy(true);
+    try {
+      const data: unknown = JSON.parse(await file.text());
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+      const advancements = data as Record<string, unknown>;
+      const unlocked = Object.values(advancements).filter((value) =>
+        typeof value === "object" && value !== null && (value as { done?: unknown }).done === true,
+      ).length;
+      if (!Object.keys(advancements).length) throw new Error();
+      setDraft({
+        ...card,
+        achievementAccountId: card.achievementAccountId ?? accounts[0]?.id,
+        achievementSummary: { unlocked, player: file.name.replace(/\.json$/i, "") },
+      });
+    } catch {
+      setError("文件格式无效，请选择存档 advancements/<UUID>.json 成就进度文件。");
     } finally {
       setBusy(false);
     }
@@ -78,7 +105,7 @@ export function PostcardEditor({ instance, onClose }: { instance: GameInstance; 
     setBusy(true);
     try {
       const html = mode === "custom" ? card.html : saved.html;
-      await savePostcard(instance.id, { ...card, mode, html, title: card.title.trim(), note: card.note.trim() });
+      await savePostcard(instance.id, { ...card, mode, html });
       onClose();
     } catch {
       setError("无法在本机保存首页，请检查可用空间后重试。");
@@ -100,8 +127,8 @@ export function PostcardEditor({ instance, onClose }: { instance: GameInstance; 
           }}>{label}</button>)}
       </div>
       {mode === "server" && <div className="home-description">
-        <p>显示服务器发布的网页。服务器未提供首页或暂时无法连接时，显示此实例的明信片。</p>
-        <p>可在「明信片」中更换备用封面，再切回「跟随服务器」保存。</p>
+        <p>显示服务器发布的网页。服务器未提供首页或暂时无法连接时，显示此实例的壁纸，默认随机选取一张。</p>
+        <p>可在「壁纸」中更换备用封面，再切回「跟随服务器」保存。</p>
       </div>}
       {mode === "custom" && <>
         <div className="home-preview">
@@ -121,10 +148,29 @@ export function PostcardEditor({ instance, onClose }: { instance: GameInstance; 
         <p className="home-description">支持 1 MB 以内的单文件网页、内联 CSS 和内嵌图片。脚本、外部资源及跳转已禁用。</p>
       </>}
       {mode === "card" && <>
+      {accounts.length > 1 && <Field label="关联玩家">
+        <select value={card.achievementAccountId ?? accounts[0].id} disabled={busy}
+          onChange={(event) => setDraft({ ...card, achievementAccountId: event.target.value })}>
+          {accounts.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      </Field>}
+      <button type="button" className="text-button" disabled={busy} onClick={() => setDraft({
+        ...card, achievementAccountId: undefined, achievementSummary: undefined,
+      })}>隐藏成就</button>
+      <div className="home-tools">
+        <span>选择本地存档 advancements/&lt;UUID&gt;.json</span>
+        <button type="button" className="text-button" disabled={busy} onClick={() => statsPicker.current?.click()}>导入统计</button>
+        <input ref={statsPicker} hidden type="file" accept=".json,application/json" onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void chooseStats(file);
+        }} />
+      </div>
+      {card.achievementSummary && <p className="home-description">已导入 {card.achievementSummary.unlocked} 项成就 · {card.achievementSummary.player}</p>}
       <div className="cover-options">
-        {scenes.map((scene, index) => (
+        {scenes.map((scene) => (
           <button type="button" key={scene.id} disabled={busy} aria-pressed={!card.photo && scene.id === card.scene}
-            onClick={() => { setDraft({ ...defaultCard(index), mode, html: card.html }); setError(""); }}>
+            onClick={() => { setDraft({ scene: scene.id, mode, html: card.html }); setError(""); }}>
             <img src={scene.image} alt="" />{scene.label}
           </button>
         ))}
@@ -138,14 +184,6 @@ export function PostcardEditor({ instance, onClose }: { instance: GameInstance; 
         {card.photo ? "更换本地图片" : "使用本地图片"}
       </button>
       {card.photo && src && <img src={src} className="custom-cover-preview" alt="本地封面预览" />}
-      {!isLineArt && <>
-        <Field label="封面标题">
-          <input value={card.title} maxLength={24} disabled={busy} onChange={(event) => setDraft({ ...card, title: event.target.value })} />
-        </Field>
-        <Field label="寄语" hint="标题和寄语都留空时只显示图片。">
-          <input value={card.note} maxLength={48} disabled={busy} onChange={(event) => setDraft({ ...card, note: event.target.value })} />
-        </Field>
-      </>}
       </>}
       {error && <Notice tone="danger">{error}</Notice>}
     </Modal>
