@@ -28,6 +28,22 @@ mossbridge-server serve --dir ./realm
 - `doctor` 检查配置、清单一致性、账户存储及目录布局，提示非标准发现端口。它不验证公网 TLS 或 Minecraft 登录。远程客户端要求 HTTPS，请在更新服务前部署可信 HTTPS 反向代理。
 - 从另一终端执行 `status --dir ./realm` 或 `status --addr 127.0.0.1:35384` 检查更新服务的 HTTP 健康状态。游戏进程需单独检查。
 
+### 中文交互式管理菜单
+
+使用项目目录启动交互式菜单，不指定 `--dir` 时使用当前目录：
+
+```bash
+mossbridge-server menu --dir ./realm
+mossbridge-server menu
+```
+
+菜单复用现有项目管理命令及参数校验，提供 `init`、`status`、`doctor`、`publish`、`verify`、`serve`、`account` 和 `invite` 操作。可输入菜单编号，也可直接输入命令，例如 `init mc.example.com:35383`、`status --addr 127.0.0.1:35384`、`account disable <账户ID>` 和 `invite create 48`。
+
+- `init`、`publish`、账户启用/停用、邀请创建/撤销以及启动更新服务前必须输入 `y` 或 `yes` 明确确认。直接回车或其他输入会取消并返回菜单。
+- `verify`、`doctor`、`status`、账户列表和邀请列表可直接执行。操作失败或输入无效时会显示原因并返回菜单。
+- 输入 `0`、`q`、`quit`、`exit` 或 `退出` 可退出。标准输入结束（EOF，终端中通常为 Ctrl-D，Windows 控制台为 Ctrl-Z 后回车）会安全退出，不执行后续操作。
+- 菜单只负责导航、补全参数和确认，实际执行仍使用原有项目命令，不改变非交互命令的参数格式和行为。
+
 ### 管理账户和注册邀请
 
 ```bash

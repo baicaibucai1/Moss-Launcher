@@ -44,12 +44,18 @@ pub struct ServeOptions {
     pub account_mode: AccountMode,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuOptions {
+    pub dir: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     Build(BuildOptions),
     Pack(PackOptions),
     Inspect(PathBuf, bool),
     Serve(ServeOptions),
+    Menu(MenuOptions),
     Help,
     Version,
 }
@@ -70,8 +76,30 @@ where
         "pack" => parse_pack(&arguments[1..]).map(Command::Pack),
         "inspect" => parse_inspect(&arguments[1..]),
         "serve" => parse_serve(&arguments[1..]).map(Command::Serve),
+        "menu" => parse_menu(&arguments[1..]),
         other => bail!("unknown command {other:?}; run --help for usage"),
     }
+}
+
+fn parse_menu(arguments: &[String]) -> Result<Command> {
+    let mut dir = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--dir" => {
+                if dir.is_some() {
+                    bail!("--dir may only be specified once");
+                }
+                dir = Some(PathBuf::from(value(arguments, &mut index, "--dir")?));
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => bail!("unknown menu option {other:?}"),
+        }
+        index += 1;
+    }
+    Ok(Command::Menu(MenuOptions {
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+    }))
 }
 
 fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
@@ -323,6 +351,7 @@ pub fn help() -> &'static str {
     "Mossbridge client update and server account service
 
 Project commands (default directory is current directory):
+  menu [--dir <dir>]            Chinese interactive project management menu
   init --server <host:port> [--dir <dir>]
   publish | doctor | serve --dir <dir>
   verify [--root <publish-dir> | --dir <dir>] [--json]
@@ -365,7 +394,7 @@ Serve options:
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, normalize_access_key, parse, parse_account_mode};
+    use super::{Command, MenuOptions, normalize_access_key, parse, parse_account_mode};
     use mossbridge_protocol::AccountMode;
     use std::path::PathBuf;
 
@@ -450,5 +479,37 @@ mod tests {
             parse(["serve", "--root", "public", "--account-mode", "managed"].map(str::to_string))
                 .unwrap_err();
         assert!(error.to_string().contains("requires --access-key"));
+    }
+
+    #[test]
+    fn parses_menu_directory_and_rejects_invalid_options() {
+        let Command::Menu(options) = parse(["menu"].map(str::to_string)).unwrap() else {
+            panic!("expected menu command");
+        };
+        assert_eq!(
+            options,
+            MenuOptions {
+                dir: PathBuf::from(".")
+            }
+        );
+
+        let Command::Menu(options) = parse(["menu", "--dir", "realm"].map(str::to_string)).unwrap()
+        else {
+            panic!("expected menu command");
+        };
+        assert_eq!(
+            options,
+            MenuOptions {
+                dir: PathBuf::from("realm")
+            }
+        );
+
+        assert!(matches!(
+            parse(["menu", "--help"].map(str::to_string)).unwrap(),
+            Command::Help
+        ));
+        assert!(parse(["menu", "--dir"].map(str::to_string)).is_err());
+        assert!(parse(["menu", "--dir", "a", "--dir", "b"].map(str::to_string)).is_err());
+        assert!(parse(["menu", "--unknown"].map(str::to_string)).is_err());
     }
 }

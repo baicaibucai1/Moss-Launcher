@@ -1,6 +1,7 @@
 mod accounts;
 mod args;
 mod builder;
+mod menu;
 mod ops;
 mod pack;
 mod serve;
@@ -47,6 +48,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
         Command::Pack(options) => pack::build(&options),
         Command::Inspect(root, json) => builder::inspect(&root, json),
         Command::Serve(options) => serve::serve(&options),
+        Command::Menu(options) => menu::run(&options.dir),
         Command::Help => {
             print!("{}", args::help());
             Ok(())
