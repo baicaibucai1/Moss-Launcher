@@ -27,9 +27,15 @@ public abstract class ServerLoginPacketListenerMixin {
     Connection connection;
 
     @Shadow
-    private GameProfile authenticatedProfile;
+    abstract void startClientVerification(GameProfile profile);
 
-    @Inject(method = "handleHello", at = @At("TAIL"))
+    // Resolve the account before publishing VERIFYING to the server tick thread.
+    // At TAIL the server could already have sent the offline profile to the client.
+    @Inject(
+        method = "handleHello",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/core/UUIDUtil;createOfflineProfile(Ljava/lang/String;)Lcom/mojang/authlib/GameProfile;"),
+        cancellable = true
+    )
     private void mossbridge$handleHello(ServerboundHelloPacket packet, CallbackInfo callback) {
         if (!BridgeConfig.enabled()
             || this.server.usesAuthentication()
@@ -46,12 +52,13 @@ public abstract class ServerLoginPacketListenerMixin {
             return;
         }
 
+        callback.cancel();
         ServerLoginPacketListenerImpl listener = (ServerLoginPacketListenerImpl) (Object) this;
         if (resolution.error() != null) {
             listener.disconnect(Component.literal(resolution.error()));
             return;
         }
 
-        this.authenticatedProfile = resolution.profile();
+        this.startClientVerification(resolution.profile());
     }
 }
