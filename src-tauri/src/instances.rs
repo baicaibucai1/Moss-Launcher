@@ -205,6 +205,63 @@ pub struct InstanceManager {
     recovery_issues: Vec<InstanceRecoveryIssue>,
 }
 
+// Older builds seeded a shared profile on first launch. Keep real legacy game roots,
+// including unindexed ones, but do not invent a profile for an empty installation.
+fn has_legacy_data(root: &Path) -> bool {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { return true };
+        let allowed = match entry.file_name().to_str() {
+            Some(".mossbridge") => "instance.json",
+            Some(".mossbridge-tx") => "root.lock",
+            _ => return true,
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        let Ok(mut children) = fs::read_dir(entry.path()) else {
+            return true;
+        };
+        if children.any(|child| {
+            !child.is_ok_and(|c| {
+                c.file_name() == allowed && c.file_type().is_ok_and(|kind| kind.is_file())
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn untouched_seed(root: &Path, indexed: Option<&InstanceRecord>) -> bool {
+    // The old UI immediately copied the saved address into its generated profile.
+    // Compare every field, including the timestamps, before dropping the index entry.
+    let Ok(manifest) = read_instance_manifest(root) else {
+        return false;
+    };
+    let record = default_instance(&manifest.server);
+    if manifest.server.is_empty() || indexed.is_some_and(|item| item != &record) {
+        return false;
+    }
+    let mut seed = manifest_from_record(&record, &record.server);
+    seed.created_at = manifest.created_at;
+    seed.updated_at = manifest.created_at;
+    manifest == seed
+}
+
+fn legacy_records(root: &Path, default_server: &str) -> Vec<InstanceRecord> {
+    if has_legacy_data(root)
+        || (root.join(INSTANCE_MANIFEST_RELATIVE_PATH).exists() && !untouched_seed(root, None))
+    {
+        vec![default_instance(default_server)]
+    } else {
+        Vec::new()
+    }
+}
+
 impl InstanceManager {
     pub fn load(install_root: PathBuf, default_server: &str) -> Result<Self> {
         let install_root = std::path::absolute(&install_root)
@@ -217,26 +274,26 @@ impl InstanceManager {
         safe_absolute_directory(&instances_root)
             .with_context(|| format!("create instances directory {}", instances_root.display()))?;
 
-        let (store, recover_unindexed_manifests) = match read_store(&store_path) {
+        let (mut store, recover_unindexed_manifests) = match read_store(&store_path) {
             Ok(Some(store)) => (store, false),
             Ok(None) => (
                 InstanceStore {
                     version: STORE_VERSION,
                     active_id: DEFAULT_INSTANCE_ID.to_string(),
-                    instances: vec![default_instance(default_server)],
+                    instances: legacy_records(&install_root, default_server),
                     pending_deletions: Vec::new(),
                 },
                 true,
             ),
             Err(error) => {
                 let backup = backup_corrupt_store(&store_path)?;
-                let mut instances = vec![default_instance(default_server)];
+                let mut instances = legacy_records(&install_root, default_server);
                 instances.extend(recover_instance_records(&instances_root, default_server));
                 log::warn!(
                     "instance store {} is unreadable: {error:#}; backed up to {} and recovered {} instance directory record(s)",
                     store_path.display(),
                     backup.display(),
-                    instances.len().saturating_sub(1)
+                    instances.len()
                 );
                 (
                     InstanceStore {
@@ -250,6 +307,15 @@ impl InstanceManager {
             }
         };
 
+        if store.version == LEGACY_STORE_VERSION
+            && store.pending_deletions.is_empty()
+            && let [record] = store.instances.as_slice()
+            && record.id == DEFAULT_INSTANCE_ID
+            && !has_legacy_data(&install_root)
+            && untouched_seed(&install_root, Some(record))
+        {
+            store.instances.clear();
+        }
         let mut manager = Self {
             store_path,
             instances_root,
@@ -269,6 +335,7 @@ impl InstanceManager {
         manager.finish_pending_deletions()?;
         manager.normalize(default_server)?;
         manager.reconcile_manifests(default_server, recover_unindexed_manifests)?;
+        manager.repair_active_id();
         manager.ensure_roots()?;
         let recovery_failures = manager.recover_interrupted_transactions();
         manager.recover_pack_installs(&recovery_failures)?;
@@ -368,6 +435,25 @@ impl InstanceManager {
                 .map(|instance| self.view(instance))
                 .collect(),
             recovery_issues: self.recovery_issues.clone(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.store.instances.is_empty()
+    }
+    fn repair_active_id(&mut self) {
+        if !self
+            .store
+            .instances
+            .iter()
+            .any(|item| item.id == self.store.active_id)
+        {
+            self.store.active_id = self
+                .store
+                .instances
+                .first()
+                .map(|item| item.id.clone())
+                .unwrap_or_default();
         }
     }
 
@@ -985,7 +1071,7 @@ impl InstanceManager {
                 .find(|instance| instance.id == fallback_active)
                 .or_else(|| self.store.instances.first())
                 .map(|instance| instance.id.clone())
-                .context("实例列表中已没有可用的实例")?;
+                .unwrap_or_default();
         }
         if cleanup_root {
             self.store.pending_deletions.push(PendingInstanceDeletion {
@@ -1027,9 +1113,6 @@ impl InstanceManager {
 
     fn normalize(&mut self, default_server: &str) -> Result<()> {
         let migrating_from_v1 = self.store.version == LEGACY_STORE_VERSION;
-        if self.store.instances.is_empty() {
-            bail!("instance store contains no instances");
-        }
 
         let mut seen = HashSet::with_capacity(self.store.instances.len());
         for instance in &mut self.store.instances {
@@ -1110,14 +1193,7 @@ impl InstanceManager {
         self.enforce_unique_instance_directories();
 
         self.store.version = STORE_VERSION;
-        if !self
-            .store
-            .instances
-            .iter()
-            .any(|instance| instance.id == self.store.active_id)
-        {
-            self.store.active_id = self.store.instances[0].id.clone();
-        }
+        self.repair_active_id();
         Ok(())
     }
 
@@ -1177,14 +1253,7 @@ impl InstanceManager {
             self.manifests.remove(&record.id);
             self.manifest_errors.remove(&record.id);
         }
-        if !self
-            .store
-            .instances
-            .iter()
-            .any(|instance| instance.id == self.store.active_id)
-        {
-            self.store.active_id = self.store.instances[0].id.clone();
-        }
+        self.repair_active_id();
     }
 
     fn reconcile_manifests(
@@ -1695,7 +1764,7 @@ impl InstanceManager {
             .instances
             .iter()
             .find(|instance| instance.id == self.store.active_id)
-            .context("active instance is missing")
+            .context("无实例，请先创建或导入实例")
     }
 
     fn write_pack_install_marker(&self, root: &Path, id: &str) -> Result<()> {
@@ -1880,7 +1949,7 @@ impl InstanceManager {
                 .find(|instance| instance.id == DEFAULT_INSTANCE_ID)
                 .or_else(|| self.store.instances.first())
                 .map(|instance| instance.id.clone())
-                .unwrap_or_else(|| DEFAULT_INSTANCE_ID.to_string());
+                .unwrap_or_default();
         }
 
         // Hide interrupted installs from the index before touching their
@@ -2136,7 +2205,8 @@ impl InstanceManager {
     }
 
     fn legacy_index_compatible(&self) -> bool {
-        self.store.pending_deletions.is_empty()
+        !self.is_empty()
+            && self.store.pending_deletions.is_empty()
             && self.manifest_errors.is_empty()
             && self.recovery_issues.is_empty()
             && self.store.instances.iter().all(|record| {
@@ -2796,8 +2866,8 @@ fn unix_seconds() -> u64 {
 mod tests {
     use super::{
         CreateInstanceRequest, DEFAULT_SERVER_ADDRESS, InstanceInstallState, InstanceManager,
-        PACK_INSTALL_COMPLETE_FILE, PACK_INSTALL_PENDING_FILE, PACK_INSTALL_STATE_DIR,
-        STORE_VERSION, game_profile_state, read_store,
+        InstanceStore, PACK_INSTALL_COMPLETE_FILE, PACK_INSTALL_PENDING_FILE,
+        PACK_INSTALL_STATE_DIR, STORE_VERSION, default_instance, game_profile_state, read_store,
     };
     use launcher_core::transaction::FileTransaction;
     use launcher_core::{
@@ -2849,6 +2919,101 @@ mod tests {
             jvm_args: Vec::new(),
             game_args: Vec::new(),
             isolation: IsolationMode::Modded,
+        }
+    }
+
+    fn initialize_used_legacy_default(install_root: &Path) {
+        fs::create_dir_all(install_root).unwrap();
+        fs::write(install_root.join("options.txt"), b"version:3953\n").unwrap();
+        let store = InstanceStore {
+            version: STORE_VERSION,
+            active_id: "default".to_string(),
+            instances: vec![default_instance(DEFAULT_SERVER_ADDRESS)],
+            pending_deletions: Vec::new(),
+        };
+        fs::write(
+            install_root.parent().unwrap().join("instances.json"),
+            serde_json::to_vec(&store).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn empty_library_survives_restart_and_last_instance_removal() {
+        let temp = TemporaryDirectory::new("empty-library");
+        let root = temp.install_root();
+        let load = || InstanceManager::load(root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let check_empty = |manager: &InstanceManager| {
+            assert!(manager.list().instances.is_empty());
+            assert!(manager.list().active_id.is_empty());
+            assert!(manager.active().is_err());
+            assert!(!root.join(INSTANCE_MANIFEST_RELATIVE_PATH).exists());
+        };
+        check_empty(&load());
+        let mut manager = load();
+        check_empty(&manager);
+        let first = manager
+            .create(&request("首个实例", "play.example.org:25565"))
+            .unwrap();
+        assert_eq!(manager.active().unwrap().id, first.id);
+        manager.remove(&first.id, &first.id).unwrap();
+        check_empty(&manager);
+        check_empty(&load());
+    }
+
+    fn write_legacy_seed(temp: &TemporaryDirectory) {
+        let root = temp.install_root();
+        let record = default_instance("saved.example.org:25565");
+        fs::create_dir_all(root.join(".mossbridge-tx")).unwrap();
+        fs::write(root.join(".mossbridge-tx/root.lock"), []).unwrap();
+        let manifest = super::manifest_from_record(&record, DEFAULT_SERVER_ADDRESS);
+        write_instance_manifest(&root, &manifest).unwrap();
+        let store = InstanceStore {
+            version: super::LEGACY_STORE_VERSION,
+            active_id: record.id.clone(),
+            instances: vec![record],
+            pending_deletions: Vec::new(),
+        };
+        fs::write(
+            temp.0.join("instances.json"),
+            serde_json::to_vec(&store).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_seed_is_not_an_instance_even_after_index_recovery() {
+        let temp = TemporaryDirectory::new("seed-only");
+        write_legacy_seed(&temp);
+        let load = || InstanceManager::load(temp.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let before = read_instance_manifest(&temp.install_root()).unwrap();
+        assert!(load().is_empty());
+        assert!(load().is_empty());
+        fs::remove_file(temp.0.join("instances.json")).unwrap();
+        assert!(load().is_empty());
+        assert_eq!(
+            read_instance_manifest(&temp.install_root()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn legacy_library_preserves_used_or_customized_profiles() {
+        for change in ["game", "preferences", "address", "name"] {
+            let temp = TemporaryDirectory::new(change);
+            write_legacy_seed(&temp);
+            let root = temp.install_root();
+            let mut manifest = read_instance_manifest(&root).unwrap();
+            match change {
+                "game" => fs::write(root.join("options.txt"), b"fov:0.5").unwrap(),
+                "preferences" => manifest.memory_mb = 6144,
+                "address" => manifest.updated_at += 1,
+                "name" => manifest.name = "自定义实例".into(),
+                _ => unreachable!(),
+            }
+            write_instance_manifest(&root, &manifest).unwrap();
+            let manager = InstanceManager::load(root, DEFAULT_SERVER_ADDRESS).unwrap();
+            assert_eq!(manager.active().unwrap().id, "default", "{change}");
         }
     }
 
@@ -2964,6 +3129,7 @@ mod tests {
     fn shared_instances_keep_independent_install_state_across_restart_and_copy() {
         let temporary = TemporaryDirectory::new("shared-install-state");
         let install_root = temporary.install_root();
+        initialize_used_legacy_default(&install_root);
         let mut manager =
             InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
         let paths = launcher_core::GamePaths::new(install_root.clone());
@@ -3112,13 +3278,12 @@ mod tests {
             InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
 
         let initial = manager.list();
-        assert_eq!(initial.instances.len(), 1);
-        assert_eq!(initial.active_id, "default");
-        assert_eq!(
-            initial.instances[0].game_root,
-            install_root.to_string_lossy()
-        );
+        assert!(initial.instances.is_empty());
 
+        let first = manager
+            .create(&request("第一服务器", "play.example.com:25565"))
+            .unwrap();
+        assert!(first.active);
         let created = manager
             .create(&request("第二服务器", "play.example.com:25566"))
             .unwrap();
@@ -3135,14 +3300,14 @@ mod tests {
             Some("instances")
         );
 
-        manager.switch("default").unwrap();
-        assert_eq!(manager.active().unwrap().id, "default");
+        manager.switch(&first.id).unwrap();
+        assert_eq!(manager.active().unwrap().id, first.id);
 
         let mut reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
         assert_eq!(reloaded.list().instances.len(), 2);
-        assert_eq!(reloaded.active().unwrap().id, "default");
+        assert_eq!(reloaded.active().unwrap().id, first.id);
         reloaded
-            .update_server_for("default", "new.example.com:25567")
+            .update_server_for(&first.id, "new.example.com:25567")
             .unwrap();
         assert_eq!(reloaded.active().unwrap().server, "new.example.com:25567");
     }
@@ -3404,7 +3569,7 @@ mod tests {
             .create_pending_pack_install(&request)
             .expect_err("shared instances must not share pack install markers");
         assert!(format!("{error:#}").contains("共享实例"));
-        assert_eq!(manager.list().instances.len(), 1);
+        assert!(manager.list().instances.is_empty());
     }
 
     #[test]
@@ -3540,14 +3705,8 @@ mod tests {
         let reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
 
         assert!(!root.exists());
-        assert!(
-            reloaded
-                .list()
-                .instances
-                .iter()
-                .all(|instance| instance.id != created.id)
-        );
-        assert_eq!(reloaded.active().unwrap().id, "default");
+        assert!(reloaded.list().instances.is_empty());
+        assert!(reloaded.active().is_err());
     }
 
     #[test]
@@ -3776,12 +3935,8 @@ mod tests {
         let list = reloaded.list();
 
         assert!(root.is_dir());
-        assert!(
-            list.instances
-                .iter()
-                .all(|instance| instance.id != created.id)
-        );
-        assert_eq!(reloaded.active().unwrap().id, "default");
+        assert!(list.instances.is_empty());
+        assert!(reloaded.active().is_err());
         let issue = list
             .recovery_issues
             .iter()
@@ -3904,7 +4059,7 @@ mod tests {
             .create(&request("松林", "pine.example.com:25565"))
             .unwrap();
         assert_eq!(read_store(&path).unwrap().unwrap().version, 1);
-        manager.copy(&created.id, "副本").unwrap();
+        let copied = manager.copy(&created.id, "副本").unwrap();
         assert_eq!(read_store(&path).unwrap().unwrap().version, 1);
         let mut modern = manager.store.clone();
         modern.version = STORE_VERSION;
@@ -3914,10 +4069,10 @@ mod tests {
         assert_eq!(index.version, super::LEGACY_STORE_VERSION);
         assert_eq!(index.instances, modern.instances);
         assert_eq!(index.active_id, created.id);
-        manager.switch("default").unwrap();
+        manager.switch(&copied.id).unwrap();
         assert_eq!(read_store(&path).unwrap().unwrap().version, 1);
         let reloaded = InstanceManager::load(root, DEFAULT_SERVER_ADDRESS).unwrap();
-        assert_eq!(reloaded.active().unwrap().id, "default");
+        assert_eq!(reloaded.active().unwrap().id, copied.id);
         assert_eq!(reloaded.store.instances, modern.instances);
     }
 
@@ -3926,6 +4081,9 @@ mod tests {
         let temporary = TemporaryDirectory::new("legacy-incompatible");
         let mut manager =
             InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        manager
+            .create(&request("旧索引实例", "legacy.example.com:25565"))
+            .unwrap();
         assert!(manager.legacy_index_compatible());
         manager
             .store
@@ -3946,9 +4104,21 @@ mod tests {
         assert!(manager.legacy_index_compatible());
         let index = read_store(&manager.store_path).unwrap().unwrap();
         assert_eq!(index.version, super::LEGACY_STORE_VERSION);
-        manager.store.instances[1].directory = Some("renamed".into());
+        manager
+            .store
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == created.id)
+            .unwrap()
+            .directory = Some("renamed".into());
         assert!(!manager.legacy_index_compatible());
-        manager.store.instances[1].directory = None;
+        manager
+            .store
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == created.id)
+            .unwrap()
+            .directory = None;
         for isolation in [IsolationMode::Shared, IsolationMode::Full] {
             manager.manifests.get_mut(&created.id).unwrap().isolation = isolation;
             manager.persist().unwrap();
@@ -3963,6 +4133,7 @@ mod tests {
         let install_root = temporary.install_root();
         fs::create_dir_all(&install_root).unwrap();
         fs::create_dir_all(install_root.parent().unwrap().join("instances")).unwrap();
+        fs::write(install_root.join("options.txt"), b"version:3953\n").unwrap();
         let store_path = install_root.parent().unwrap().join("instances.json");
         fs::write(
             &store_path,
@@ -4476,14 +4647,6 @@ mod tests {
         let install_root = temporary.install_root();
         let mut manager =
             InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
-        let default = manager
-            .list()
-            .instances
-            .into_iter()
-            .find(|instance| instance.id == "default")
-            .expect("default instance");
-        assert_eq!(default.isolation, IsolationMode::Shared);
-        assert_eq!(default.game_root, install_root.to_string_lossy());
         let mut shared_request = request("共享", "shared.example.com:25565");
         shared_request.isolation = IsolationMode::Shared;
         let shared = manager.create(&shared_request).unwrap();
@@ -4555,13 +4718,6 @@ mod tests {
         let install_root = temporary.install_root();
         let mut manager = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
 
-        let default_view = manager.active_view().unwrap();
-        assert!(default_view.isolation_options.is_empty());
-        assert_eq!(
-            serde_json::to_value(&default_view).unwrap()["isolationOptions"],
-            serde_json::json!([])
-        );
-
         let mut shared_request = request("共享", "shared.example.com:25565");
         shared_request.isolation = IsolationMode::Shared;
         let shared_view = manager.create(&shared_request).unwrap();
@@ -4576,7 +4732,7 @@ mod tests {
             serde_json::json!(["full"])
         );
 
-        manager.switch("default").unwrap();
+        manager.switch(&shared_view.id).unwrap();
         let listed_modded = manager
             .list()
             .instances
@@ -4777,8 +4933,9 @@ mod tests {
     #[test]
     fn isolation_updates_reject_default_shared_stale_and_inactive_requests() {
         let temporary = TemporaryDirectory::new("isolation-rejections");
-        let mut manager =
-            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let install_root = temporary.install_root();
+        initialize_used_legacy_default(&install_root);
+        let mut manager = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
 
         let error = manager
             .update_isolation("default", IsolationMode::Shared, IsolationMode::Full)
@@ -5046,6 +5203,7 @@ mod tests {
     fn default_instance_manifest_is_repaired_to_shared() {
         let temporary = TemporaryDirectory::new("default-shared-manifest");
         let install_root = temporary.install_root();
+        initialize_used_legacy_default(&install_root);
         let manager = InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
         drop(manager);
         let manifest_path = install_root.join(INSTANCE_MANIFEST_RELATIVE_PATH);

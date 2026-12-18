@@ -334,9 +334,36 @@ pub(crate) fn monitor_restored_launch(app: AppHandle, state: AppState, pid: u32,
 }
 
 fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
-    let instance = state
-        .active_instance()
-        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let instance = {
+        let manager = state
+            .instances
+            .read()
+            .map_err(|_| "实例列表不可用".to_string())?;
+        if manager.is_empty() {
+            return Ok(LauncherStatus {
+                launcher_version: env!("CARGO_PKG_VERSION").to_owned(),
+                data_root: state.install_root.to_string_lossy().into_owned(),
+                install_root: state.install_root.to_string_lossy().into_owned(),
+                instance_id: String::new(),
+                instance_name: String::new(),
+                instance_server: String::new(),
+                instance_auto_join: false,
+                java_path: None,
+                java_version: None,
+                java_error: None,
+                java_required_major: None,
+                java_install_supported: cfg!(all(windows, target_arch = "x86_64")),
+                game_version: String::new(),
+                curseforge_key_configured: launcher_core::configured_curseforge_api_key()
+                    .ok()
+                    .flatten()
+                    .is_some(),
+            });
+        }
+        manager
+            .active()
+            .map_err(|error| format!("读取当前实例失败: {error:#}"))?
+    };
     let required_java_major = selected_instance_java_major(state, &instance);
     let mut java = None;
     let java_error = match &required_java_major {

@@ -578,13 +578,17 @@ pub fn run() {
                 .join("server-accounts.json");
             let server_accounts =
                 launcher_core::ServerAccountStore::load(account_store_path.clone())?;
-            let active = manager.active()?;
-            log::info!(
-                "launcher started: install root {}, active instance {} ({})",
-                install_root.display(),
-                active.name,
-                active.game_root.display()
-            );
+            if manager.is_empty() {
+                log::info!("launcher started with no instances");
+            } else {
+                let active = manager.active()?;
+                log::info!(
+                    "launcher started: install root {}, active instance {} ({})",
+                    install_root.display(),
+                    active.name,
+                    active.game_root.display()
+                );
+            }
             log::info!("managed Java root: {}", java_root.display());
             log::info!("server account store: {}", account_store_path.display());
             app.manage(AppState::new(
@@ -1069,7 +1073,22 @@ mod tests {
         let manager = InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
         let accounts = ServerAccountStore::load(root.join("accounts.json")).unwrap();
         let state = AppState::new(install_root, root.join("java"), manager, accounts);
-        let id = state.active_instance().unwrap().id;
+        let created = state
+            .create_instance(&CreateInstanceRequest {
+                name: "重命名目标".to_string(),
+                server: "rename.example.com:25565".to_string(),
+                auto_join: true,
+                minecraft_version: Some("1.21.1".to_string()),
+                loader: None,
+                account: None,
+                java: InstanceJavaConfig::default(),
+                memory_mb: None,
+                jvm_args: Vec::new(),
+                game_args: Vec::new(),
+                isolation: IsolationMode::Modded,
+            })
+            .unwrap();
+        let id = created.id;
         let task = super::tasks::AppTask::begin(&state, "game-install").unwrap();
         for phase in ["checking", "preparing", "installing", "libraries"] {
             task.context().set_phase(phase);

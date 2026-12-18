@@ -79,7 +79,7 @@ export function InstancesPage({
   const instanceControlsLocked = locked && !renameDuringAssetDownload;
 
   useEffect(() => {
-    if (!tauriRuntime) {
+    if (!tauriRuntime || !instances.length) {
       return;
     }
     let cancelled = false;
@@ -273,31 +273,20 @@ export function InstancesPage({
         </Notice>
       ) : null}
 
-      <SectionCard
-        title="已有实例"
-        description={
-          instances.length > 0
-            ? `共 ${instances.length} 个实例 · 上限 32 个`
-            : "尚未创建任何实例"
-        }
-        icon={<LayersIcon />}
-      >
-        {instances.length === 0 ? (
-          <EmptyState
-            title="还没有实例"
-            description="从 Minecraft 官方版本下载游戏，或导入本地整合包、从服务器 CLI 获取实例。"
-            icon={<PackageIcon />}
-            action={
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={() => setCreateOpen(true)}
-              >
-                新建实例
-              </button>
-            }
-          />
-        ) : (
+      {!instanceList ? (
+        <p role="status">{controller.error ?? "正在读取实例列表…"}</p>
+      ) : instances.length === 0 ? (
+        <EmptyState
+          title="无实例"
+          description="点击「创建实例」下载游戏、导入整合包，或从服务器获取实例。"
+          icon={<PackageIcon />}
+        />
+      ) : (
+        <SectionCard
+          title="已有实例"
+          description={`共 ${instances.length} 个实例 · 上限 32 个`}
+          icon={<LayersIcon />}
+        >
           <ul className="instance-list">
             {instances.map((instance) => {
               const isActive = instance.id === instanceList?.activeId;
@@ -447,8 +436,8 @@ export function InstancesPage({
               );
             })}
           </ul>
-        )}
-      </SectionCard>
+        </SectionCard>
+      )}
 
       {coverTarget && <PostcardEditor instance={coverTarget}
         accounts={[{ id: accountId ?? "local", name: controller.settings.username.trim() || "当前玩家" }]}

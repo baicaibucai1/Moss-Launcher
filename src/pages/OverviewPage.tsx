@@ -6,9 +6,10 @@ import { resolveMemoryMb } from "../lib/settings";
 import { taskPhaseLabel, taskProgress } from "../lib/tasks";
 import {
   CheckIcon, LayersIcon, ChevronDownIcon, DownloadIcon, EditIcon, InfoIcon, PackageIcon,
-  PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
+  PlusIcon, PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
 } from "../components/Icons";
-import { Field, KeyValueList, Modal, Notice } from "../components/Primitives";
+import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
+import { EmptyState, Field, KeyValueList, Modal, Notice } from "../components/Primitives";
 import { LaunchNotices } from "../components/LaunchNotices";
 import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
 import { InstanceSettingsDialog } from "../components/InstanceSettingsDialog";
@@ -35,6 +36,7 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
     refreshServerSync, updateSettings,
   } = controller;
   const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "downloads" | "cover" | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [homeRefresh, setHomeRefresh] = useState(0);
   useEffect(() => {
@@ -45,7 +47,6 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
 
   const instances = instanceList?.instances ?? [];
   const index = instances.findIndex((instance) => instance.id === activeInstance?.id);
-  const name = activeInstance?.name ?? status?.instanceName ?? "好友服务器";
   const hasServer = activeServerAddress.length > 0;
   const manifest = hasServer && !serverAddressPending && serverSync.data?.supported ? serverSync.data : null;
   const serverName = manifest?.name?.trim();
@@ -116,6 +117,29 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
 
   const working = traveling || checking || instanceBusy || busy === "installingJava";
   const ready = tauriRuntime && !disabled && !needsUpdate && !recheck;
+  if (!activeInstance) {
+    return (
+      <div className="page-overview overview-empty">
+        {!instanceList ? (
+          <p role="status">{controller.error ?? "正在读取实例列表…"}</p>
+        ) : (
+          <EmptyState
+            icon={<LayersIcon />}
+            title="无实例"
+            description="创建第一个实例，下载游戏、导入整合包或从服务器获取客户端。"
+            action={
+              <button className="button button-primary" type="button" onClick={() => setCreateOpen(true)}>
+                <PlusIcon />创建实例
+              </button>
+            }
+          />
+        )}
+        <CreateInstanceDialog open={createOpen} onClose={() => setCreateOpen(false)} controller={controller} />
+      </div>
+    );
+  }
+
+  const name = activeInstance.name;
   return (
     <div className="page-overview">
       <WorldPostcard instances={instances} index={index} locked={locked}

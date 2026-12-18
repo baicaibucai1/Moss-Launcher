@@ -402,15 +402,15 @@ export function useLauncherState(): LauncherController {
   const accountProfile = accountStatus.profile;
   const microsoftConfigured =
     accountStatus.configured || Boolean(settings.oauthClientId.trim());
-  const activeServerAddress = settings.server.trim();
-  const [debouncedServerAddress, setDebouncedServerAddress] = useState(
-    activeServerAddress,
-  );
-  const serverAddressPending = activeServerAddress !== debouncedServerAddress;
   const activeInstance =
     instanceList?.instances.find(
       (instance) => instance.id === instanceList.activeId,
     ) ?? null;
+  const activeServerAddress = activeInstance ? settings.server.trim() : "";
+  const [debouncedServerAddress, setDebouncedServerAddress] = useState(
+    activeServerAddress,
+  );
+  const serverAddressPending = activeServerAddress !== debouncedServerAddress;
   const [preferenceRevision, setPreferenceRevision] = useState(0);
   const activeId = activeInstance?.id;
   const instancePreferences = useMemo(() => activeId ? readPreferences(activeId) : {}, [activeId, preferenceRevision]);
@@ -823,10 +823,9 @@ export function useLauncherState(): LauncherController {
         }
 
         setInstanceList(list);
-        if (active) {
-          setSettings((current) => ({ ...current, server: active.server }));
-          setDebouncedServerAddress(active.server);
-        }
+        const server = active?.server ?? "";
+        setSettings((current) => ({ ...current, server }));
+        setDebouncedServerAddress(server);
       } catch (reason) {
         if (!cancelled) {
           setError(errorMessage(reason));
@@ -1192,18 +1191,19 @@ export function useLauncherState(): LauncherController {
 
   // --- instance operations -------------------------------------------------
   const adoptInstance = useCallback(
-    async (next: GameInstance) => {
+    async (next: GameInstance | null) => {
+      const server = next?.server ?? "";
       serverRequestId.current += 1;
       syncRequestId.current += 1;
-      setSettings((current) => ({ ...current, server: next.server }));
-      setDebouncedServerAddress(next.server);
+      setSettings((current) => ({ ...current, server }));
+      setDebouncedServerAddress(server);
       setServerStatus({
         phase: "idle",
         data: null,
         error: null,
         checkedAt: null,
       });
-      setServerSync({ phase: "probing", data: null, error: null });
+      setServerSync({ phase: server ? "probing" : "unsupported", data: null, error: null });
       setActivities([]);
       activePidRef.current = null;
       activeStartedAtRef.current = null;
@@ -1213,9 +1213,11 @@ export function useLauncherState(): LauncherController {
       setPid(null);
       setPhase("idle");
       setError(null);
-      void refreshServerStatus(next.server);
-      void refreshServerSync(next.server);
-      pushActivity("preparing", `已切换到实例「${next.name}」`, "success");
+      if (server) {
+        void refreshServerStatus(server);
+        void refreshServerSync(server);
+      }
+      if (next) pushActivity("preparing", `已切换到实例「${next.name}」`, "success");
 
       try {
         setStatus(await getLauncherStatus());
@@ -1626,9 +1628,7 @@ export function useLauncherState(): LauncherController {
           const next =
             list.instances.find((instance) => instance.id === list.activeId) ??
             null;
-          if (next) {
-            await adoptInstance(next);
-          }
+          await adoptInstance(next);
         }
         pushActivity("preparing", "已删除实例", "success");
         return true;
@@ -1718,6 +1718,7 @@ export function useLauncherState(): LauncherController {
   // --- launch / sync / java / account --------------------------------------
   const handleLaunch = useCallback(async () => {
     if (
+      !activeInstance ||
       !tauriRuntime ||
       busy ||
       instanceBusy ||
@@ -1798,6 +1799,7 @@ export function useLauncherState(): LauncherController {
     }
   }, [
     accountProfile?.name,
+    activeInstance,
     activeServerAddress,
     applyExited,
     busy,
@@ -2575,6 +2577,7 @@ export function useLauncherState(): LauncherController {
       serverSync.phase === "update" ||
       serverSync.phase === "error");
   const launchDisabled =
+    !activeInstance ||
     !tauriRuntime ||
     !status ||
     !javaAvailable ||
