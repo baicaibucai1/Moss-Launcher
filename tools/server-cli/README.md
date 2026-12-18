@@ -8,6 +8,8 @@ Mossbridge 项目的正式服务端组件。它把一份客户端文件目录转
 
 清单同步协议见 [`docs/server-sync.md`](../../docs/server-sync.md)；账户 API 见下文。
 
+验证服务发现、邀请注册和游戏登录时，参见[隔离联调步骤](../../docs/server-integration.md)。
+
 ## 服主管理命令
 
 在空目录中初始化项目。下面的例子使用 Minecraft 端口 35383，更新服务默认使用下一个端口 35384，默认只监听回环地址。
