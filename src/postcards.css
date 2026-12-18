@@ -161,6 +161,36 @@
 
 .launch-notices:empty { display: none; }
 .launch-notices { display: grid; gap: 8px; margin-top: 18px; overflow-wrap: anywhere; }
+.launch-notices:has(.sync-strip) { margin-top: 4px; }
+.sync-strip, .sync-strip-summary, .sync-http, .sync-strip button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.sync-strip {
+  min-width: 0;
+  gap: 16px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  background: #fff6eb;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.sync-strip-summary { min-width: 0; gap: 10px; margin-right: auto; }
+.sync-strip-summary strong { overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+.sync-strip svg { width: 16px; height: 16px; flex: none; }
+.sync-strip-summary svg { color: #b34600; }
+.sync-http { font-size: 12px; color: var(--warning); gap: 4px; }
+.sync-strip button { min-height: 30px; font-size: 13px; gap: 2px; }
+.sync-strip button svg { width: 14px; height: 14px; }
+.launch-notices:has(.sync-strip) + .launchpad { padding-block: clamp(16px, 3vh, 36px); }
+@media (max-width: 650px) {
+  .sync-strip { flex-wrap: wrap; gap: 2px 10px; }
+  .sync-strip-summary { width: 100%; }
+  .sync-strip button { margin-left: auto; }
+}
 .launchpad, .world-version, .world-footer, .world-footer button, .world-title, .world-meta, .world-meta button, .launch-button {
   display: flex;
   align-items: center;

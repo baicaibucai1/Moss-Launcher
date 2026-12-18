@@ -10,7 +10,7 @@ import {
 } from "../components/Icons";
 import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
 import { EmptyState, Field, KeyValueList, Modal, Notice } from "../components/Primitives";
-import { LaunchNotices } from "../components/LaunchNotices";
+import { HttpSourceNotice, LaunchNotices } from "../components/LaunchNotices";
 import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
 import { InstanceSettingsDialog } from "../components/InstanceSettingsDialog";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
@@ -147,6 +147,9 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
         accountId={accountId} onSwitch={switchTo}>
         <button className="world-version" type="button" title="查看运行环境" onClick={() => setDialog("details")}>
           <PackageIcon /><span>Minecraft {minecraft ?? "—"}</span><span>{loaderLabel}</span>
+          {manifest?.insecureTransport && !needsUpdate && (
+            <small className="sync-http" title="更新源使用 HTTP，请仅在可信网络中更新">HTTP 未加密</small>
+          )}
         </button>
       </WorldPostcard>
 
@@ -251,6 +254,7 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
             <p>{serverStatus.data.motd || "暂无服务器简介"}</p>
           </div>
         )}
+        {manifest?.insecureTransport && <HttpSourceNotice />}
         <KeyValueList items={[
           { label: "服务器版本", value: serverStatus.data?.versionName ?? "—" },
           { label: "启动行为", value: autoJoin === false ? "进入主界面" : "自动进入服务器" },

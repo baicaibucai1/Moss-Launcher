@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { planServerSync, type ServerSyncChange, type ServerSyncPlan } from "../api";
 import { errorMessage, formatBytes } from "../lib/format";
-import { Spinner } from "./Icons";
+import { ChevronRightIcon, DownloadIcon, Spinner, WarningIcon } from "./Icons";
 import { EmptyState, KeyValueList, Modal, Notice, Skeleton, StatusBadge, type Tone } from "./Primitives";
 import { JavaInstallProgressView } from "./JavaInstallProgress";
 import type { PageId } from "../types";
@@ -27,6 +27,14 @@ const SYNC_CHANGE_TONES: Record<ServerSyncChange, Tone> = {
   unchanged: "neutral",
 };
 
+export function HttpSourceNotice() {
+  return (
+    <Notice tone="warning" title="更新源使用 HTTP">
+      清单和文件通过未加密的 HTTP 传输，请仅在可信网络中更新。
+    </Notice>
+  );
+}
+
 export function LaunchNotices({ controller, onNavigate }: {
   controller: LauncherController;
   onNavigate: (page: PageId) => void;
@@ -43,9 +51,12 @@ export function LaunchNotices({ controller, onNavigate }: {
   const [syncPlanBusy, setSyncPlanBusy] = useState(false);
   const [syncPlan, setSyncPlan] = useState<ServerSyncPlan | null>(null);
   const [syncPlanError, setSyncPlanError] = useState<string | null>(null);
+  const update = activeServerAddress && !serverAddressPending && serverSync.phase === "update"
+    ? serverSync.data : null;
 
   const loadSyncPlan = async () => {
     setSyncPlanOpen(true);
+    setSyncPlan(null);
     setSyncPlanBusy(true);
     setSyncPlanError(null);
     try {
@@ -65,42 +76,28 @@ export function LaunchNotices({ controller, onNavigate }: {
           {instanceError}
         </Notice>
       )}
-      {serverSync.data?.insecureTransport ? (
-        <Notice tone="info" title="更新源使用 HTTP">
-          清单和文件未加密，仅建议在可信网络使用。
-        </Notice>
-      ) : null}
-
-      {serverSync.phase === "update" && serverSync.data ? (
-        <Notice
-          tone="warning"
-          title="客户端文件需要更新"
-          action={
-            <button
-              className="text-button"
-              type="button"
-              disabled={serverAddressPending || syncPlanBusy || !!busy || controller.instanceBusy}
-              onClick={() => void loadSyncPlan()}
-            >
-              查看变更
-            </button>
-          }
-        >
-          {serverSync.data.name ?? "Mossbridge 服务器"}
-          {serverSync.data.packVersion
-            ? ` ${serverSync.data.packVersion}`
-            : ""}
-          {" · "}
-          缺失 {serverSync.data.missingFiles} 个，不一致{" "}
-          {serverSync.data.mismatchedFiles} 个，需下载{" "}
-          {formatBytes(serverSync.data.updateBytes)}
-          {serverSync.data.gameRoot ? (
-            <>
-              <br />
-              目标根：{serverSync.data.gameRoot}
-            </>
-          ) : null}
-        </Notice>
+      {update ? (
+        <div className="sync-strip">
+          <div className="sync-strip-summary" role="status">
+            <DownloadIcon />
+            <strong title={update.packVersion ?? undefined}>
+              {busy === "syncing" ? "正在更新" : "客户端更新"} {update.packVersion}
+            </strong>
+            <span>{update.missingFiles + update.mismatchedFiles} 个文件 · {formatBytes(update.updateBytes)}</span>
+          </div>
+          {update.insecureTransport && (
+            <span className="sync-http" title="请仅在可信网络中更新"><WarningIcon />HTTP 未加密</span>
+          )}
+          <button
+            className="text-button"
+            type="button"
+            aria-haspopup="dialog"
+            disabled={syncPlanBusy || !!busy || controller.instanceBusy}
+            onClick={() => void loadSyncPlan()}
+          >
+            查看变更<ChevronRightIcon />
+          </button>
+        </div>
       ) : null}
 
       {activeInstance?.isolation === "shared" && serverSync.phase === "update" ? (
@@ -217,7 +214,7 @@ export function LaunchNotices({ controller, onNavigate }: {
         open={syncPlanOpen}
         onClose={() => setSyncPlanOpen(false)}
         title="同步变更"
-        description="只读预检，不会写入实例文件。"
+        description={[serverSync.data?.name ?? activeInstance?.name, serverSync.data?.packVersion].filter(Boolean).join(" · ")}
         size="large"
         footer={
           <>
@@ -228,7 +225,7 @@ export function LaunchNotices({ controller, onNavigate }: {
             >
               关闭
             </button>
-            {serverSync.phase === "update" &&
+            {update &&
             activeInstance?.isolation !== "shared" ? (
               <button
                 className="button button-primary"
@@ -245,6 +242,7 @@ export function LaunchNotices({ controller, onNavigate }: {
           </>
         }
       >
+        {serverSync.data?.insecureTransport && <HttpSourceNotice />}
         {syncPlanBusy ? (
           <div className="sync-plan-loading" aria-live="polite">
             <Spinner />
@@ -311,7 +309,7 @@ export function LaunchNotices({ controller, onNavigate }: {
                       value: syncPlan.revision ?? "未知",
                     },
                     {
-                      label: "目标根",
+                      label: "安装目录",
                       value: syncPlan.gameRoot,
                       title: syncPlan.gameRoot,
                     },
