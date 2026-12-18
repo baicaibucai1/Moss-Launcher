@@ -36,6 +36,7 @@ pub struct ServerAccountList {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerAccountConnection {
+    cli_url: String,
     config: AccountServerConfig,
     access_key_configured: bool,
     existing_account: Option<ServerAccountView>,
@@ -80,13 +81,15 @@ pub async fn connect_server_account(
 ) -> Result<ServerAccountConnection, String> {
     let (cli_url, config, access_key_configured) = tauri::async_runtime::spawn_blocking(
         move || -> anyhow::Result<(String, AccountServerConfig, bool)> {
-            let cli_url =
-                normalize_cli_url(&cli_url).map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let (cli_url, config) =
+                launcher_core::server_account::resolve_account_service(&cli_url)?;
             if let Some(access_key) = access_key {
+                if access_key.trim().starts_with("mbi_") {
+                    anyhow::bail!("请在创建账户时填写一次性邀请码")
+                }
                 save_server_cli_access_key(&cli_url, &access_key)
                     .map_err(|error| anyhow::anyhow!("保存服务器 CLI 访问密钥失败: {error:#}"))?;
             }
-            let config = fetch_account_config(&cli_url)?;
             let access_key_configured = load_server_cli_access_key(&cli_url)
                 .map_err(|error| anyhow::anyhow!("读取服务器 CLI 访问密钥失败: {error:#}"))?
                 .is_some();
@@ -107,6 +110,7 @@ pub async fn connect_server_account(
             .map(|record| view(record, store.active_cli_url() == Some(cli_url.as_str())))
     };
     Ok(ServerAccountConnection {
+        cli_url,
         config,
         access_key_configured,
         existing_account: existing,
@@ -118,6 +122,7 @@ pub async fn enroll_server_account(
     state: State<'_, AppState>,
     cli_url: String,
     player_name: String,
+    invite_code: Option<String>,
     device_name: Option<String>,
 ) -> Result<EnrollServerAccountView, String> {
     let state = state.inner().clone();
@@ -131,12 +136,31 @@ pub async fn enroll_server_account(
 
     tauri::async_runtime::spawn_blocking(move || {
         let config = fetch_account_config(&cli_url)?;
-        let access_key = load_server_cli_access_key(&cli_url)
-            .map_err(|error| anyhow::anyhow!("读取服务器 CLI 访问密钥失败: {error:#}"))?;
-        if config.enrollment_requires_key && access_key.is_none() {
-            anyhow::bail!("服务器要求先填写并保存 CLI 访问密钥");
+        let invite = invite_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(code) = invite {
+            if !config.enrollment_requires_key {
+                anyhow::bail!("此服务器未启用邀请注册，请清空邀请码后重试")
+            }
+            if !code
+                .strip_prefix("mbi_")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            {
+                anyhow::bail!("邀请码格式不正确，请复制完整邀请码")
+            }
         }
-        let enrolled = enroll_account(&cli_url, access_key.as_deref(), &player_name, &device_name)?;
+        let stored = if invite.is_none() && config.enrollment_requires_key {
+            load_server_cli_access_key(&cli_url)?
+        } else {
+            None
+        };
+        let access_key = invite.or(stored.as_deref());
+        if config.enrollment_requires_key && access_key.is_none() {
+            anyhow::bail!("请填写服主提供的一次性邀请码")
+        }
+        let enrolled = enroll_account(&cli_url, access_key, &player_name, &device_name)?;
         save_server_account_token(&cli_url, &enrolled.device_token)
             .map_err(|error| anyhow::anyhow!("保存设备令牌失败: {error:#}"))?;
         let recovery_code = enrolled.recovery_code;

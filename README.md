@@ -207,6 +207,8 @@ cargo run -p launcher-core --example modrinth_smoke
 
 Windows runner 需要 MSVC v143、Windows SDK 和 WebView2；完整 CI 还需要联网安装依赖。签名密钥只存放在受保护的 GitHub Environment `release` 中，不写入仓库；普通 push、PR 和不带 tag 的 `workflow_dispatch` 不读取密钥、不发布。不带 tag 的手动触发只构建未签名的 Windows 安装包与 CLI 并上传 Actions artifact，不能用于自动更新。发布所需 secrets、Environment 审批和完整流程见 [发布与签名](docs/release.md)。
 
+服主运行 `mossbridge-server menu --dir ./realm` 可进入[中文管理菜单](tools/server-cli/README.md)。玩家在「添加账户 → 服务器账户」填写游戏地址，启动器会检查相邻端口和同域名的 HTTPS 服务，并核对服务返回的游戏地址。也可直接填写服主提供的 HTTPS 地址。注册时填写一次性邀请码，成功后保存换绑码。邀请码不会写入本机密钥存储。仅回环地址允许 HTTP。
+
 服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供只读 HTTP 服务；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
 
 ```powershell
@@ -278,4 +280,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-任务运行时、服务器同步的 `InstallPlan`、部分统一下载器、分级完整性缓存、每实例 manifest、Full 独立运行时、稳定整合包 ownership、整合包/服务器同步的增量更新、实例列表重命名/复制/删除、普通实例创建向导、真实版本/加载器目录、本地模组管理和 Modrinth 事务安装，以及 CLI Ctrl+C/SIGTERM 协作取消已经落地。仍在推进的是已有实例的版本/加载器切换界面、Modrinth 已安装模组更新检查、加载器和原版安装的统一下载、完整 `InstallPlan` 迁移、统一任务表驱动前端，以及 CLI/Tauri 能力进一步下沉；CurseForge 无 project ID 的回退 owner 仍会在项目集合变化时产生保守冲突，详见 [架构文档](docs/architecture.md)。NeoForge 登录桥接仍需要在实际 NeoForge 服务端完成联调；微软登录真实联调需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。
+任务运行时、服务器同步的 `InstallPlan`、部分统一下载器、分级完整性缓存、每实例 manifest、Full 独立运行时、稳定整合包 ownership、整合包/服务器同步的增量更新、实例列表重命名/复制/删除、普通实例创建向导、真实版本/加载器目录、本地模组管理和 Modrinth 事务安装，以及 CLI Ctrl+C/SIGTERM 协作取消已经落地。仍在推进的是已有实例的版本/加载器切换界面、Modrinth 已安装模组更新检查、加载器和原版安装的统一下载、完整 `InstallPlan` 迁移、统一任务表驱动前端，以及 CLI/Tauri 能力进一步下沉；CurseForge 无 project ID 的回退 owner 仍会在项目集合变化时产生保守冲突，详见 [架构文档](docs/architecture.md)。NeoForge 登录桥接已在隔离的 1.21.1 服务端验证稳定 UUID、进服和停用拒绝，详见[登录桥说明](server-bridge/README.md)。微软登录真实联调需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。

@@ -1125,6 +1125,7 @@ export interface ServerAccountList {
 }
 
 export interface ServerAccountConnection {
+  cliUrl: string;
   config: AccountServerConfig;
   accessKeyConfigured: boolean;
   existingAccount: ServerAccountView | null;
@@ -1796,6 +1797,7 @@ export async function enrollServerAccount(
   cliUrl: string,
   playerName: string,
   deviceName?: string | null,
+  inviteCode?: string | null,
 ): Promise<EnrollServerAccountResult> {
   if (!isTauriRuntime()) {
     throw new Error("服务器账户登记需要在桌面应用中完成");
@@ -1803,6 +1805,7 @@ export async function enrollServerAccount(
 
   return invoke<EnrollServerAccountResult>("enroll_server_account", {
     cliUrl,
+    inviteCode: inviteCode ?? null,
     playerName,
     deviceName: deviceName ?? null,
   });

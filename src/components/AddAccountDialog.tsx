@@ -10,7 +10,7 @@ import { CheckIcon, ChevronRightIcon, CopyIcon, GlobeIcon, KeyIcon, ServerIcon, 
 import { Field, Modal, Notice } from "./Primitives";
 
 const methods = [
-  { id: "server", title: "连接服务器 CLI", hint: "创建服务器账户或使用换绑码", icon: ServerIcon },
+  { id: "server", title: "服务器账户", hint: "使用游戏地址连接，通过邀请码注册或换绑", icon: ServerIcon },
   { id: "offline", title: "离线账户", hint: "使用本地游戏名", icon: UserIcon },
   { id: "thirdParty", title: "第三方授权", hint: "LittleSkin", icon: GlobeIcon },
   { id: "microsoft", title: "正版账户", hint: "使用微软账户登录 Minecraft", icon: KeyIcon },
@@ -24,7 +24,8 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
 }) {
   const [method, setMethod] = useState<AccountKind>();
   const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(controller.activeServerAddress);
+  const [invite, setInvite] = useState("");
   const [accessKey, setAccessKey] = useState("");
   const [connection, setConnection] = useState<ServerAccountConnection>();
   const [rebind, setRebind] = useState(false);
@@ -44,6 +45,7 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
     setName("");
     setAccessKey("");
     setCode("");
+    setInvite("");
     setError("");
     setRebind(false);
     book.setStorageError("");
@@ -85,12 +87,13 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
         return;
       }
       if (rebind) {
-        const result = await rebindServerAccount(url.trim(), code.trim());
+        const result = await rebindServerAccount(connection.cliUrl, code.trim());
         await controller.refreshServerAccounts();
         onSelect(`server:${result.cliUrl}`);
         onClose();
       } else {
-        const result = await enrollServerAccount(url.trim(), name.trim());
+        const result = await enrollServerAccount(connection.cliUrl, name.trim(), null, invite.trim() || null);
+        setInvite("");
         setIssued(result.recoveryCode);
         await controller.refreshServerAccounts();
         onSelect(`server:${result.account.cliUrl}`);
@@ -133,16 +136,17 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
               onChange={(event) => setName(event.target.value)} />
           </Field>}
           {method === "server" && (!connection ? <>
-            <Field label="服务器 CLI 地址">
-              <input type="url" required disabled={busy} maxLength={512} placeholder="https://mc.example.com:35384"
+            <Field label="游戏服务器地址" hint="填写游戏地址即可自动查找账户服务，也可直接填写 HTTPS 地址。">
+              <input type="text" required disabled={busy} maxLength={512} placeholder="mc.example.com:25565"
                 autoComplete="off" value={url} onChange={(event) => setUrl(event.target.value)} />
             </Field>
-            <Field label="CLI 访问密钥" hint="公网请使用 HTTPS。留空可沿用已保存的密钥。">
+            <details><summary>高级选项 · 长期访问密钥</summary>
+            <Field label="访问密钥" hint="仅在服主明确提供长期密钥时填写。一次性邀请码在下一步输入。">
               <input type="password" disabled={busy || !tauriRuntime} maxLength={512} placeholder="可留空"
                 autoComplete="off" value={accessKey} onChange={(event) => setAccessKey(event.target.value)} />
-            </Field>
+            </Field></details>
           </> : <>
-            <p className="account-caption">{connection.config.server || url}</p>
+            <p className="account-caption">{connection.config.server || url}<br />{connection.cliUrl}</p>
             <div className="account-segment">
               <button type="button" disabled={busy} aria-pressed={!rebind} onClick={() => setRebind(false)}>
                 {existing ? "已绑定账户" : "创建账户"}
@@ -157,6 +161,12 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
                 <input type="text" disabled={busy} required pattern="[A-Za-z0-9_]{3,16}" maxLength={16}
                   value={name} onChange={(event) => setName(event.target.value)} />
               </Field>}
+            {!rebind && !existing && connection.config.enrollmentRequiresKey && (
+              <Field label="一次性邀请码" hint={connection.accessKeyConfigured ? "留空可沿用已保存的访问密钥。" : "向服主获取。注册成功后失效，不会保存在本机。"}>
+                <input type="password" disabled={busy || !tauriRuntime} maxLength={512} required={!connection.accessKeyConfigured}
+                  autoComplete="off" placeholder="mbi_…" value={invite} onChange={(event) => setInvite(event.target.value)} />
+              </Field>
+            )}
           </>)}
           {method === "microsoft" && <>
             <p>{accountStatus.profile ? `当前已登录 ${accountStatus.profile.name}。更换正版账户前，请先退出该账户。` : "通过微软设备码授权，使用 Minecraft Java 版角色。"}</p>
