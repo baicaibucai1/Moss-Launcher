@@ -771,7 +771,11 @@ pub fn account_origin_for_manifest(server: &str, manifest: &str) -> Option<Strin
     matches.then(|| url.origin().ascii_serialization())
 }
 
-fn manifest_candidates(host: &str, port: u16, override_url: Option<&str>) -> Vec<String> {
+pub(crate) fn manifest_candidates(
+    host: &str,
+    port: u16,
+    override_url: Option<&str>,
+) -> Vec<String> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |candidate: String| {
@@ -807,7 +811,7 @@ fn manifest_candidates(host: &str, port: u16, override_url: Option<&str>) -> Vec
     candidates
 }
 
-fn manifest_url_allowed(url: &Url) -> bool {
+pub(crate) fn manifest_url_allowed(url: &Url) -> bool {
     match url.scheme() {
         "https" => true,
         "http" => url.host_str().is_some_and(is_loopback_host),

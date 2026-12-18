@@ -200,12 +200,53 @@ pub fn normalize_cli_url(value: &str) -> Result<String> {
     if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
         bail!("服务器 CLI 地址不能包含账户信息或查询参数");
     }
+    if !crate::server_sync::manifest_url_allowed(&url) {
+        bail!("公网账户服务必须使用 HTTPS，HTTP 仅可用于本机回环地址")
+    }
     url.set_fragment(None);
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
         url.set_path(&path);
     }
     Ok(url.to_string())
+}
+
+/// Resolve a game address using the same origins as manifest discovery.
+/// Only the public configuration is requested before the player confirms registration.
+pub fn resolve_account_service(input: &str) -> Result<(String, AccountServerConfig)> {
+    resolve_with(input, fetch_account_config)
+}
+
+fn resolve_with(
+    input: &str,
+    fetch: impl Fn(&str) -> Result<AccountServerConfig>,
+) -> Result<(String, AccountServerConfig)> {
+    let input = input.trim();
+    if input.contains("://") {
+        let url = normalize_cli_url(input)?;
+        let config = fetch(&url)?;
+        return Ok((url, config));
+    }
+    mossbridge_protocol::validate_server_address(input)?;
+    let (host, port) = crate::parse_server_address(input)?;
+    for candidate in crate::server_sync::manifest_candidates(&host, port, None) {
+        let Some(origin) = crate::server_sync::account_origin_for_manifest(input, &candidate)
+        else {
+            continue;
+        };
+        let url = normalize_cli_url(&origin)?;
+        if let Ok(config) = fetch(&url)
+            && let Some(target) = config.server.as_deref()
+            && let Ok((advertised, advertised_port)) = crate::parse_server_address(target)
+            && advertised.eq_ignore_ascii_case(&host)
+            && advertised_port == port
+        {
+            return Ok((url, config));
+        }
+    }
+    bail!(
+        "未找到与游戏地址匹配的账户服务。请检查服务器端口和 HTTPS 配置，或直接填写服主提供的 HTTPS 地址。"
+    )
 }
 
 pub fn fetch_account_config(cli_url: &str) -> Result<AccountServerConfig> {
@@ -215,7 +256,11 @@ pub fn fetch_account_config(cli_url: &str) -> Result<AccountServerConfig> {
         .get(endpoint(&base, "v1/accounts/config")?)
         .send()
         .context("请求服务器账户配置失败")?;
-    parse_json_response(response)
+    let config: AccountServerConfig = parse_json_response(response)?;
+    if config.schema_version != mossbridge_protocol::ACCOUNT_API_SCHEMA_VERSION {
+        bail!("不支持的服务器账户协议版本")
+    }
+    Ok(config)
 }
 
 pub fn enroll_account(
@@ -239,6 +284,11 @@ pub fn enroll_account(
         request = request.bearer_auth(access_key);
     }
     let response = request.send().context("登记服务器账户失败")?;
+    if response.status() == StatusCode::UNAUTHORIZED
+        && access_key.is_some_and(|v| v.starts_with("mbi_"))
+    {
+        bail!("邀请码无效、已过期或已使用，请向服主申请新邀请码。")
+    }
     let enrolled: EnrollAccountResponse = parse_json_response(response)?;
     validate_device_token(&enrolled.device_token)?;
     Ok(enrolled)
@@ -684,8 +734,42 @@ mod tests {
             normalize_cli_url("https://example.com/mossbridge").unwrap(),
             "https://example.com/mossbridge/"
         );
+        assert!(normalize_cli_url("http://example.com").is_err());
         assert!(normalize_cli_url("ftp://example.com").is_err());
         assert!(normalize_cli_url("http://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn game_address_only_accepts_matching_service_and_default_port() {
+        let config = |server: &str| mossbridge_protocol::AccountServerConfig {
+            schema_version: 1,
+            mode: AccountMode::Managed,
+            server: Some(server.into()),
+            enrollment_requires_key: true,
+            skin_max_bytes: 1024,
+        };
+        let (url, _) = super::resolve_with("play.example.org", |url| {
+            assert!(url.starts_with("https://"));
+            Ok(config(if url.contains(":25566/") {
+                "other.example.org"
+            } else {
+                "play.example.org:25565"
+            }))
+        })
+        .unwrap();
+        assert_eq!(url, "https://play.example.org/");
+        assert!(
+            super::resolve_with("play.example.org:35383", |_| Ok(config("play.example.org")))
+                .is_err()
+        );
+        let (url, _) = super::resolve_with("[::1]:35383", |url| {
+            if url != "http://[::1]:35384/" {
+                anyhow::bail!("not configured")
+            }
+            Ok(config("[::1]:35383"))
+        })
+        .unwrap();
+        assert_eq!(url, "http://[::1]:35384/");
     }
 
     #[test]
