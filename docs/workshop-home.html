@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>苏打的服务器</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#fff; background:#10304a; font:clamp(12px,1.27vw,18px)/1.5 system-ui,sans-serif }
+.sky,.sky * { position:absolute; pointer-events:none }
+.sky { inset:0; overflow:hidden;
+  background:linear-gradient(90deg,#031d33d9,transparent 48%,#09273d4f),
+    radial-gradient(circle at 50% 55%,#fff5bf 0 9vh,#ffd99188 9.3vh,transparent 42vh),
+    linear-gradient(#104c74,#58aab5 42%,#ffdb95 73%,#ee9770) }
+.sky::before { content:""; position:absolute; inset:0 0 55%; opacity:.54;
+  background:radial-gradient(1.1px 1.1px at 20% 27%,#fff,transparent) 0 0/73px 63px,
+    radial-gradient(1.4px 1.4px at 60% 52%,#fff,transparent) 0 0/119px 91px }
+.cloud { width:15vw; height:6vh; background:#ffefcb88;
+  clip-path:polygon(0 80%,15% 80%,15% 60%,29% 60%,29% 32%,36% 32%,36% 8%,58% 8%,58% 32%,70% 32%,70% 55%,84% 55%,84% 80%,100% 80%,100% 100%,0 100%) }
+.c1 { left:34%; top:44% } .c2 { left:54%; top:23%; opacity:.55 } .c3 { left:9%; top:11%; opacity:.22 }
+.mountains { inset:0; background:#15426266;
+  clip-path:polygon(0 32%,10% 54%,20% 42%,37% 67%,42% 55%,51% 73%,63% 42%,75% 54%,87% 30%,100% 48%,100% 100%,0 100%) }
+.near { background:#123e54bf; transform:scaleX(-1) translateY(14%) }
+.hills { inset:0; background:#082840;
+  clip-path:polygon(0 55%,9% 69%,14% 68%,27% 85%,45% 98%,54% 95%,73% 78%,80% 78%,94% 62%,100% 60%,100% 100%,0 100%) }
+.bridge { inset:87% 0 0; border-top:4px solid #061e35;
+  background:repeating-linear-gradient(90deg,#dfab58 0 4px,transparent 4px 12px) top/100% 2px no-repeat,
+    radial-gradient(ellipse 42% 90% at 50% 105%,transparent 98%,#082840 100%) 0 0/7vw 100% }
+.ship { width:min(22vw,53vh); aspect-ratio:1.65; top:39%; left:49.5%; transform:translate(-50%,-50%);
+  filter:drop-shadow(0 1.7vh 1.3vh #43283840); animation:float 6s ease-in-out infinite alternate }
+@keyframes float { to { transform:translate(-50%,-56%) } }
+@media(prefers-reduced-motion:reduce) { .ship { animation:none } }
+.balloon,.balloon::before { clip-path:polygon(0 39%,4% 39%,4% 30%,9% 30%,9% 20%,15% 20%,15% 13%,23% 13%,23% 6%,36% 6%,36% 0,67% 0,67% 6%,78% 6%,78% 12%,86% 12%,86% 20%,92% 20%,92% 30%,96% 30%,96% 40%,100% 40%,100% 62%,96% 62%,96% 73%,91% 73%,91% 80%,85% 80%,85% 88%,76% 88%,76% 94%,66% 94%,66% 100%,33% 100%,33% 94%,22% 94%,22% 88%,14% 88%,14% 79%,8% 79%,8% 70%,4% 70%,4% 61%,0 61%) }
+.balloon { inset:4% 8% 32% 0; background:#272335 }
+.balloon::before { content:""; position:absolute; inset:5% 2%;
+  background:linear-gradient(90deg,#71312ccc,transparent 25% 70%,#ffe29c66),
+    repeating-linear-gradient(90deg,transparent 0 12%,#663740 12% 13%,#ffc878 13% 14%),
+    linear-gradient(#ffcb7a 0 13%,#fff3bf 13% 23%,#ffce7e 23% 39%,#ef9a50 39% 56%,#c96738 56% 70%,#943e30 70% 83%,#562d32 83%) }
+.balloon::after { content:""; position:absolute; inset:55% 0 32%; background:#442737; border-block:0.3vh solid #ffe29b }
+.fin { right:0; top:10%; height:48%; width:22%; background:linear-gradient(#402838 0 12%,#ffc56d 12% 26%,#ac5139 26% 65%,#422b3b 65%);
+  clip-path:polygon(0 41%,55% 0,90% 0,78% 38%,100% 38%,100% 53%,74% 53%,90% 100%,48% 100%,0 65%) }
+.rig { inset:59% 28% 22% 23%; background:repeating-linear-gradient(90deg,#362836 0 4%,transparent 4% 24%) }
+.cabin { inset:75% 30% 4% 25%; background:linear-gradient(#292436 0 16%,transparent 16% 51%,#342536 51% 65%,#e59343 65% 79%,#613337 79%);
+  background-color:#96e6e0; border-inline:.4vh solid #37263a; clip-path:polygon(0 0,100% 0,100% 63%,90% 63%,90% 83%,80% 83%,80% 100%,18% 100%,18% 85%,8% 85%,8% 67%,0 67%) }
+.cabin::after { content:""; position:absolute; inset:0 0 48%; background:repeating-linear-gradient(90deg,#422837 0 5%,transparent 5% 16%) }
+.prop { left:70%; top:79%; width:9%; height:5%; background:#372539 }
+.prop::after { content:""; position:absolute; width:25%; height:500%; top:-200%; right:0; background:linear-gradient(#913e22 42%,#382634 42% 58%,#913e22 58%) }
+main { position:relative; height:100vh; display:flex; align-items:center; justify-content:space-between; padding:0 6% }
+header { text-shadow:0 2px 5px #061b33aa }
+header b { color:#ffe3a7; font:700 .88em Georgia,serif; letter-spacing:.15em }
+h1 { margin:3vh 0 0; font-size:min(4.4vw,16vh); line-height:1.2; letter-spacing:-.04em }
+p { margin:3vh 0 0; font-size:1.12em; letter-spacing:.04em }
+button { border:0; padding:0; background:none; font:inherit; color:inherit; cursor:pointer; border-radius:6px }
+button:focus-visible,summary:focus-visible { outline:2px solid #fff; outline-offset:2px }
+button:hover,summary:hover { color:#ffd995 }
+button:disabled { cursor:default }
+button[aria-busy=true] { cursor:progress }
+.actions { display:flex; align-items:center; gap:.8em; margin-top:8vh }
+.check { padding:.54em 1.35em; font-weight:750; background:#ffda8d; color:#392e19; box-shadow:0 3px #a9642c }
+.check::before { content:"✧"; margin-right:.4em }
+.check:hover { background:#ffedc2; color:#392e19 }
+.check:disabled { background:#133848; color:#ffe6a8; box-shadow:inset 0 0 0 1px #ffffff40 }
+.check:disabled::before { content:"✓" }
+[data-feedback] { font-size:.92em; max-width:23vw }
+aside { width:35%; max-height:94vh; overflow:auto; border:1px solid #ffffff42; border-radius:1em;
+  background:#082438ed; padding:clamp(7px,4.5vh,26px) 1.4em; box-shadow:0 8px 28px #091f3929 }
+.tabs { display:flex; gap:1.5em; color:#adcad5; border-bottom:1px solid #ffffff22; margin-bottom:2vh }
+.tabs button { font-weight:700; font-size:1.12em; border-radius:0; padding-bottom:2.6vh; border-bottom:2px solid transparent }
+.tabs [aria-pressed=true] { border-color:#ffd38b; color:#ffdfa4 }
+.rank-rows button { width:100%; display:grid; grid-template-columns:2.3em 1fr auto; text-align:left; align-items:center;
+  padding:0 .42em; height:clamp(25px,11vh,54px); transition:background .15s }
+.rank-rows button:hover,.rank-page nav button:hover { background:#ffffff15 }
+.rank-rows b { color:#afd0d8; font:700 .96em Consolas,monospace }
+[data-view=rank-1] .rank-rows b { color:#ffda8d }
+.rank-rows strong { color:#ffe3ae; font-weight:600; font-variant-numeric:tabular-nums }
+.rank-rows span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.rank-page nav { margin-top:1.7vh; padding-top:1.7vh; border-top:1px solid #ffffff22; display:flex; align-items:center; justify-content:space-between }
+nav span,.rank-detail span { color:#bdd2df; font-size:.92em }
+nav button { width:2em; font:1.6em/1.15 Georgia; background:#ffffff0c }
+nav button:disabled { opacity:.35 }
+.rank-detail { display:grid; text-align:center; gap:1.4vh; justify-items:center }
+.rank-detail strong { color:#ffda8d; font-size:1.2em }
+.rank-detail button { padding:.25em 1em; background:#ffffff15 }
+summary { display:flex; justify-content:space-between; cursor:pointer; font-weight:700; padding:2vh 0 }
+summary::after { content:"+"; color:#ffda8d }
+details[open] summary::after { content:"−" }
+details p { color:#d1e0eb; font-size:.95em; margin:0 0 2vh }
+details + details { border-top:1px solid #ffffff22 }
+[hidden] { display:none!important }
+@media(max-height:260px) {
+  aside { padding:3vh 1em }
+  .tabs button { padding-bottom:1.5vh }
+  .rank-detail { line-height:1.25 }
+  .actions { margin-top:5vh }
+  .ship { width:min(21vw,60vh) }
+}
+@media(max-width:740px) {
+  main { padding-inline:4% }
+  aside { width:42% }
+  .ship { left:46%; width:16vw }
+  .actions { align-items:flex-start; flex-direction:column }
+  [data-feedback] { max-width:35vw }
+}
+</style>
+<div class="sky">
+  <div class="cloud c1"></div><div class="cloud c2"></div><div class="cloud c3"></div>
+  <div class="mountains"></div><div class="mountains near"></div>
+  <div class="hills"></div><div class="bridge"></div>
+  <div class="ship">
+    <i class="fin"></i><i class="rig"></i><i class="balloon"></i>
+    <i class="cabin"></i><i class="prop"></i>
+  </div>
+</div>
+<main>
+  <header>
+    <b>✦ &nbsp; CREATE WORKSHOP</b>
+    <h1>苏打的服务器</h1>
+    <p>造一艘飞艇，去云层上看看。</p>
+    <div class="actions">
+      <button class="check" data-action="check-in">签到</button>
+      <span data-feedback="check-in" aria-live="polite"></span>
+    </div>
+  </header>
+  <aside aria-label="服务器动态">
+    <div class="tabs">
+      <button data-action="ranking" data-show="ranking" aria-pressed="true">签到排行榜</button>
+      <button data-action="news" data-show="news" aria-pressed="false">更新日志</button>
+    </div>
+    <div data-view="ranking">
+      <!-- mossbridge:ranking -->
+    </div>
+    <div data-view="news" hidden>
+      <details name="log" open>
+        <summary>航空学上线 · 1.0.1</summary>
+        <p>新增航空学 1.0.3 和物理引擎 Sable 1.0.6。更新客户端后就能建造飞艇了。</p>
+      </details>
+      <details name="log">
+        <summary>机械动力工坊开放 · 1.0.0</summary>
+        <p>加入机械动力 6.0.9，用齿轮和传动轴搭建你的第一条生产线。</p>
+      </details>
+    </div>
+  </aside>
+</main>
+</html>

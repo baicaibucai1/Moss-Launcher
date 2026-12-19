@@ -124,6 +124,12 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 
 服主可以将 [松林小报示例](docs/home.html) 复制到 `mossbridge-server serve` 的发布目录，与 `manifest.json` 同级，文件名为 `home.html`。CLI 每次请求读取该文件，修改后无需重启。这个接口公开访问，请勿写入私密信息。使用反向代理时也需转发 `/v1/home`。
 
+服主可直接使用[飞艇工坊互动首页](docs/workshop-home.html)。在“跟随服务器”模式下，点击 `<button data-action="news" data-show="news">更新日志</button>` 会显示 `data-view="news"` 面板并隐藏同级面板。只写 `data-show` 可在页面内切换，断网后仍可浏览已加载的内容。每个面板标识应在页面内唯一。
+
+按钮的 `data-action` 必须匹配 `[a-z][a-z0-9_-]{0,47}`。反向代理需转发 `POST /v1/home/click`。请求体仅含按钮标识，如 `{"action":"news"}`。默认 CLI 记录普通点击并返回 `{}`。自建服务可返回 `label`（最多 32 个字符）、`disabled`（布尔值）和 `message`（最多 160 个字符）。消息以纯文本显示在 `<span data-feedback="news"></span>`，响应上限为 2 KiB。
+
+签到按钮使用 `data-action="check-in"`。只有这个点击会附带当前服务器账户的设备凭据，由启动器管理。首次点击可绑定账户，绑定后再点一次签到。反向代理还需转发 `GET /v1/accounts/check-in` 查询今日状态。每日北京时间零点重置，重复签到只计一次。将 `<!-- mossbridge:ranking -->` 放在榜单容器内即可公开展示已签到的启用账户的游戏名、累计和连续天数。按累计天数取前 30 名，每页 3 人。空榜显示标注为示例的两页数据。
+
 两种网页均使用沙箱，支持 UTF-8 单文件 HTML（最多 1 MiB、5000 个元素）、内联 CSS、Base64 内嵌的 PNG、JPEG、WebP、GIF 图片和 `<details>` 折叠内容。脚本、表单、外部资源、页面跳转及嵌套网页均禁用。浏览器预览默认展示三张示例明信片。
 
 ## 安装版
