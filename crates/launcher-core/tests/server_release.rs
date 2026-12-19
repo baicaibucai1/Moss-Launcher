@@ -7,6 +7,7 @@ use mossbridge_protocol::v2::{PROTOCOL_VERSION, ReleaseRef};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SERVER: &str = "7ce348fb-b8b9-4253-9e37-7a54f52f9130";
@@ -18,12 +19,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("mossbridge-release-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "mossbridge-release-{}-{stamp}-{id}",
+            std::process::id()
+        ));
         fs::create_dir(&root).unwrap();
         Self {
             root,
