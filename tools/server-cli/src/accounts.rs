@@ -29,6 +29,9 @@ const REBIND_WINDOW: Duration = Duration::from_secs(15 * 60);
 const REBIND_MAX_PER_IP: u32 = 5;
 const REBIND_GLOBAL_MAX: u32 = 100;
 const MAX_TRACKED_IPS: usize = 4096;
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const BEIJING_UTC_OFFSET_SECONDS: u64 = 8 * 60 * 60;
+const MAX_CHECK_IN_RANKING: usize = 30;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +48,12 @@ struct AccountRecord {
     device_name: String,
     #[serde(default)]
     skin: Option<AccountSkin>,
+    #[serde(default)]
+    check_in_streak: u32,
+    #[serde(default)]
+    check_in_total_days: u32,
+    #[serde(default)]
+    check_in_last_day: Option<u64>,
     created_at: u64,
     updated_at: u64,
 }
@@ -102,6 +111,22 @@ impl AccountError {
     pub fn internal(error: impl Into<anyhow::Error>) -> Self {
         Self::Internal(error.into())
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckInResponse {
+    pub(crate) checked_in: bool,
+    pub(crate) streak: u32,
+    pub(crate) total_days: u32,
+    pub(crate) next_reset_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckInRankingEntry {
+    pub(crate) player_name: String,
+    pub(crate) total_days: u32,
+    pub(crate) streak: u32,
 }
 
 pub struct Accounts {
@@ -279,6 +304,9 @@ impl Accounts {
             device_proof_hash,
             device_name: device_name.to_string(),
             skin: None,
+            check_in_streak: 0,
+            check_in_total_days: 0,
+            check_in_last_day: None,
             created_at: now,
             updated_at: now,
         };
@@ -342,6 +370,98 @@ impl Accounts {
         };
         self.persist(&next).map_err(AccountError::internal)?;
 
+        Ok(response)
+    }
+
+    pub fn check_in_status(
+        &self,
+        device_token: &str,
+    ) -> std::result::Result<CheckInResponse, AccountError> {
+        let now = unix_now()?;
+        self.check_in_status_at(device_token, now)
+    }
+
+    pub fn check_in(
+        &self,
+        device_token: &str,
+    ) -> std::result::Result<CheckInResponse, AccountError> {
+        let now = unix_now()?;
+        self.check_in_at(device_token, now)
+    }
+
+    pub(crate) fn check_in_ranking(
+        &self,
+    ) -> std::result::Result<Vec<CheckInRankingEntry>, AccountError> {
+        let now = unix_now()?;
+        self.check_in_ranking_at(now)
+    }
+
+    fn check_in_ranking_at(
+        &self,
+        now: u64,
+    ) -> std::result::Result<Vec<CheckInRankingEntry>, AccountError> {
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
+        let today = beijing_day(now);
+        let mut entries = file
+            .accounts
+            .iter()
+            .filter(|account| !account.disabled && account.check_in_total_days > 0)
+            .map(|account| CheckInRankingEntry {
+                player_name: account.player_name.clone(),
+                total_days: account.check_in_total_days,
+                streak: active_check_in_streak(account, today),
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.total_days));
+        entries.truncate(MAX_CHECK_IN_RANKING);
+        Ok(entries)
+    }
+
+    fn check_in_status_at(
+        &self,
+        device_token: &str,
+        now: u64,
+    ) -> std::result::Result<CheckInResponse, AccountError> {
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
+        let index = authenticate(&file, device_token)?;
+        let today = beijing_day(now);
+        Ok(check_in_response(&file.accounts[index], today))
+    }
+
+    fn check_in_at(
+        &self,
+        device_token: &str,
+        now: u64,
+    ) -> std::result::Result<CheckInResponse, AccountError> {
+        let _guard = writer(&self.dir).map_err(AccountError::internal)?;
+        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
+        let index = authenticate(&file, device_token)?;
+        let today = beijing_day(now);
+        if file.accounts[index].check_in_last_day == Some(today)
+            || file.accounts[index]
+                .check_in_last_day
+                .is_some_and(|last_day| last_day > today)
+        {
+            return Ok(check_in_response(&file.accounts[index], today));
+        }
+
+        let consecutive = file.accounts[index]
+            .check_in_last_day
+            .is_some_and(|last_day| last_day.checked_add(1) == Some(today));
+        let streak = if consecutive {
+            file.accounts[index].check_in_streak.saturating_add(1)
+        } else {
+            1
+        };
+        let total_days = file.accounts[index].check_in_total_days.saturating_add(1);
+        let mut next = clone_file(&file);
+        let record = &mut next.accounts[index];
+        record.check_in_streak = streak;
+        record.check_in_total_days = total_days;
+        record.check_in_last_day = Some(today);
+        record.updated_at = now;
+        let response = check_in_response(record, today);
+        self.persist(&next).map_err(AccountError::internal)?;
         Ok(response)
     }
 
@@ -1010,6 +1130,34 @@ fn unix_now() -> std::result::Result<u64, AccountError> {
         })
 }
 
+fn beijing_day(unix_seconds: u64) -> u64 {
+    unix_seconds.saturating_add(BEIJING_UTC_OFFSET_SECONDS) / SECONDS_PER_DAY
+}
+
+fn next_beijing_midnight(day: u64) -> u64 {
+    day.saturating_add(1)
+        .saturating_mul(SECONDS_PER_DAY)
+        .saturating_sub(BEIJING_UTC_OFFSET_SECONDS)
+}
+
+fn check_in_response(account: &AccountRecord, today: u64) -> CheckInResponse {
+    CheckInResponse {
+        checked_in: account.check_in_last_day == Some(today),
+        streak: active_check_in_streak(account, today),
+        total_days: account.check_in_total_days,
+        next_reset_at: next_beijing_midnight(today),
+    }
+}
+
+fn active_check_in_streak(account: &AccountRecord, today: u64) -> u32 {
+    match account.check_in_last_day {
+        Some(last_day) if last_day == today || last_day.checked_add(1) == Some(today) => {
+            account.check_in_streak
+        }
+        _ => 0,
+    }
+}
+
 fn clone_file(file: &AccountsFile) -> AccountsFile {
     file.clone()
 }
@@ -1168,6 +1316,14 @@ mod tests {
             })
             .unwrap();
         (response.recovery_code, response.device_token)
+    }
+
+    fn beijing_time(day: u64, hour: u64) -> u64 {
+        day * super::SECONDS_PER_DAY - super::BEIJING_UTC_OFFSET_SECONDS + hour * 60 * 60
+    }
+
+    fn next_beijing_midnight(day: u64) -> u64 {
+        (day + 1) * super::SECONDS_PER_DAY - super::BEIJING_UTC_OFFSET_SECONDS
     }
 
     #[test]
@@ -1440,5 +1596,208 @@ mod tests {
     fn rejects_skin_headers_with_wrong_dimensions() {
         assert_eq!(validate_skin_png(&png(64, 64)).unwrap(), (64, 64));
         assert!(validate_skin_png(&png(64, 16)).is_err());
+    }
+
+    #[test]
+    fn check_in_is_idempotent_across_days_and_survives_reload() {
+        let temporary = TemporaryDirectory::new("check-in");
+        let accounts = open_accounts(&temporary, AccountMode::Mixed);
+        let (_recovery_code, token) = enroll(&accounts, "Alice");
+        let day = 30_000;
+        let first_time = beijing_time(day, 9);
+
+        let before = accounts.check_in_status_at(&token, first_time).unwrap();
+        assert!(!before.checked_in);
+        assert_eq!(before.streak, 0);
+        assert_eq!(before.total_days, 0);
+        assert_eq!(before.next_reset_at, next_beijing_midnight(day));
+
+        let first = accounts.check_in_at(&token, first_time).unwrap();
+        assert!(first.checked_in);
+        assert_eq!(first.streak, 1);
+        assert_eq!(first.total_days, 1);
+        assert_eq!(first.next_reset_at, next_beijing_midnight(day));
+
+        let path = temporary.path().join("state").join("accounts.json");
+        let persisted = fs::read_to_string(&path).unwrap();
+        let duplicate = accounts.check_in_at(&token, beijing_time(day, 23)).unwrap();
+        assert!(duplicate.checked_in);
+        assert_eq!(duplicate.streak, 1);
+        assert_eq!(duplicate.total_days, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), persisted);
+
+        let yesterday_query = accounts
+            .check_in_status_at(&token, beijing_time(day + 1, 0))
+            .unwrap();
+        assert!(!yesterday_query.checked_in);
+        assert_eq!(yesterday_query.streak, 1);
+        assert_eq!(yesterday_query.total_days, 1);
+
+        let next_day = accounts
+            .check_in_at(&token, beijing_time(day + 1, 0))
+            .unwrap();
+        assert!(next_day.checked_in);
+        assert_eq!(next_day.streak, 2);
+        assert_eq!(next_day.total_days, 2);
+        assert_eq!(next_day.next_reset_at, next_beijing_midnight(day + 1));
+
+        let missed_day_query = accounts
+            .check_in_status_at(&token, beijing_time(day + 3, 12))
+            .unwrap();
+        assert!(!missed_day_query.checked_in);
+        assert_eq!(missed_day_query.streak, 0);
+        assert_eq!(missed_day_query.total_days, 2);
+
+        let after_gap = accounts
+            .check_in_at(&token, beijing_time(day + 3, 12))
+            .unwrap();
+        assert!(after_gap.checked_in);
+        assert_eq!(after_gap.streak, 1);
+        assert_eq!(after_gap.total_days, 3);
+
+        let reloaded = Accounts::open(
+            &temporary.path().join("state"),
+            Some(&temporary.path().join("public")),
+            AccountMode::Mixed,
+            None,
+            false,
+        )
+        .unwrap();
+        let query = reloaded
+            .check_in_status_at(&token, beijing_time(day + 3, 18))
+            .unwrap();
+        assert!(query.checked_in);
+        assert_eq!(query.streak, 1);
+        assert_eq!(query.total_days, 3);
+        let repeat = reloaded
+            .check_in_at(&token, beijing_time(day + 3, 18))
+            .unwrap();
+        assert!(repeat.checked_in);
+        assert_eq!(repeat.streak, 1);
+        assert_eq!(repeat.total_days, 3);
+        let next_query = reloaded
+            .check_in_status_at(&token, beijing_time(day + 4, 0))
+            .unwrap();
+        assert!(!next_query.checked_in);
+        assert_eq!(next_query.streak, 1);
+        assert_eq!(next_query.total_days, 3);
+    }
+
+    #[test]
+    fn check_in_handles_legacy_records_and_rejects_unauthorized_accounts() {
+        let temporary = TemporaryDirectory::new("check-in-legacy");
+        let accounts = open_accounts(&temporary, AccountMode::Mixed);
+        let (_recovery_code, token) = enroll(&accounts, "Alice");
+        let account_id = accounts.me(&token).unwrap().account_id;
+        drop(accounts);
+
+        let path = temporary.path().join("state").join("accounts.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let record = value["accounts"][0].as_object_mut().unwrap();
+        record.remove("checkInStreak");
+        record.remove("checkInTotalDays");
+        record.remove("checkInLastDay");
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let reloaded = Accounts::open(
+            &temporary.path().join("state"),
+            Some(&temporary.path().join("public")),
+            AccountMode::Mixed,
+            None,
+            false,
+        )
+        .unwrap();
+        let now = beijing_time(30_000, 12);
+        let legacy = reloaded.check_in_status_at(&token, now).unwrap();
+        assert!(!legacy.checked_in);
+        assert_eq!(legacy.streak, 0);
+        assert_eq!(legacy.total_days, 0);
+
+        let unknown = "0".repeat(64);
+        assert!(matches!(
+            reloaded.check_in_status_at(&unknown, now),
+            Err(AccountError::Unauthorized)
+        ));
+        assert!(matches!(
+            reloaded.check_in_at(&unknown, now),
+            Err(AccountError::Unauthorized)
+        ));
+
+        super::manage(
+            reloaded.dir(),
+            &["account".to_string(), "disable".to_string(), account_id],
+        )
+        .unwrap();
+        assert!(matches!(
+            reloaded.check_in_status_at(&token, now),
+            Err(AccountError::Unauthorized)
+        ));
+        assert!(matches!(
+            reloaded.check_in_at(&token, now),
+            Err(AccountError::Unauthorized)
+        ));
+    }
+
+    #[test]
+    fn check_in_ranking_filters_sorts_and_caps_public_entries() {
+        let temporary = TemporaryDirectory::new("check-in-ranking");
+        let accounts = open_accounts(&temporary, AccountMode::Mixed);
+        let (_recovery_code, _token) = enroll(&accounts, "BaseUser");
+        let path = accounts.dir().join("accounts.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let base = value["accounts"][0].as_object().unwrap().clone();
+        let mut records = Vec::new();
+
+        for index in 0..36_u32 {
+            let mut record = base.clone();
+            record.insert("accountId".into(), format!("account-{index:02}").into());
+            record.insert("playerUuid".into(), format!("account-{index:02}").into());
+            record.insert("playerName".into(), format!("Player{index:02}").into());
+            record.insert(
+                "deviceTokenHash".into(),
+                format!("{:064x}", index * 2 + 1).into(),
+            );
+            record.insert(
+                "deviceProofHash".into(),
+                format!("{:064x}", index * 2 + 2).into(),
+            );
+            let (total_days, streak, last_day, disabled) = match index {
+                0 => (100, 9, Some(30_000), false),
+                1 => (999, 30, Some(30_000), true),
+                2 => (0, 0, None, false),
+                3 => (98, 8, Some(29_998), false),
+                _ => (index * 2, index % 5 + 1, Some(30_000), false),
+            };
+            record.insert("disabled".into(), disabled.into());
+            record.insert("checkInTotalDays".into(), total_days.into());
+            record.insert("checkInStreak".into(), streak.into());
+            record.insert(
+                "checkInLastDay".into(),
+                last_day.map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+            records.push(serde_json::Value::Object(record));
+        }
+        value["accounts"] = serde_json::Value::Array(records);
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let ranking = accounts
+            .check_in_ranking_at(beijing_time(30_000, 12))
+            .unwrap();
+        assert_eq!(ranking.len(), super::MAX_CHECK_IN_RANKING);
+        assert_eq!(ranking[0].player_name, "Player00");
+        assert_eq!(ranking[0].total_days, 100);
+        assert_eq!(ranking[0].streak, 9);
+        assert_eq!(ranking[1].player_name, "Player03");
+        assert_eq!(ranking[1].total_days, 98);
+        assert_eq!(ranking[1].streak, 0);
+        assert!(ranking.iter().all(|entry| entry.player_name != "Player01"));
+        assert!(ranking.iter().all(|entry| entry.player_name != "Player02"));
+        assert!(
+            ranking
+                .windows(2)
+                .all(|pair| pair[0].total_days >= pair[1].total_days)
+        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::{AccountError, Accounts, CheckInRankingEntry};
 use crate::args::ServeOptions;
 use anyhow::{Context, Result};
 use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse, ServerDescriptor};
@@ -9,10 +9,11 @@ use mossbridge_protocol::{
     validate_skin_model,
 };
 use mossbridge_server_core::discovery;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
@@ -29,6 +30,18 @@ const MAX_SKIN_BODY_BYTES: usize = MAX_SKIN_BYTES as usize;
 const MAX_TARGET_BYTES: usize = 4 * 1024;
 const SERVER_VERSION: &str = "MossbridgeUpdate/0.2";
 const PACK_CATALOG_PATH: &str = "/v1/packs";
+const HOME_CLICK_PATH: &str = "/v1/home/click";
+const RANKING_MARKER: &str = "<!-- mossbridge:ranking -->";
+const RANKING_PAGE_SIZE: usize = 3;
+const MAX_RANKING_ENTRIES: usize = 30;
+const SAMPLE_RANKING: [(&str, u32, u32); 6] = [
+    ("示例玩家·松果", 28, 12),
+    ("示例玩家·青苔", 21, 7),
+    ("示例玩家·麋鹿", 16, 6),
+    ("示例玩家·云杉", 12, 5),
+    ("示例玩家·溪石", 8, 4),
+    ("示例玩家·星火", 5, 2),
+];
 const MAX_CONNECTIONS: usize = 64;
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -205,6 +218,19 @@ struct HttpRequest {
     query: Option<String>,
     header: String,
     body: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeClickRequest {
+    action: String,
+}
+
+#[derive(Serialize)]
+struct HomeClickCheckInResponse {
+    message: String,
+    label: &'static str,
+    disabled: bool,
 }
 
 impl HttpRequest {
@@ -440,7 +466,46 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         if !request.is_read() {
             return send_method_not_allowed(stream, include_body);
         }
-        return send_home(stream, &state.root, include_body);
+        return send_home(stream, &state.root, &state.accounts, include_body);
+    }
+
+    if path == HOME_CLICK_PATH {
+        if method != "POST" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(click) = parse_json::<HomeClickRequest>(&request.body) else {
+            return send_error(stream, 400, "invalid JSON body", include_body);
+        };
+        if !is_safe_action(&click.action) {
+            return send_error(stream, 400, "invalid action", include_body);
+        }
+        if click.action == "check-in" {
+            let Some(token) = bearer_token(&request.header) else {
+                return send_unauthorized(stream, include_body);
+            };
+            return match state.accounts.check_in(token) {
+                Ok(status) => {
+                    let response = HomeClickCheckInResponse {
+                        message: format!(
+                            "连续 {} 天 · 累计 {} 天",
+                            status.streak, status.total_days
+                        ),
+                        label: "今日已签",
+                        disabled: true,
+                    };
+                    send_json(stream, 200, &response, "no-store", include_body)
+                }
+                Err(error) => send_account_error(stream, error, include_body),
+            };
+        }
+        eprintln!("home click action: {}", click.action);
+        return send_json(
+            stream,
+            200,
+            &serde_json::json!({}),
+            "no-store",
+            include_body,
+        );
     }
 
     if path == "/healthz" {
@@ -469,6 +534,28 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
             "no-store",
             include_body,
         );
+    }
+
+    if path == "/v1/accounts/check-in" {
+        if !request.is_read() && method != "POST" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(token) = bearer_token(&request.header) else {
+            return send_unauthorized(stream, include_body);
+        };
+        if method == "POST" {
+            if !request.body.is_empty() {
+                return send_error(stream, 400, "request body not allowed", include_body);
+            }
+            return match state.accounts.check_in(token) {
+                Ok(status) => send_json(stream, 200, &status, "no-store", include_body),
+                Err(error) => send_account_error(stream, error, include_body),
+            };
+        }
+        return match state.accounts.check_in_status(token) {
+            Ok(status) => send_json(stream, 200, &status, "no-store", include_body),
+            Err(error) => send_account_error(stream, error, include_body),
+        };
     }
 
     if path == "/v1/accounts/enroll" {
@@ -703,6 +790,18 @@ fn send_account_error(
 
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
+}
+
+fn is_safe_action(action: &str) -> bool {
+    let mut bytes = action.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    action.len() <= 48
+        && first.is_ascii_lowercase()
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
 }
 
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {
@@ -981,7 +1080,146 @@ fn send_json<T: Serialize>(
     )
 }
 
-fn send_home(stream: &mut TcpStream, root: &Path, include_body: bool) -> Result<()> {
+struct RankingItem {
+    player_name: String,
+    total_days: u32,
+    streak: u32,
+}
+
+fn render_ranking_html(entries: &[CheckInRankingEntry]) -> String {
+    let (items, is_sample) = if entries.is_empty() {
+        (
+            SAMPLE_RANKING
+                .iter()
+                .map(|(player_name, total_days, streak)| RankingItem {
+                    player_name: (*player_name).to_string(),
+                    total_days: *total_days,
+                    streak: *streak,
+                })
+                .collect::<Vec<_>>(),
+            true,
+        )
+    } else {
+        (
+            entries
+                .iter()
+                .take(MAX_RANKING_ENTRIES)
+                .map(|entry| RankingItem {
+                    player_name: entry.player_name.clone(),
+                    total_days: entry.total_days,
+                    streak: entry.streak,
+                })
+                .collect::<Vec<_>>(),
+            false,
+        )
+    };
+    let page_count = items.len().div_ceil(RANKING_PAGE_SIZE);
+    let label = if is_sample { "示例" } else { "榜单" };
+    let mut html = String::new();
+
+    for (page_index, rows) in items.chunks(RANKING_PAGE_SIZE).enumerate() {
+        let page = page_index + 1;
+        write!(
+            &mut html,
+            "<section data-view=\"rank-{page}\" class=\"rank-page\"{}>",
+            if page == 1 { "" } else { " hidden" }
+        )
+        .expect("write ranking page");
+        html.push_str("<div class=\"rank-rows\">");
+        for (row_index, item) in rows.iter().enumerate() {
+            let rank = page_index * RANKING_PAGE_SIZE + row_index + 1;
+            let player_name = escape_html(&item.player_name);
+            write!(
+                &mut html,
+                "<button data-show=\"player-{rank}\" data-action=\"player-{rank}\"><b>{rank:02}</b><span>{player_name}</span><strong>{} 天</strong></button>",
+                item.total_days
+            )
+            .expect("write ranking row");
+        }
+        html.push_str("</div>");
+        let previous = if page == 1 { page_count } else { page - 1 };
+        let next = if page == page_count { 1 } else { page + 1 };
+        let disabled = if page_count == 1 { " disabled" } else { "" };
+        write!(
+            &mut html,
+            "<nav><button data-show=\"rank-{previous}\" data-action=\"rank-{previous}\" aria-label=\"上一页\"{disabled}>‹</button><span>{label} · {page} / {page_count}</span><button data-show=\"rank-{next}\" data-action=\"rank-{next}\" aria-label=\"下一页\"{disabled}>›</button></nav></section>"
+        )
+        .expect("write ranking navigation");
+    }
+
+    for (index, item) in items.iter().enumerate() {
+        let rank = index + 1;
+        let page = index / RANKING_PAGE_SIZE + 1;
+        let player_name = escape_html(&item.player_name);
+        let sample_note = if is_sample {
+            "<span>示例数据 · 非真实排名</span>"
+        } else {
+            ""
+        };
+        write!(
+            &mut html,
+            "<section data-view=\"player-{rank}\" class=\"rank-detail\" hidden><strong>{player_name}</strong><span>第 {rank} 名 · 累计 {} 天</span><span>连续签到 {} 天</span>{sample_note}<button data-show=\"rank-{page}\" data-action=\"rank-{page}\">返回榜单</button></section>",
+            item.total_days, item.streak
+        )
+        .expect("write ranking detail");
+    }
+
+    html
+}
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn render_home_html(template: &str, ranking_html: &str) -> Option<Vec<u8>> {
+    if !template.contains(RANKING_MARKER) {
+        return (template.len() <= mossbridge_protocol::MAX_HOME_BYTES)
+            .then(|| template.as_bytes().to_vec());
+    }
+
+    let mut output = String::new();
+    let mut remaining = template;
+    loop {
+        let Some(index) = remaining.find(RANKING_MARKER) else {
+            let total = output.len().checked_add(remaining.len())?;
+            if total > mossbridge_protocol::MAX_HOME_BYTES {
+                return None;
+            }
+            output.push_str(remaining);
+            break;
+        };
+        let prefix = &remaining[..index];
+        let total = output
+            .len()
+            .checked_add(prefix.len())?
+            .checked_add(ranking_html.len())?;
+        if total > mossbridge_protocol::MAX_HOME_BYTES {
+            return None;
+        }
+        output.push_str(prefix);
+        output.push_str(ranking_html);
+        remaining = &remaining[index + RANKING_MARKER.len()..];
+    }
+    Some(output.into_bytes())
+}
+
+fn send_home(
+    stream: &mut TcpStream,
+    root: &Path,
+    accounts: &Accounts,
+    include_body: bool,
+) -> Result<()> {
     let path = root.join("home.html");
     if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
         return send_error(stream, 404, "not found", include_body);
@@ -993,9 +1231,32 @@ fn send_home(stream: &mut TcpStream, root: &Path, include_body: bool) -> Result<
     if bytes.len() > mossbridge_protocol::MAX_HOME_BYTES {
         return send_error(stream, 413, "homepage too large", include_body);
     }
-    if !std::str::from_utf8(&bytes).is_ok_and(|text| !text.trim().is_empty()) {
+    let Ok(text) = String::from_utf8(bytes) else {
+        return send_error(stream, 415, "expected UTF-8 HTML", include_body);
+    };
+    if text.trim().is_empty() {
         return send_error(stream, 415, "expected UTF-8 HTML", include_body);
     }
+    let bytes = if text.contains(RANKING_MARKER) {
+        let entries = match accounts.check_in_ranking() {
+            Ok(entries) => entries,
+            Err(error) => {
+                if let AccountError::Internal(error) = error {
+                    eprintln!("ranking account store error: {error:#}");
+                } else {
+                    eprintln!("ranking account store error");
+                }
+                return send_error(stream, 500, "internal server error", include_body);
+            }
+        };
+        let ranking_html = render_ranking_html(&entries);
+        let Some(bytes) = render_home_html(&text, &ranking_html) else {
+            return send_error(stream, 413, "homepage too large", include_body);
+        };
+        bytes
+    } else {
+        text.into_bytes()
+    };
     send_response_extra(
         stream,
         200,
@@ -1183,6 +1444,7 @@ fn hex_digit(value: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{ServeState, load_discovery, load_state, percent_decode, serve_listener};
+    use crate::accounts::CheckInRankingEntry;
     use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse, parse_descriptor};
     use mossbridge_protocol::{AccountMode, AccountServerConfig, EnrollAccountResponse};
     use serde_json::json;
@@ -1769,6 +2031,435 @@ mod tests {
         assert_eq!(deleted_skin.status, 404);
 
         stop_server(stop, handle);
+    }
+
+    #[test]
+    fn serves_check_in_status_and_idempotent_post() {
+        let temporary = TemporaryDirectory::new("check-in");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state_dir = temporary.path().join("state");
+        let state = load_state(
+            root.to_path_buf(),
+            None,
+            Some("0123456789abcdef".to_string()),
+            Some("play.example.com:25565".to_string()),
+            &state_dir,
+            AccountMode::Mixed,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        let unauthenticated = request(address, "/v1/accounts/check-in");
+        assert_eq!(unauthenticated.status, 401);
+        assert_eq!(unauthenticated.header("www-authenticate"), Some("Bearer"));
+        let invalid_post = request_empty(address, "POST", "/v1/accounts/check-in", &"0".repeat(64));
+        assert_eq!(invalid_post.status, 401);
+
+        let enrolled = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "0123456789abcdef",
+            &json!({"playerName": "Alice", "deviceName": "Laptop"}).to_string(),
+        );
+        assert_eq!(enrolled.status, 200);
+        let enrolled: EnrollAccountResponse = serde_json::from_slice(&enrolled.body).unwrap();
+        let account_id = enrolled.account.account_id.clone();
+        let token = enrolled.device_token.as_str();
+
+        let before = request_with_auth(address, "/v1/accounts/check-in", token);
+        assert_eq!(before.status, 200);
+        let before: serde_json::Value = serde_json::from_slice(&before.body).unwrap();
+        assert_eq!(before["checkedIn"], false);
+        assert_eq!(before["streak"], 0);
+        assert_eq!(before["totalDays"], 0);
+        let before_reset = before["nextResetAt"].as_u64().unwrap();
+        assert!(before_reset > 0);
+        assert_eq!(before_reset % (24 * 60 * 60), 16 * 60 * 60);
+
+        let signed = request_empty(address, "POST", "/v1/accounts/check-in", token);
+        assert_eq!(signed.status, 200);
+        let signed_value: serde_json::Value = serde_json::from_slice(&signed.body).unwrap();
+        assert_eq!(signed_value["checkedIn"], true);
+        assert_eq!(signed_value["streak"], 1);
+        assert_eq!(signed_value["totalDays"], 1);
+        assert_eq!(
+            signed_value["nextResetAt"].as_u64().unwrap() % (24 * 60 * 60),
+            16 * 60 * 60
+        );
+
+        let duplicate = request_empty(address, "POST", "/v1/accounts/check-in", token);
+        assert_eq!(duplicate.status, 200);
+        let duplicate: serde_json::Value = serde_json::from_slice(&duplicate.body).unwrap();
+        assert_eq!(duplicate["checkedIn"], true);
+        assert_eq!(duplicate["streak"], 1);
+        assert_eq!(duplicate["totalDays"], 1);
+
+        let after = request_with_auth(address, "/v1/accounts/check-in", token);
+        assert_eq!(after.status, 200);
+        let after: serde_json::Value = serde_json::from_slice(&after.body).unwrap();
+        assert_eq!(after["checkedIn"], true);
+        assert_eq!(after["streak"], 1);
+        assert_eq!(after["totalDays"], 1);
+
+        let nonempty = request_json(
+            address,
+            "POST",
+            "/v1/accounts/check-in",
+            token,
+            &json!({}).to_string(),
+        );
+        assert_eq!(nonempty.status, 400);
+
+        crate::accounts::manage(
+            &state_dir,
+            &["account".to_string(), "disable".to_string(), account_id],
+        )
+        .unwrap();
+        let disabled_status = request_with_auth(address, "/v1/accounts/check-in", token);
+        assert_eq!(disabled_status.status, 401);
+        let disabled_post = request_empty(address, "POST", "/v1/accounts/check-in", token);
+        assert_eq!(disabled_post.status, 401);
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn home_click_enforces_strict_schema_and_checks_in_for_real() {
+        let temporary = TemporaryDirectory::new("home-click");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state_dir = temporary.path().join("state");
+        let state = load_state(
+            root,
+            None,
+            Some("0123456789abcdef".to_string()),
+            Some("play.example.com:25565".to_string()),
+            &state_dir,
+            AccountMode::Mixed,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        assert_eq!(request(address, "/v1/home/click").status, 405);
+        let invalid_bodies = vec![
+            String::new(),
+            "{".to_string(),
+            "[]".to_string(),
+            "{}".to_string(),
+            r#"{"action":null}"#.to_string(),
+            r#"{"action":""}"#.to_string(),
+            r#"{"action":"Refresh"}"#.to_string(),
+            r#"{"action":"1refresh"}"#.to_string(),
+            r#"{"action":"refresh.extra"}"#.to_string(),
+            r#"{"action":"refresh","extra":true}"#.to_string(),
+            r#"{"action":"refresh","action":"check-in"}"#.to_string(),
+            format!(r#"{{"action":"{}"}}"#, "a".repeat(49)),
+        ];
+        for body in invalid_bodies {
+            let response = request_json(address, "POST", "/v1/home/click", "", &body);
+            assert_eq!(response.status, 400, "body should be rejected: {body}");
+        }
+
+        let longest_valid = format!(r#"{{"action":"{}"}}"#, "a".repeat(48));
+        let generic = request_json(address, "POST", "/v1/home/click", "", &longest_valid);
+        assert_eq!(generic.status, 200);
+        assert_eq!(generic.body, b"{}");
+
+        let no_auth = request_json(
+            address,
+            "POST",
+            "/v1/home/click",
+            "",
+            r#"{"action":"check-in"}"#,
+        );
+        assert_eq!(no_auth.status, 401);
+        assert_eq!(no_auth.header("www-authenticate"), Some("Bearer"));
+        let bad_token = request_json(
+            address,
+            "POST",
+            "/v1/home/click",
+            &"0".repeat(64),
+            r#"{"action":"check-in"}"#,
+        );
+        assert_eq!(bad_token.status, 401);
+
+        let enrolled = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "0123456789abcdef",
+            &json!({"playerName": "Alice", "deviceName": "Laptop"}).to_string(),
+        );
+        assert_eq!(enrolled.status, 200);
+        let enrolled: EnrollAccountResponse = serde_json::from_slice(&enrolled.body).unwrap();
+        let token = enrolled.device_token.as_str();
+        let account_id = enrolled.account.account_id.clone();
+
+        let signed = request_json(
+            address,
+            "POST",
+            "/v1/home/click",
+            token,
+            r#"{"action":"check-in"}"#,
+        );
+        assert_eq!(signed.status, 200);
+        assert_eq!(
+            signed.body,
+            "{\"message\":\"连续 1 天 · 累计 1 天\",\"label\":\"今日已签\",\"disabled\":true}"
+                .as_bytes()
+        );
+
+        let duplicate = request_json(
+            address,
+            "POST",
+            "/v1/home/click",
+            token,
+            r#"{"action":"check-in"}"#,
+        );
+        assert_eq!(duplicate.status, 200);
+        assert_eq!(duplicate.body, signed.body);
+
+        let generic_authenticated = request_json(
+            address,
+            "POST",
+            "/v1/home/click",
+            token,
+            r#"{"action":"refresh"}"#,
+        );
+        assert_eq!(generic_authenticated.status, 200);
+        assert_eq!(generic_authenticated.body, b"{}");
+
+        let status = request_with_auth(address, "/v1/accounts/check-in", token);
+        assert_eq!(status.status, 200);
+        let status: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(status["checkedIn"], true);
+        assert_eq!(status["streak"], 1);
+        assert_eq!(status["totalDays"], 1);
+
+        crate::accounts::manage(
+            &state_dir,
+            &["account".to_string(), "disable".to_string(), account_id],
+        )
+        .unwrap();
+        let disabled = request_json(
+            address,
+            "POST",
+            "/v1/home/click",
+            token,
+            r#"{"action":"check-in"}"#,
+        );
+        assert_eq!(disabled.status, 401);
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn homepage_ranking_falls_back_to_six_labelled_examples_and_is_bounded() {
+        let temporary = TemporaryDirectory::new("ranking-examples");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let home = root.join("home.html");
+        fs::write(&home, "<main>before<!-- mossbridge:ranking -->after</main>").unwrap();
+        let state = load_state(
+            root,
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        let response = request(address, "/v1/home");
+        assert_eq!(response.status, 200);
+        let html = String::from_utf8(response.body.clone()).unwrap();
+        assert!(html.starts_with("<main>before<section data-view=\"rank-1\" class=\"rank-page\">"));
+        assert!(html.ends_with("</main>"));
+        assert!(!html.contains(super::RANKING_MARKER));
+        assert_eq!(html.matches("class=\"rank-page\"").count(), 2);
+        assert_eq!(html.matches("class=\"rank-detail\"").count(), 6);
+        assert!(html.contains("<section data-view=\"rank-2\" class=\"rank-page\" hidden>"));
+        assert!(html.contains(
+            "<button data-show=\"player-1\" data-action=\"player-1\"><b>01</b><span>示例玩家·松果</span><strong>28 天</strong></button>"
+        ));
+        assert!(html.contains(
+            "<button data-show=\"player-4\" data-action=\"player-4\"><b>04</b><span>示例玩家·云杉</span><strong>12 天</strong></button>"
+        ));
+        assert!(html.contains(
+            "<nav><button data-show=\"rank-2\" data-action=\"rank-2\" aria-label=\"上一页\">‹</button><span>示例 · 1 / 2</span><button data-show=\"rank-2\" data-action=\"rank-2\" aria-label=\"下一页\">›</button></nav>"
+        ));
+        assert!(html.contains(
+            "<nav><button data-show=\"rank-1\" data-action=\"rank-1\" aria-label=\"上一页\">‹</button><span>示例 · 2 / 2</span><button data-show=\"rank-1\" data-action=\"rank-1\" aria-label=\"下一页\">›</button></nav>"
+        ));
+        assert!(html.contains(
+            "<section data-view=\"player-1\" class=\"rank-detail\" hidden><strong>示例玩家·松果</strong><span>第 1 名 · 累计 28 天</span><span>连续签到 12 天</span><span>示例数据 · 非真实排名</span><button data-show=\"rank-1\" data-action=\"rank-1\">返回榜单</button></section>"
+        ));
+
+        let head = request_empty(address, "HEAD", "/v1/home", "");
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+        assert_eq!(
+            head.header("content-length"),
+            Some(response.body.len().to_string().as_str())
+        );
+
+        let oversized_template = format!(
+            "{}{}",
+            super::RANKING_MARKER,
+            "x".repeat(mossbridge_protocol::MAX_HOME_BYTES - super::RANKING_MARKER.len())
+        );
+        fs::write(&home, oversized_template).unwrap();
+        assert_eq!(request(address, "/v1/home").status, 413);
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn homepage_ranking_shows_only_enabled_checked_in_players() {
+        let temporary = TemporaryDirectory::new("ranking-real");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state_dir = temporary.path().join("state");
+        let state = load_state(
+            root.clone(),
+            None,
+            Some("0123456789abcdef".to_string()),
+            Some("play.example.com:25565".to_string()),
+            &state_dir,
+            AccountMode::Mixed,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        let enrolled = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "0123456789abcdef",
+            &json!({"playerName": "BaseUser", "deviceName": "HiddenMachine"}).to_string(),
+        );
+        assert_eq!(enrolled.status, 200);
+        let accounts_path = state_dir.join("accounts.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&accounts_path).unwrap()).unwrap();
+        let base = value["accounts"][0].as_object().unwrap().clone();
+        let today = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 8 * 60 * 60)
+            / (24 * 60 * 60);
+        let specs = [
+            ("TopAce", 50_u32, 12_u32, Some(today), false),
+            ("Runner", 40, 8, Some(today), false),
+            ("Third", 30, 4, Some(today), false),
+            ("Fourth", 20, 3, Some(today), false),
+            ("Fifth", 15, 2, Some(today), false),
+            ("Sixth", 10, 1, Some(today), false),
+            ("Seventh", 5, 9, Some(today - 2), false),
+            ("DisabledAce", 999, 99, Some(today), true),
+            ("NoCheckin", 0, 0, None, false),
+        ];
+        let mut records = Vec::new();
+        for (index, (name, total_days, streak, last_day, disabled)) in specs.into_iter().enumerate()
+        {
+            let mut record = base.clone();
+            record.insert("accountId".into(), format!("acct-{index:02}").into());
+            record.insert("playerUuid".into(), format!("acct-{index:02}").into());
+            record.insert("playerName".into(), name.into());
+            record.insert("deviceName".into(), "PrivateDevice".into());
+            record.insert("disabled".into(), disabled.into());
+            record.insert(
+                "deviceTokenHash".into(),
+                format!("{:064x}", index * 2 + 1).into(),
+            );
+            record.insert(
+                "deviceProofHash".into(),
+                format!("{:064x}", index * 2 + 2).into(),
+            );
+            record.insert("checkInTotalDays".into(), total_days.into());
+            record.insert("checkInStreak".into(), streak.into());
+            record.insert(
+                "checkInLastDay".into(),
+                last_day.map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+            records.push(serde_json::Value::Object(record));
+        }
+        value["accounts"] = serde_json::Value::Array(records);
+        fs::write(&accounts_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        fs::write(
+            root.join("home.html"),
+            "<header>outer</header><!-- mossbridge:ranking --><footer>end</footer>",
+        )
+        .unwrap();
+
+        let response = request(address, "/v1/home");
+        assert_eq!(response.status, 200);
+        let html = String::from_utf8(response.body).unwrap();
+        assert!(!html.contains("示例"));
+        assert!(!html.contains(super::RANKING_MARKER));
+        assert_eq!(html.matches("class=\"rank-page\"").count(), 3);
+        assert_eq!(html.matches("class=\"rank-detail\"").count(), 7);
+        assert!(html.contains(
+            "<section data-view=\"rank-2\" class=\"rank-page\" hidden><div class=\"rank-rows\"><button data-show=\"player-4\""
+        ));
+        assert!(html.contains(
+            "<section data-view=\"rank-3\" class=\"rank-page\" hidden><div class=\"rank-rows\"><button data-show=\"player-7\""
+        ));
+        assert!(html.contains(
+            "<nav><button data-show=\"rank-3\" data-action=\"rank-3\" aria-label=\"上一页\">‹</button><span>榜单 · 1 / 3</span><button data-show=\"rank-2\" data-action=\"rank-2\" aria-label=\"下一页\">›</button></nav>"
+        ));
+        assert!(html.contains(
+            "<nav><button data-show=\"rank-1\" data-action=\"rank-1\" aria-label=\"上一页\">‹</button><span>榜单 · 2 / 3</span><button data-show=\"rank-3\" data-action=\"rank-3\" aria-label=\"下一页\">›</button></nav>"
+        ));
+        assert!(html.contains(
+            "<nav><button data-show=\"rank-2\" data-action=\"rank-2\" aria-label=\"上一页\">‹</button><span>榜单 · 3 / 3</span><button data-show=\"rank-1\" data-action=\"rank-1\" aria-label=\"下一页\">›</button></nav>"
+        ));
+
+        let mut offset = 0;
+        for name in [
+            "TopAce", "Runner", "Third", "Fourth", "Fifth", "Sixth", "Seventh",
+        ] {
+            let relative = html[offset..]
+                .find(name)
+                .unwrap_or_else(|| panic!("missing ranked player {name}"));
+            offset += relative + name.len();
+        }
+        assert!(!html.contains("DisabledAce"));
+        assert!(!html.contains("NoCheckin"));
+        assert!(!html.contains("acct-00"));
+        assert!(!html.contains("PrivateDevice"));
+        assert!(!html.contains("$argon2id$"));
+        assert!(!html.contains(&format!("{:064x}", 1)));
+        assert!(html.contains(
+            "<section data-view=\"player-7\" class=\"rank-detail\" hidden><strong>Seventh</strong><span>第 7 名 · 累计 5 天</span><span>连续签到 0 天</span><button data-show=\"rank-3\" data-action=\"rank-3\">返回榜单</button></section>"
+        ));
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn ranking_html_escapes_text_and_disables_single_page_arrows() {
+        let html = super::render_ranking_html(&[CheckInRankingEntry {
+            player_name: "<script>&\"'</script>".to_string(),
+            total_days: 12,
+            streak: 3,
+        }]);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("<span>&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;</span>"));
+        assert!(html.contains(
+            "<button data-show=\"rank-1\" data-action=\"rank-1\" aria-label=\"上一页\" disabled>‹</button><span>榜单 · 1 / 1</span><button data-show=\"rank-1\" data-action=\"rank-1\" aria-label=\"下一页\" disabled>›</button>"
+        ));
+        assert!(html.contains(
+            "<section data-view=\"player-1\" class=\"rank-detail\" hidden><strong>&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;</strong><span>第 1 名 · 累计 12 天</span><span>连续签到 3 天</span><button data-show=\"rank-1\" data-action=\"rank-1\">返回榜单</button></section>"
+        ));
     }
 
     #[test]
