@@ -1,0 +1,4 @@
+# Iroh also builds a cdylib for WASM. On MinGW auto-exporting its Rust
+# dependencies exceeds the PE export limit. Keep only explicit DLL exports.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--exclude-all-symbols"]

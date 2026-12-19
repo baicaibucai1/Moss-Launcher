@@ -1,0 +1,198 @@
+mod lan;
+mod native;
+#[cfg(test)]
+mod smoke;
+mod terracotta;
+
+use crate::AppState;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, Ordering},
+};
+use tauri::State;
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Engine {
+    Terracotta,
+    Iroh,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub(crate) enum Request {
+    Host { engine: Engine, port: Option<u16> },
+    Join { invite: String },
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RoomView {
+    id: u32,
+    engine: Engine,
+    host: bool,
+    phase: &'static str,
+    message: String,
+    invite: Option<String>,
+    address: Option<String>,
+    members: Vec<String>,
+    host_name: Option<String>,
+    route: Option<&'static str>,
+    rtt_ms: Option<u64>,
+}
+
+type Updates = watch::Sender<RoomView>;
+
+impl RoomView {
+    fn connecting(engine: Engine, host: bool) -> Self {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            engine,
+            host,
+            phase: "connecting",
+            message: "正在准备联机…".into(),
+            invite: None,
+            address: None,
+            members: Vec::new(),
+            host_name: None,
+            route: None,
+            rtt_ms: None,
+        }
+    }
+}
+
+fn progress(updates: &Updates, message: &str) {
+    updates.send_modify(|view| view.message = message.into());
+}
+
+struct Session {
+    view: watch::Receiver<RoomView>,
+    cancel: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+pub(crate) struct Friends {
+    active: Mutex<Option<Session>>,
+    terracotta: Arc<tokio::sync::Mutex<Option<terracotta::Service>>>,
+}
+
+impl Friends {
+    fn snapshot(&self) -> Option<RoomView> {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.as_ref().map(|session| session.view.borrow().clone())
+    }
+
+    pub(crate) fn game_address(&self, id: u32) -> Result<String, String> {
+        self.snapshot()
+            .filter(|view| view.id == id && view.phase == "ready" && !view.host)
+            .and_then(|view| view.address)
+            .ok_or_else(|| "联机已结束，请重新加入房间".into())
+    }
+
+    fn start(&self, request: Request, player: String, cache: PathBuf) -> Result<RoomView, String> {
+        let player = player.trim().to_owned();
+        if player.is_empty() || player.len() > 64 || player.chars().any(char::is_control) {
+            return Err("请先选择有效的玩家昵称".into());
+        }
+        let (engine, invite, port) = match request {
+            Request::Host { engine, port } => (engine, None, port),
+            Request::Join { invite } => {
+                let invite = invite.trim();
+                let engine = if invite.starts_with(native::PREFIX) {
+                    native::validate(invite)?;
+                    Engine::Iroh
+                } else if terracotta::is_invite(invite) {
+                    Engine::Terracotta
+                } else {
+                    return Err("请粘贴完整的陶瓦房间码或 Moss 邀请码".into());
+                };
+                (engine, Some(invite.to_owned()), None)
+            }
+        };
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.is_some() {
+            return Err("请先退出当前联机".into());
+        }
+        let view = RoomView::connecting(engine, invite.is_none());
+        let (updates, receiver) = watch::channel(view.clone());
+        let (cancel, stopped) = oneshot::channel();
+        let worker = Arc::clone(&self.terracotta);
+        let task = tokio::spawn(async move {
+            let result = match engine {
+                Engine::Terracotta => {
+                    terracotta::run(
+                        &updates,
+                        &player,
+                        invite.as_deref(),
+                        cache,
+                        &worker,
+                        stopped,
+                    )
+                    .await
+                }
+                Engine::Iroh => {
+                    native::run(&updates, &player, invite.as_deref(), port, stopped).await
+                }
+            };
+            updates.send_modify(|view| {
+                view.phase = "ended";
+                view.message = result.err().unwrap_or_else(|| "联机已结束".into());
+                view.invite = None;
+                view.address = None;
+                view.members.clear();
+                view.host_name = None;
+                view.route = None;
+                view.rtt_ms = None;
+            });
+        });
+        *active = Some(Session {
+            view: receiver,
+            cancel,
+            task,
+        });
+        Ok(view)
+    }
+
+    pub(crate) async fn stop(&self, id: Option<u32>) {
+        let session = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.take_if(|session| id.is_none_or(|id| session.view.borrow().id == id))
+        };
+        if let Some(session) = session {
+            let _ = session.cancel.send(());
+            let _ = session.task.await;
+        }
+        if id.is_none() {
+            self.terracotta.lock().await.take();
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn start_friend_room(
+    state: State<'_, AppState>,
+    request: Request,
+    player: String,
+) -> Result<RoomView, String> {
+    let root = state.install_root.parent().ok_or("无法定位联机组件目录")?;
+    state.friends.start(request, player, root.join("friends"))
+}
+
+#[tauri::command]
+pub(crate) fn friend_room(state: State<'_, AppState>) -> Option<RoomView> {
+    state.friends.snapshot()
+}
+
+#[tauri::command]
+pub(crate) async fn leave_friend_room(state: State<'_, AppState>, id: u32) -> Result<(), String> {
+    state.friends.stop(Some(id)).await;
+    Ok(())
+}

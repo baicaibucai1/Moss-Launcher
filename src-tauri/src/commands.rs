@@ -78,6 +78,8 @@ pub struct LaunchRequest {
     username: String,
     memory_mb: u32,
     server: Option<String>,
+    #[serde(default)]
+    friend_room_id: Option<u32>,
     width: u32,
     height: u32,
     #[serde(default)]
@@ -1294,12 +1296,22 @@ pub async fn launch_game(
     let launch_state = state.clone();
     let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<(u32, u64)> {
         let instance = launch_state.active_instance()?;
-        let launch_account = crate::server_accounts::resolve_launch_account(
-            &launch_state,
-            &instance.server,
-            instance.account.as_deref(),
-        )
-        .map_err(|error| anyhow::anyhow!("读取当前实例服务器账户失败: {error:#}"))?;
+        let launch_account = if let Some(id) = request.friend_room_id {
+            // A room uses the player's ordinary game identity. Server-account
+            // proofs are scoped to the instance's configured private server.
+            launch_state
+                .friends
+                .game_address(id)
+                .map_err(anyhow::Error::msg)?;
+            None
+        } else {
+            crate::server_accounts::resolve_launch_account(
+                &launch_state,
+                &instance.server,
+                instance.account.as_deref(),
+            )
+            .map_err(|error| anyhow::anyhow!("读取当前实例服务器账户失败: {error:#}"))?
+        };
         let java = resolve_instance_java(&launch_state, &instance)?;
         log::info!("launch requested with {}", java.path.display());
         log::info!(
@@ -1396,6 +1408,16 @@ pub async fn launch_game(
         )?;
         emit_stage(&app_for_task, "preparing", "正在生成启动参数", "info");
 
+        let server = match request.friend_room_id {
+            Some(id) => Some(
+                launch_state
+                    .friends
+                    .game_address(id)
+                    .map_err(anyhow::Error::msg)?,
+            ),
+            None if auto_join => request.server,
+            None => None,
+        };
         let config = LaunchConfig {
             java: java_path,
             username,
@@ -1404,7 +1426,7 @@ pub async fn launch_game(
             width: request.width,
             height: request.height,
             game_dir: instance_root,
-            server: if auto_join { request.server } else { None },
+            server,
             auth,
             environment,
             extra_jvm_args: instance.jvm_args.clone(),
@@ -1821,6 +1843,7 @@ mod tests {
             username: username.to_string(),
             memory_mb: 2048,
             server: Some("  ".to_string()),
+            friend_room_id: None,
             width: 1280,
             height: 720,
             language: None,

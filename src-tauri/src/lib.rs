@@ -1,6 +1,7 @@
 mod commands;
 mod content;
 mod crash;
+mod friends;
 mod instances;
 mod library;
 mod local_skins;
@@ -40,6 +41,7 @@ pub struct AppState {
     instances: Arc<RwLock<instances::InstanceManager>>,
     pub(crate) server_accounts: Arc<RwLock<launcher_core::ServerAccountStore>>,
     pub(crate) tasks: launcher_core::TaskRegistry,
+    friends: Arc<friends::Friends>,
     launch: Arc<Mutex<Option<ActiveLaunch>>>,
     pending_crash: Arc<Mutex<Option<commands::ExitedPayload>>>,
     launch_store_path: Option<PathBuf>,
@@ -76,6 +78,7 @@ impl AppState {
             instances: Arc::new(RwLock::new(manager)),
             server_accounts: Arc::new(RwLock::new(server_accounts)),
             tasks: launcher_core::TaskRegistry::default(),
+            friends: Arc::default(),
             launch: Arc::new(Mutex::new(None)),
             pending_crash: Arc::default(),
             launch_store_path,
@@ -626,6 +629,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            friends::start_friend_room,
+            friends::friend_room,
+            friends::leave_friend_room,
             commands::get_launcher_status,
             commands::get_system_memory,
             commands::get_java_match,
@@ -717,8 +723,14 @@ pub fn run() {
             commands::prepare_game,
             commands::launch_game
         ])
-        .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let state = app.state::<AppState>();
+                tauri::async_runtime::block_on(state.friends.stop(None));
+            }
+        });
 }
 
 fn request_exit(app: &tauri::AppHandle) {
