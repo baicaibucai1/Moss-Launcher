@@ -16,13 +16,14 @@ const methods = [
   { id: "microsoft", title: "正版账户", hint: "使用微软账户登录 Minecraft", icon: KeyIcon },
 ] as const;
 
-export function AddAccountDialog({ controller, book, onClose, onSelect }: {
+export function AddAccountDialog({ controller, book, onClose, onSelect, forCheckIn = false }: {
+  forCheckIn?: boolean;
   controller: LauncherController;
   book: AccountBook;
   onClose: () => void;
   onSelect: (id: string | null) => void;
 }) {
-  const [method, setMethod] = useState<AccountKind>();
+  const [method, setMethod] = useState<AccountKind | undefined>(forCheckIn ? "server" : undefined);
   const [name, setName] = useState("");
   const [url, setUrl] = useState(controller.activeServerAddress);
   const [invite, setInvite] = useState("");
@@ -107,7 +108,8 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
 
   return (
     <Modal open onClose={onClose} closeDisabled={busy || !!issued} size="small"
-      title={issued ? "保存换绑码" : title ?? "添加账户"}>
+      title={issued ? "保存换绑码" : forCheckIn ? "绑定服务器账户" : title ?? "添加账户"}
+      description={forCheckIn && !issued ? "签到记录保存在服务器。绑定完成后，回到首页点击签到。" : undefined}>
       {!method ? (
         <div className="login-methods">
           {methods.map(({ id, icon: Icon, title, hint }) => (
@@ -184,7 +186,7 @@ export function AddAccountDialog({ controller, book, onClose, onSelect }: {
           )}
           {(error || book.storageError) && <Notice tone="danger">{error || book.storageError}</Notice>}
           <div className="account-form-actions">
-            <button type="button" className="button" disabled={busy} onClick={back}>返回</button>
+            <button type="button" className="button" disabled={busy} onClick={forCheckIn ? onClose : back}>{forCheckIn ? "取消" : "返回"}</button>
             {method === "thirdParty" ? (
               <button type="button" className="button button-primary" onClick={() => setMethod("offline")}>添加离线账户</button>
             ) : (

@@ -104,7 +104,7 @@ export default function App() {
 
           <div className="page-transition" key={page}>
             {page === "overview" ? (
-              <OverviewPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
+              <OverviewPage book={accountBook} controller={controller} onNavigate={handleNavigate} />
             ) : null}
             {page === "account" ? (
               <AccountPage controller={controller} book={accountBook} />

@@ -328,6 +328,89 @@ pub fn fetch_current_account(cli_url: &str, device_token: &str) -> Result<Server
     parse_json_response(response)
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckInStatus {
+    pub checked_in: bool,
+    pub streak: u32,
+    pub total_days: u32,
+    pub next_reset_at: u64,
+}
+
+pub fn server_check_in(cli_url: &str, device_token: &str, submit: bool) -> Result<CheckInStatus> {
+    validate_device_token(device_token)?;
+    let url = endpoint(&normalized_url(cli_url)?, "v1/accounts/check-in")?;
+    let client = http::client_with_timeout_and_redirects(REQUEST_TIMEOUT, Policy::none())?;
+    let request = if submit {
+        client.post(url).header(reqwest::header::CONTENT_LENGTH, 0)
+    } else {
+        client.get(url)
+    };
+    let response = request
+        .bearer_auth(device_token)
+        .send()
+        .context("签到服务连接失败")?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!("请重新绑定服务器账户"),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => bail!("此服务器暂不支持签到"),
+        status if !status.is_success() => bail!("签到服务暂不可用（HTTP {}）", status.as_u16()),
+        _ => {}
+    }
+    let status: CheckInStatus = parse_json_response(response)?;
+    if status.streak > status.total_days
+        || (status.checked_in && status.streak == 0)
+        || (submit && !status.checked_in)
+        || status.next_reset_at == 0
+    {
+        bail!("服务器返回的签到状态无效");
+    }
+    Ok(status)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HomeFeedback {
+    pub label: Option<String>,
+    pub message: Option<String>,
+    pub disabled: Option<bool>,
+}
+
+pub fn home_click(cli_url: &str, action: &str, token: Option<&str>) -> Result<HomeFeedback> {
+    if !(1..=48).contains(&action.len())
+        || !action.as_bytes()[0].is_ascii_lowercase()
+        || !action
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    {
+        bail!("无效的首页按钮标识");
+    }
+    let url = endpoint(&normalized_url(cli_url)?, "v1/home/click")?;
+    let client = http::client_with_timeout_and_redirects(Duration::from_secs(5), Policy::none())?;
+    let mut request = client.post(url).json(&serde_json::json!({"action":action}));
+    if action == "check-in" {
+        let token = token.context("请先绑定当前服务器账户")?;
+        validate_device_token(token)?;
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().context("首页互动请求失败")?;
+    match response.status() {
+        StatusCode::OK => {}
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => bail!("请重新绑定服务器账户"),
+        _ => bail!("服务器暂时无法处理这次点击"),
+    }
+    let reply: HomeFeedback =
+        serde_json::from_slice(&read_limited(response, 2048)?).context("无效的首页反馈")?;
+    if reply.label.as_ref().is_some_and(|s| s.chars().count() > 32)
+        || reply
+            .message
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > 160)
+    {
+        bail!("首页反馈过长");
+    }
+    Ok(reply)
+}
+
 pub fn rename_account(
     cli_url: &str,
     device_token: &str,
@@ -694,6 +777,110 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn check_in_reads_without_posting_and_validates_confirmation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (method, checked) in [("GET", false), ("POST", true), ("POST", false)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                assert!(first.starts_with(&format!("{method} /v1/accounts/check-in ")));
+                let headers: Vec<_> = reader
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|s| !s.is_empty())
+                    .collect();
+                assert!(headers.iter().any(|s| {
+                    s.eq_ignore_ascii_case(&format!("authorization: Bearer {}", "a".repeat(64)))
+                }));
+                if method == "POST" {
+                    assert!(
+                        headers
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case("content-length: 0"))
+                    );
+                }
+                let body = serde_json::json!({"checkedIn":checked,"streak":1,"totalDays":2,"nextResetAt":1800000000}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let token = "a".repeat(64);
+        assert!(
+            !super::server_check_in(&url, &token, false)
+                .unwrap()
+                .checked_in
+        );
+        assert!(
+            super::server_check_in(&url, &token, true)
+                .unwrap()
+                .checked_in
+        );
+        assert!(super::server_check_in(&url, &token, true).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn home_click_sends_only_the_action_and_scopes_auth_to_check_in() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for action in ["rank-2", "check-in"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                assert!(first.starts_with("POST /v1/home/click "));
+                let headers: Vec<_> = reader
+                    .by_ref()
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                assert_eq!(
+                    headers
+                        .iter()
+                        .any(|h| h.starts_with("authorization: bearer ")),
+                    action == "check-in"
+                );
+                let len: usize = headers
+                    .iter()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"action":action})
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        let token = "a".repeat(64);
+        for action in ["rank-2", "check-in"] {
+            super::home_click(&url, action, Some(&token)).unwrap();
+        }
+        server.join().unwrap();
+    }
 
     fn temporary_path(label: &str) -> PathBuf {
         let unique = SystemTime::now()

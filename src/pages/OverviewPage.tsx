@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import type { LauncherController } from "../hooks/useLauncherState";
+import type { AccountBook } from "../hooks/useAccounts";
+import { AddAccountDialog } from "../components/AddAccountDialog";
 import type { PageId } from "../types";
 import { formatMemoryMb, LOADER_LABELS } from "../lib/format";
 import { resolveMemoryMb } from "../lib/settings";
@@ -23,8 +25,8 @@ const previewStats = [
   { onlinePlayers: 12, maxPlayers: 24, latencyMs: 26, playerNames: [] },
 ];
 
-export function OverviewPage({ controller, onNavigate, accountId }: {
-  accountId?: string;
+export function OverviewPage({ controller, onNavigate, book }: {
+  book: AccountBook;
   controller: LauncherController;
   onNavigate: (page: PageId) => void;
 }) {
@@ -35,7 +37,8 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
     handleLaunch, handleSync, handleSwitchInstance, refreshServerStatus,
     refreshServerSync, updateSettings,
   } = controller;
-  const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "downloads" | "cover" | null>(null);
+  const accountId = book.current?.id;
+  const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "downloads" | "cover" | "bind" | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [homeRefresh, setHomeRefresh] = useState(0);
@@ -144,6 +147,9 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
     <div className="page-overview">
       <WorldPostcard instances={instances} index={index} locked={locked}
         address={serverAddressPending ? "" : activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null} refresh={homeRefresh}
+        serverAccountId={serverAccount?.server?.toLowerCase() === activeServerAddress.toLowerCase()
+          ? serverAccount.account.accountId : null}
+        onBind={() => setDialog("bind")} onSigned={() => setHomeRefresh(value => value + 1)}
         accountId={accountId} onSwitch={switchTo}>
         <button className="world-version" type="button" title="查看运行环境" onClick={() => setDialog("details")}>
           <PackageIcon /><span>Minecraft {minecraft ?? "—"}</span><span>{loaderLabel}</span>
@@ -213,6 +219,10 @@ export function OverviewPage({ controller, onNavigate, accountId }: {
         </button>
       </footer>
 
+      {dialog === "bind" && (
+        <AddAccountDialog forCheckIn controller={controller} book={book}
+          onSelect={() => setHomeRefresh(value => value + 1)} onClose={() => setDialog(null)} />
+      )}
       {dialog === "manage" && activeInstance && (
         <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance} onClose={() => setDialog(null)} />
       )}

@@ -367,13 +367,115 @@ fn public_cli_url(
             .server_accounts
             .read()
             .map_err(|_| "服务器账户状态锁已损坏".to_string())?;
-        store
-            .account_for_server(&instance.server)
+        instance
+            .account
+            .as_deref()
+            .and_then(|value| normalize_cli_url(value).ok())
+            .and_then(|url| store.find(&url))
+            .filter(|record| {
+                record
+                    .server
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&instance.server))
+            })
+            .or_else(|| store.account_for_server(&instance.server))
             .map(|record| record.cli_url.clone())
     };
     Ok(bound.or_else(|| {
         launcher_core::server_sync::account_origin_for_manifest(address, manifest_url?)
     }))
+}
+
+fn home_account_url(
+    state: &AppState,
+    instance_id: &str,
+    account_id: &str,
+    address: &str,
+) -> anyhow::Result<String> {
+    let instance = state.active_instance()?;
+    if instance.id != instance_id
+        || address.is_empty()
+        || !instance.server.eq_ignore_ascii_case(address)
+    {
+        anyhow::bail!("实例或服务器已切换，请刷新首页");
+    }
+    // Resolve the credential destination from trusted local records only.
+    let url = {
+        let accounts = state
+            .server_accounts
+            .read()
+            .map_err(|_| anyhow::anyhow!("无法读取服务器账户"))?;
+        let account = instance
+            .account
+            .as_deref()
+            .and_then(|value| normalize_cli_url(value).ok())
+            .and_then(|url| accounts.find(&url))
+            .or_else(|| accounts.account_for_server(&instance.server))
+            .filter(|a| {
+                a.server
+                    .as_deref()
+                    .is_some_and(|server| server.eq_ignore_ascii_case(&instance.server))
+            })
+            .filter(|a| a.identity.account_id == account_id)
+            .ok_or_else(|| anyhow::anyhow!("请先绑定当前服务器账户"))?;
+        account.cli_url.clone()
+    };
+    Ok(url)
+}
+
+#[tauri::command]
+pub async fn server_check_in(
+    state: State<'_, AppState>,
+    instance_id: String,
+    account_id: String,
+    address: String,
+) -> Result<launcher_core::server_account::CheckInStatus, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
+        let url = home_account_url(&state, &instance_id, &account_id, &address)?;
+        launcher_core::server_account::server_check_in(&url, &require_token(&url)?, false)
+    })
+    .await
+    .map_err(|_| "签到任务未完成".to_string())?
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn server_home_click(
+    state: State<'_, AppState>,
+    instance_id: String,
+    address: String,
+    manifest_url: Option<String>,
+    account_id: Option<String>,
+    action: String,
+) -> Result<launcher_core::server_account::HomeFeedback, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<_> {
+        if state.active_instance()?.id != instance_id {
+            anyhow::bail!("实例已切换，请刷新首页");
+        }
+        let url = public_cli_url(&state, &address, manifest_url.as_deref())
+            .map_err(anyhow::Error::msg)?
+            .ok_or_else(|| anyhow::anyhow!("首页来源不可用"))?;
+        let token = if action == "check-in" {
+            let bound = home_account_url(
+                &state,
+                &instance_id,
+                account_id.as_deref().unwrap_or_default(),
+                &address,
+            )?;
+            if url != bound {
+                anyhow::bail!("当前首页与绑定账户来源不一致");
+            }
+            Some(require_token(&bound)?)
+        } else {
+            None
+        };
+        launcher_core::server_account::home_click(&url, &action, token.as_deref())
+    })
+    .await
+    .map_err(|_| "首页互动任务未完成".to_string())?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]

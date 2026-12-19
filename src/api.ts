@@ -2571,6 +2571,28 @@ export function getServerHomepage(address: string, manifestUrl: string | null) {
   return invoke<string | null>("get_server_homepage", { address, manifestUrl });
 }
 
+export interface CheckInStatus {
+  checkedIn: boolean;
+  streak: number;
+  totalDays: number;
+  nextResetAt: number;
+}
+
+export function serverCheckIn(instanceId: string, accountId: string, address: string) {
+  return invoke<CheckInStatus>("server_check_in", { instanceId, accountId, address });
+}
+
+export interface HomeFeedback {
+  label?: string | null;
+  message?: string | null;
+  disabled?: boolean | null;
+}
+
+export function serverHomeClick(instanceId: string, address: string, manifestUrl: string | null,
+  accountId: string | null, action: string) {
+  return invoke<HomeFeedback>("server_home_click", { instanceId, address, manifestUrl, accountId, action });
+}
+
 export function getOnlinePlayerSkin(address: string, manifestUrl: string | null, playerName: string) {
   return invoke<number[] | null>("get_online_player_skin", { address, manifestUrl, playerName });
 }

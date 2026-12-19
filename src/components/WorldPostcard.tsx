@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { GameInstance } from "../api";
+import { serverCheckIn, serverHomeClick, type GameInstance, type HomeFeedback } from "../api";
 import { useCardImage, usePostcard } from "../lib/postcards";
 import { readPlayRecord } from "../lib/playerProfile";
 import { ChevronRightIcon, ClockIcon, TrophyIcon } from "./Icons";
@@ -42,7 +42,11 @@ function WorldStats({ accountId, instanceId, imported }: { accountId?: string; i
   );
 }
 
-export function WorldPostcard({ instances, index, locked, accountId, onSwitch, address, manifestUrl, refresh, children }: {
+export function WorldPostcard({ instances, index, locked, accountId, onSwitch, address, manifestUrl,
+  refresh, children, serverAccountId, onBind, onSigned }: {
+  serverAccountId: string | null;
+  onBind: () => void;
+  onSigned: () => void;
   children: ReactNode;
   address: string;
   manifestUrl: string | null;
@@ -67,7 +71,11 @@ export function WorldPostcard({ instances, index, locked, accountId, onSwitch, a
     <section className={`world-stage${hasChoices ? " has-choices" : ""}`} aria-label="实例首页">
       <div className="world-visual">
         {page && current ? (
-          <HomeFrame key={current.id} page={page} title={`${current.name} · ${card.mode === "custom" ? "自定义网页" : "服务器首页"}`} />
+          card.mode === "server" ? (
+            <ServerHome key={JSON.stringify([current.id, address, manifestUrl, serverAccountId])}
+              instance={current} address={address} manifestUrl={manifestUrl} page={page}
+              account={serverAccountId} refresh={refresh} onBind={onBind} onSigned={onSigned} />
+          ) : <HomeFrame page={page} title={`${current.name} · 自定义网页`} />
         ) : current && (
           <div className="world-image" key={current.id}>
             <img src={cover} alt={current.name + "封面"} style={{ objectPosition: focus }} draggable={false}
@@ -96,4 +104,64 @@ export function WorldPostcard({ instances, index, locked, accountId, onSwitch, a
       </div>
     </section>
   );
+}
+
+function ServerHome({ instance, address, manifestUrl, page, account, refresh, onBind, onSigned }: {
+  instance: GameInstance;
+  address: string;
+  manifestUrl: string | null;
+  page: string;
+  account: string | null;
+  refresh: number;
+  onBind: () => void;
+  onSigned: () => void;
+}) {
+  const [status, setStatus] = useState<HomeFeedback>();
+  const hasCheckIn = page.includes('data-action="check-in"');
+  useEffect(() => {
+    if (!account || !hasCheckIn) return;
+    let active = true;
+    let timer: number;
+    async function read(id: string) {
+      try {
+        const result = await serverCheckIn(instance.id, id, address);
+        if (!active) return;
+        setStatus({
+          label: result.checkedIn ? "今日已签" : undefined,
+          disabled: result.checkedIn,
+          message: result.totalDays ? `连续 ${result.streak} 天 · 累计 ${result.totalDays} 天` : "",
+        });
+        const delay = Math.min(86_401_000, Math.max(1000, result.nextResetAt * 1000 - Date.now() + 1000));
+        timer = window.setTimeout(() => void read(id), delay);
+      } catch {
+        if (active) timer = window.setTimeout(() => void read(id), 60_000);
+      }
+    }
+    void read(account);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [account, address, instance.id, hasCheckIn, refresh]);
+
+  async function sendAction(action: string): Promise<HomeFeedback> {
+    const checkIn = action === "check-in";
+    if (checkIn && !account) {
+      onBind();
+      return {};
+    }
+    try {
+      const result = await serverHomeClick(instance.id, address, manifestUrl, checkIn ? account : null, action);
+      if (checkIn) {
+        setStatus(result);
+        onSigned();
+      }
+      return result;
+    } catch (error) {
+      if (checkIn && /重新绑定|重新换绑|请先绑定/.test(String(error))) {
+        onBind();
+        return {};
+      }
+      throw error;
+    }
+  }
+
+  return <HomeFrame page={page} title={`${instance.name} · 服务器首页`} onAction={sendAction} status={status} />;
 }
