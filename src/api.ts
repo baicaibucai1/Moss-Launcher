@@ -1051,6 +1051,7 @@ export interface LaunchRequest {
   username: string;
   memoryMb: number;
   server: string | null;
+  friendRoomId?: number;
   width: number;
   height: number;
   language: string;
@@ -2634,6 +2635,38 @@ export async function applyServerSync(
   }
 
   return invoke<ServerSyncApplied>("apply_server_sync", { address });
+}
+
+export type FriendEngine = "terracotta" | "iroh";
+
+export type FriendRequest =
+  | { action: "host"; engine: FriendEngine; port?: number }
+  | { action: "join"; invite: string };
+
+export interface FriendRoom {
+  id: number;
+  engine: FriendEngine;
+  host: boolean;
+  phase: "connecting" | "ready" | "ended";
+  message: string;
+  invite: string | null;
+  address: string | null;
+  members: string[];
+  hostName: string | null;
+  route: "direct" | "relay" | null;
+  rttMs: number | null;
+}
+
+export function startFriendRoom(request: FriendRequest, player: string) {
+  return invoke<FriendRoom>("start_friend_room", { request, player });
+}
+
+export function getFriendRoom() {
+  return invoke<FriendRoom | null>("friend_room");
+}
+
+export function leaveFriendRoom(id: number) {
+  return invoke<void>("leave_friend_room", { id });
 }
 
 export async function launchGame(

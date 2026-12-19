@@ -12,6 +12,7 @@ import { InstancesPage } from "./pages/InstancesPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AccountPage } from "./pages/AccountPage";
+import { FriendsPage } from "./pages/FriendsPage";
 import type { PageId } from "./types";
 import { BOOT_MIN_DURATION_MS } from "./launcher-config";
 
@@ -109,6 +110,7 @@ export default function App() {
             {page === "account" ? (
               <AccountPage controller={controller} book={accountBook} />
             ) : null}
+            {page === "friends" && <FriendsPage controller={controller} onNavigate={handleNavigate} />}
             {page === "instances" ? (
               <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
             ) : null}

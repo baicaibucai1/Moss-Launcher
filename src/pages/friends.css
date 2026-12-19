@@ -1,0 +1,58 @@
+.friends h2 { font-size: 19px; font-weight: 600; }
+.friends p, .friends small, .friend-info {
+  color: var(--muted);
+  font-size: var(--font-sm);
+  line-height: 1.65;
+}
+.friends .friend-error { color: var(--danger); }
+.friend-instance, .friend-room-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.friend-instance { min-width: 0; max-width: 44vw; padding-block: 6px; }
+.friend-instance span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.friend-instance:hover span { color: var(--orange); }
+.friend-forms, .friend-room {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  padding-block: clamp(4px, 2vh, 24px);
+  gap: 5%;
+}
+.friend-forms form, .friend-room-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  align-items: flex-start;
+  min-width: 0;
+}
+.friend-forms form + form, .friend-room aside {
+  border-left: 1px solid var(--border);
+  padding-left: 10%;
+}
+.friend-forms .field, .friend-copy.field { width: 100%; }
+.friend-engines { display: grid; gap: 12px; border: 0; padding: 0; margin: 2px 0; }
+.friend-engines label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.friend-engines input { accent-color: var(--orange); margin: 4px 0 0; width: 15px; height: 15px; }
+.friend-engines span { font-size: 15px; font-weight: 600; }
+.friend-engines small { display: block; font-weight: 400; margin-top: 2px; }
+.friends .friend-port, .friend-copy.field { flex-direction: row; align-items: center; gap: 10px; }
+.friend-port span, .friend-copy button { flex: none; }
+.friends .friend-port input { max-width: 185px; }
+.friend-copy input { min-width: 0; font-family: Consolas, monospace; }
+.friend-online { color: var(--success); }
+.friend-members { list-style: none; margin: 16px 0; padding: 0; }
+.friend-members li { padding-block: 6px; overflow-wrap: anywhere; }
+.friend-members small { margin-left: 10px; }
+.friend-info {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  font-size: var(--font-xs);
+}
+@media (max-width: 720px) {
+  .friend-forms, .friend-room { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .friend-forms form + form, .friend-room aside { border-left: 0; padding-left: 0; }
+}

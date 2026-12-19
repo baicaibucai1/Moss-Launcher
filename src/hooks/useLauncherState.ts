@@ -298,7 +298,7 @@ export interface LauncherController {
   refreshServerStatus: (addressOverride?: string) => Promise<void>;
   refreshServerSync: (addressOverride?: string) => Promise<void>;
   handleSync: () => Promise<void>;
-  handleLaunch: () => Promise<void>;
+  handleLaunch: (friendRoomId?: number) => Promise<void>;
   handleInstallJava: (major?: number) => Promise<boolean>;
   handleMicrosoftSignIn: () => Promise<void>;
   handleMicrosoftSignOut: () => Promise<void>;
@@ -1716,23 +1716,25 @@ export function useLauncherState(): LauncherController {
   );
 
   // --- launch / sync / java / account --------------------------------------
-  const handleLaunch = useCallback(async () => {
+  const handleLaunch = useCallback(async (friendRoomId?: number) => {
     if (
       !activeInstance ||
       !tauriRuntime ||
       busy ||
       instanceBusy ||
       phase !== "idle" ||
-      serverAddressPending ||
-      serverSync.phase === "probing" ||
-      serverSync.phase === "update" ||
-      serverSync.phase === "error"
+      (friendRoomId === undefined && (
+        serverAddressPending ||
+        serverSync.phase === "probing" ||
+        serverSync.phase === "update" ||
+        serverSync.phase === "error"
+      ))
     ) {
       return;
     }
 
     const username = (
-      serverAccount?.account.playerName ??
+      (friendRoomId === undefined ? serverAccount?.account.playerName : undefined) ??
       accountProfile?.name ??
       settings.username
     ).trim();
@@ -1759,7 +1761,8 @@ export function useLauncherState(): LauncherController {
           systemMemory?.totalMb,
           systemMemory?.availableMb,
         ),
-        server: activeServerAddress || null,
+        server: friendRoomId === undefined ? activeServerAddress || null : null,
+        friendRoomId,
         width: launchPreferences.width,
         height: launchPreferences.height,
         language: launchPreferences.language,

@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { LauncherController } from "../hooks/useLauncherState";
 import type { PageId } from "../types";
 import { Brand } from "./Brand";
-import { DownloadIcon, GearIcon, HomeIcon, LayersIcon } from "./Icons";
+import { DownloadIcon, GearIcon, HomeIcon, LayersIcon, PlayersIcon } from "./Icons";
 import type { AccountBook } from "../hooks/useAccounts";
 import { SkinFace } from "./SkinPreview";
 import { UserIcon } from "./Icons";
@@ -11,6 +11,7 @@ import { WindowControls } from "./WindowControls";
 
 const navigation = [
   { id: "instances", label: "实例列表", icon: LayersIcon },
+  { id: "friends", label: "好友联机", icon: PlayersIcon },
   { id: "activity", label: "下载与任务", icon: DownloadIcon },
   { id: "settings", label: "设置", icon: GearIcon },
 ] as const;
@@ -51,7 +52,7 @@ export function LauncherHeader({ controller, accountBook, page, onNavigate }: {
             <button className="nav-item" key={id} type="button" aria-label={label} title={label}
               aria-current={page === id ? "page" : undefined} onClick={() => onNavigate(id)}>
               <Icon />
-              {id === "instances" && <span className="nav-label">{label}</span>}
+              {(id === "instances" || id === "friends") && <span className="nav-label">{label}</span>}
               {id === "activity" && activeTaskCount > 0 && <span className="nav-count">{activeTaskCount}</span>}
               {id === "settings" && updateInfo && <span className="nav-dot" title="有可用更新" />}
             </button>
