@@ -177,7 +177,7 @@ fn loader_dependency(loader: &LoaderRef) -> Option<(&'static str, &str)> {
     Some((key, loader.version.as_str()))
 }
 
-fn pack_file_name(name: &str, version: &str) -> String {
+pub(crate) fn pack_file_name(name: &str, version: &str) -> String {
     let mut stem = String::new();
     for character in format!("mossbridge-{name}-{version}").chars() {
         if character.is_alphanumeric() || matches!(character, '-' | '_' | '.') {

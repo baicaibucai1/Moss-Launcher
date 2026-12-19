@@ -59,7 +59,7 @@ mossbridge-server invite revoke <邀请ID> --dir ./realm
 
 上述命令也支持用 `--accounts-dir` 代替 `--dir` 直指旧部署的账户目录。停用会拒绝后续账户认证和重新绑定，已进入游戏的玩家不会被踢出。Minecraft 侧强制准入仍需登录桥。
 
-邀请码适用于已设置 `MOSSBRIDGE_ACCESS_KEY` 的服务。在服务进程的环境里设置密钥后重启服务，managed 模式强制要求该配置。未设置密钥时，原有开放注册逻辑仍生效。通过 HTTPS 将邀请码作为 `POST /v1/accounts/enroll` 的 Bearer 值提交，注册成功后仅消费一次。它不会授予整合包目录权限。邀请码只在创建时显示，期限为 1 到 8760 小时，默认 24 小时。撤销已兑换的邀请不会停用账户，请直接使用 account disable。这里提供的是 V1 注册邀请，不代表已实现 V2 会员认证。
+邀请码适用于已设置 `MOSSBRIDGE_ACCESS_KEY` 的服务。在服务进程的环境里设置密钥后重启服务，managed 模式强制要求该配置。未设置密钥时，原有开放注册逻辑仍生效。通过 HTTPS 将邀请码作为 `POST /v1/accounts/enroll` 的 Bearer 值提交，注册成功后仅消费一次。邀请码本身无法读取整合包。兑换成功后，启动器使用该账户的设备令牌读取目录和下载文件。停用账户或换绑后，旧设备令牌失效。邀请码只在创建时显示，期限为 1 到 8760 小时，默认 24 小时。撤销已兑换的邀请不会停用账户，请直接使用 account disable。这里提供的是 V1 注册邀请，不代表已实现 V2 会员认证。
 
 ## 构建
 
@@ -191,7 +191,7 @@ target\release\mossbridge-server.exe serve --root D:\MossbridgeUpdate --packs-di
 
 也可以显式传入 `--access-key`，但只建议在临时联调时使用。服务启动日志只显示鉴权是否启用，不会打印密钥。
 
-访问密钥必须是 8–512 位可见 ASCII 字符。配置后，整合包目录和账户登记接口都要求同一个 Bearer 密钥；账户配置、换绑、设备令牌接口和登录校验不受此密钥限制。服务本身只提供 HTTP，公网部署必须在前面配置 HTTPS 反向代理，否则 Bearer 密钥和设备令牌会以明文经过网络。
+访问密钥必须是 8–512 位可见 ASCII 字符。配置后，账户登记接受一次性邀请码或服主密钥，整合包接口接受有效设备令牌或服主密钥。账户配置、换绑、设备令牌接口和登录校验不受此密钥限制。服务本身只提供 HTTP，公网部署必须在前面配置 HTTPS 反向代理，否则 Bearer 密钥和设备令牌会以明文经过网络。
 
 接口：
 
@@ -202,12 +202,14 @@ target\release\mossbridge-server.exe serve --root D:\MossbridgeUpdate --packs-di
 配置了访问密钥后，这两个接口必须携带：
 
 ```text
-Authorization: Bearer <访问密钥>
+Authorization: Bearer <设备令牌或服主访问密钥>
 ```
 
 `healthz`、`manifest.json` 和 `files/` 仍然公开，以兼容现有客户端同步协议。整合包目录只接受与目录接口同 scheme、host 和 port 的下载地址，避免 Bearer 密钥被转发到第三方站点。
 
-目录在服务启动时扫描一次，只读取 `--packs-dir` 顶层的普通 `.mrpack` 文件；符号链接、子目录和非 `.mrpack` 文件会被忽略。新增或替换整合包后需要重启服务才能刷新目录。目录为空时接口仍返回有效空列表。
+项目模式（`serve --dir`）只提供发布清单中 `name` 和 `packVersion` 对应的一个整合包。请用相同名称和版本执行 `pack`，将自动生成的文件放到项目的 `packs/` 下并保留文件名。服务还会核对包内的 `modrinth.index.json`。缺包或版本不符时目录为空，历史包仍保存在服务器上，玩家无法通过旧下载地址获取。发布新包后重启 CLI 服务以刷新目录。
+
+独立目录模式（`serve --root ... --packs-dir ...`）仍支持手动提供多个整合包。目录在服务启动时扫描一次，只读取 `--packs-dir` 顶层的普通 `.mrpack` 文件；符号链接、子目录和非 `.mrpack` 文件会被忽略。新增或替换整合包后需要重启服务才能刷新目录。目录为空时接口仍返回有效空列表。
 
 目录条目包含 `id`、`name`、`fileName`、`size`、`sha256` 和 `downloadUrl`。`id` 由文件名稳定生成，整合包内容更新不会改变 `id`；客户端下载后会校验目录给出的 SHA-256。
 
@@ -253,7 +255,7 @@ MossbridgeAccounts/
 接口：
 
 - `GET /v1/accounts/config`：公开账户配置。
-- `POST /v1/accounts/enroll`：登记账户；配置访问密钥时必须携带 `Authorization: Bearer <key>`。
+- `POST /v1/accounts/enroll`：登记账户；配置访问密钥时使用 `Authorization: Bearer <一次性邀请码或服主访问密钥>`。
 - `POST /v1/accounts/rebind`：使用 6 位换绑码换绑设备，公开但严格限速；成功后会立即替换旧设备令牌。
 - `GET /v1/accounts/me`：使用设备令牌读取当前账户。
 - `PATCH /v1/accounts/me`：使用设备令牌改名，请求体为 `{"playerName":"NewName"}`。

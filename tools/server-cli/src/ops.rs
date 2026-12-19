@@ -284,7 +284,10 @@ pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
                     server_id: Some(p.server_id),
                     bind: p.bind.to_string(),
                     port: p.port,
-                    packs_dir: Some(packs_dir),
+                    packs: Some(args::PackSource {
+                        directory: packs_dir,
+                        release: Some((manifest.name, manifest.pack_version)),
+                    }),
                     access_key: key,
                     accounts_dir,
                     account_mode: p.account_mode,

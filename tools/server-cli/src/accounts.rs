@@ -1339,6 +1339,16 @@ mod tests {
         };
         let created = admin(&["invite", "create"]);
         let code = created["code"].as_str().unwrap();
+        enroll(&accounts, "Taken");
+        let duplicate = EnrollAccountRequest {
+            player_name: "taken".into(),
+            device_name: "Test".into(),
+        };
+        assert!(matches!(
+            accounts.enroll_with_invite(&duplicate, Some(code)),
+            Err(super::AccountError::Conflict(_))
+        ));
+        // A rejected name must leave the same invitation available for retry.
         let req = EnrollAccountRequest {
             player_name: "Tester".into(),
             device_name: "Test".into(),

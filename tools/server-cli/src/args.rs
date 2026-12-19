@@ -33,12 +33,19 @@ pub struct PackOptions {
 }
 
 #[derive(Clone, Debug)]
+pub struct PackSource {
+    pub directory: PathBuf,
+    /// Project servers advertise a single release. Explicit --packs-dir is a standalone catalog.
+    pub release: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ServeOptions {
     pub root: PathBuf,
     pub server_id: Option<String>,
     pub bind: String,
     pub port: u16,
-    pub packs_dir: Option<PathBuf>,
+    pub packs: Option<PackSource>,
     pub access_key: Option<String>,
     pub accounts_dir: PathBuf,
     pub account_mode: AccountMode,
@@ -295,7 +302,10 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         server_id,
         bind,
         port,
-        packs_dir,
+        packs: packs_dir.map(|directory| PackSource {
+            directory,
+            release: None,
+        }),
         access_key,
         accounts_dir,
         account_mode,

@@ -1,5 +1,5 @@
 use crate::accounts::{AccountError, Accounts, CheckInRankingEntry};
-use crate::args::ServeOptions;
+use crate::args::{PackSource, ServeOptions};
 use anyhow::{Context, Result};
 use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse, ServerDescriptor};
 use mossbridge_protocol::{
@@ -73,7 +73,7 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
     let address = listener.local_addr().context("read server address")?;
     let state = load_state(
         root,
-        options.packs_dir.as_deref(),
+        options.packs.as_ref(),
         options.access_key.clone(),
         manifest.server.clone(),
         &options.accounts_dir,
@@ -127,7 +127,7 @@ fn load_discovery(
 
 fn load_state(
     root: PathBuf,
-    packs_dir: Option<&Path>,
+    source: Option<&PackSource>,
     access_key: Option<String>,
     server: Option<String>,
     accounts_dir: &Path,
@@ -136,8 +136,9 @@ fn load_state(
 ) -> Result<ServeState> {
     let root = fs::canonicalize(&root)
         .with_context(|| format!("resolve publish directory {}", root.display()))?;
-    let packs_dir = packs_dir
-        .map(|directory| {
+    let packs_dir = source
+        .map(|source| {
+            let directory = &source.directory;
             fs::canonicalize(directory)
                 .with_context(|| format!("resolve pack directory {}", directory.display()))
         })
@@ -149,7 +150,8 @@ fn load_state(
             "pack directory must be outside the publish directory to keep authenticated packs private"
         );
     }
-    let (catalog, pack_paths) = build_pack_catalog(packs_dir.as_deref(), server)?;
+    let release = source.and_then(|source| source.release.as_ref());
+    let (catalog, pack_paths) = build_pack_catalog(packs_dir.as_deref(), server, release)?;
     let accounts = Accounts::open(
         accounts_dir,
         Some(&root),
@@ -691,7 +693,7 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         if !request.is_read() {
             return send_method_not_allowed(stream, include_body);
         }
-        if !is_authorized(&request.header, state.access_key.as_deref()) {
+        if !is_pack_authorized(&request.header, state) {
             return send_unauthorized(stream, include_body);
         }
         return send_json(stream, 200, &*state.catalog, "no-store", include_body);
@@ -704,7 +706,7 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         if !request.is_read() {
             return send_method_not_allowed(stream, include_body);
         }
-        if !is_authorized(&request.header, state.access_key.as_deref()) {
+        if !is_pack_authorized(&request.header, state) {
             return send_unauthorized(stream, include_body);
         }
         if !is_pack_id(pack_id) {
@@ -821,9 +823,25 @@ fn send_method_not_allowed(stream: &mut TcpStream, include_body: bool) -> Result
     send_error(stream, 405, "method not allowed", include_body)
 }
 
+fn matches_release(path: &Path, name: &str, version: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PackIndex {
+        name: String,
+        version_id: String,
+    }
+    let read_index = || -> Result<PackIndex> {
+        let mut archive = zip::ZipArchive::new(File::open(path)?)?;
+        let index = archive.by_name("modrinth.index.json")?;
+        Ok(serde_json::from_reader(index.take(MAX_JSON_BYTES as u64))?)
+    };
+    read_index().is_ok_and(|index| index.name == name && index.version_id == version)
+}
+
 fn build_pack_catalog(
     packs_dir: Option<&Path>,
     server: Option<String>,
+    release: Option<&(String, String)>,
 ) -> Result<(PackCatalog, HashMap<String, PathBuf>)> {
     let mut packs = Vec::new();
     let mut paths = HashMap::new();
@@ -836,6 +854,15 @@ fn build_pack_catalog(
             .with_context(|| format!("read pack directory {}", directory.display()))?;
         entries.sort_by_key(|entry| entry.file_name());
 
+        // Select before hashing, applying the catalog limit, or registering download IDs.
+        // Unpublished builds and old releases must never become an implicit fallback.
+        if let Some((name, version)) = release {
+            let expected = crate::pack::pack_file_name(name, version);
+            entries.retain(|entry| entry.file_name() == expected.as_str());
+            if entries.is_empty() {
+                eprintln!("current pack {expected} missing; publish it to refresh the catalog");
+            }
+        }
         for entry in entries {
             let file_type = entry
                 .file_type()
@@ -896,6 +923,12 @@ fn build_pack_catalog(
                 );
                 continue;
             }
+            if let Some((project_name, version)) = release
+                && !matches_release(&path, project_name, version)
+            {
+                eprintln!("skipping pack with invalid or mismatched release metadata: {file_name}");
+                continue;
+            }
             if !file_names.insert(file_name.to_ascii_lowercase()) {
                 eprintln!(
                     "skipping pack with a duplicate case-insensitive file name: {}",
@@ -954,6 +987,13 @@ fn is_authorized(header: &str, expected: Option<&str>) -> bool {
         return false;
     };
     constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+fn is_pack_authorized(header: &str, state: &ServeState) -> bool {
+    if is_authorized(header, state.access_key.as_deref()) {
+        return true;
+    }
+    bearer_token(header).is_some_and(|token| state.accounts.me(token).is_ok())
 }
 
 fn bearer_token(header: &str) -> Option<&str> {
@@ -1692,6 +1732,65 @@ mod tests {
     }
 
     #[test]
+    fn project_advertises_only_the_published_release_and_never_falls_back() {
+        let temporary = TemporaryDirectory::new("current-release");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let source = super::PackSource {
+            directory: temporary.path().join("packs"),
+            release: Some(("Test".into(), "1.0.0".into())),
+        };
+        fs::create_dir_all(&source.directory).unwrap();
+        let write = |file_version: &str, embedded_version: &str| {
+            let path = source
+                .directory
+                .join(crate::pack::pack_file_name("Test", file_version));
+            let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
+            archive
+                .start_file(
+                    "modrinth.index.json",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive
+                .write_all(
+                    json!({"name": "Test", "versionId": embedded_version})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap();
+            archive.finish().unwrap();
+        };
+        let load = || {
+            load_state(
+                root.clone(),
+                Some(&source),
+                None,
+                None,
+                &temporary.path().join("state"),
+                AccountMode::Offline,
+                None,
+            )
+            .unwrap()
+        };
+        write("0.9.0", "0.9.0");
+        write("1.1.0", "1.1.0");
+        assert!(load().catalog.packs.is_empty());
+        write("1.0.0", "0.9.0");
+        assert!(load().pack_paths.is_empty());
+        write("1.0.0", "1.0.0");
+        let state = load();
+        assert_eq!(state.catalog.packs.len(), 1);
+        assert_eq!(
+            state.catalog.packs[0].file_name,
+            "mossbridge-Test-1.0.0.mrpack"
+        );
+        assert_eq!(state.pack_paths.len(), 1);
+        assert!(state.pack_paths.contains_key(&state.catalog.packs[0].id));
+        assert_eq!(fs::read_dir(&source.directory).unwrap().count(), 3);
+    }
+
+    #[test]
     fn serves_authenticated_pack_catalog_and_downloads() {
         let temporary = TemporaryDirectory::new("packs");
         let root = temporary.path().join("public");
@@ -1706,7 +1805,10 @@ mod tests {
 
         let state = load_state(
             root.to_path_buf(),
-            Some(&packs),
+            Some(&super::PackSource {
+                directory: packs.clone(),
+                release: None,
+            }),
             Some("0123456789abcdef".to_string()),
             Some("play.example.com:25565".to_string()),
             &temporary.path().join("state"),
@@ -1758,6 +1860,129 @@ mod tests {
             request_with_auth_and_method(address, "HEAD", &download_path, "0123456789abcdef");
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn pack_access_accepts_only_enabled_account_device_tokens() {
+        let temporary = TemporaryDirectory::new("pack-account-auth");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let packs = temporary.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        fs::write(packs.join("Rhyme.mrpack"), b"pack contents").unwrap();
+        let state_dir = temporary.path().join("state");
+        let state = load_state(
+            root,
+            Some(&super::PackSource {
+                directory: packs.clone(),
+                release: None,
+            }),
+            Some("0123456789abcdef".to_string()),
+            Some("play.example.com:25565".to_string()),
+            &state_dir,
+            AccountMode::Mixed,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let admin = |action: &[&str]| {
+            let action = action
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect::<Vec<_>>();
+            crate::accounts::manage(&state_dir, &action).unwrap()
+        };
+
+        assert_eq!(
+            request_with_auth(address, "/v1/packs", "0123456789abcdef").status,
+            200
+        );
+        let invite = admin(&["invite", "create"]);
+        let invite_code = invite["code"].as_str().unwrap();
+        assert_eq!(
+            request_with_auth(address, "/v1/packs", invite_code).status,
+            401
+        );
+
+        let enrolled = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "0123456789abcdef",
+            &json!({"playerName": "Alice", "deviceName": "Laptop"}).to_string(),
+        );
+        assert_eq!(enrolled.status, 200);
+        let enrolled: EnrollAccountResponse = serde_json::from_slice(&enrolled.body).unwrap();
+
+        let catalog = request_with_auth(address, "/v1/packs", &enrolled.device_token);
+        assert_eq!(catalog.status, 200);
+        let catalog: mossbridge_protocol::PackCatalog =
+            serde_json::from_slice(&catalog.body).unwrap();
+        let download_path = catalog.packs[0].download_url.clone();
+        assert_eq!(
+            request_with_auth(address, &download_path, &enrolled.device_token).status,
+            200
+        );
+        assert_eq!(
+            request_with_auth(address, &download_path, invite_code).status,
+            401
+        );
+        let head =
+            request_with_auth_and_method(address, "HEAD", &download_path, &enrolled.device_token);
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+
+        admin(&["account", "disable", &enrolled.account.account_id]);
+        let disabled = request_with_auth(address, "/v1/packs", &enrolled.device_token);
+        assert_eq!(disabled.status, 401);
+        assert_eq!(disabled.header("www-authenticate"), Some("Bearer"));
+        assert_eq!(
+            request_with_auth(address, &download_path, &enrolled.device_token).status,
+            401
+        );
+
+        admin(&["account", "enable", &enrolled.account.account_id]);
+        assert_eq!(
+            request_with_auth(address, "/v1/packs", &enrolled.device_token).status,
+            200
+        );
+        let rebound = request_json(
+            address,
+            "POST",
+            "/v1/accounts/rebind",
+            "",
+            &json!({
+                "recoveryCode": &enrolled.recovery_code,
+                "deviceName": "Desktop"
+            })
+            .to_string(),
+        );
+        assert_eq!(rebound.status, 200);
+        let rebound: mossbridge_protocol::RebindAccountResponse =
+            serde_json::from_slice(&rebound.body).unwrap();
+        assert_ne!(rebound.device_token, enrolled.device_token);
+        assert_eq!(
+            request_with_auth(address, "/v1/packs", &enrolled.device_token).status,
+            401
+        );
+        assert_eq!(
+            request_with_auth(address, &download_path, &enrolled.device_token).status,
+            401
+        );
+        assert_eq!(
+            request_with_auth(address, "/v1/packs", &rebound.device_token).status,
+            200
+        );
+        assert_eq!(
+            request_with_auth(address, &download_path, &rebound.device_token).status,
+            200
+        );
+        assert_eq!(
+            request_with_auth(address, "/v1/packs", "0123456789abcdef").status,
+            200
+        );
 
         stop_server(stop, handle);
     }
@@ -1828,7 +2053,10 @@ mod tests {
 
         let error = load_state(
             root.to_path_buf(),
-            Some(&packs),
+            Some(&super::PackSource {
+                directory: packs.clone(),
+                release: None,
+            }),
             Some("0123456789abcdef".to_string()),
             None,
             &temporary.path().join("state"),
