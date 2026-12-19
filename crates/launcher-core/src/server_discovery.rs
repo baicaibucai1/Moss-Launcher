@@ -114,7 +114,7 @@ fn discovery_client(url: &Url) -> Result<Client> {
             .build()
             .context("Create local discovery client");
     }
-    http::client_with_timeout_and_redirects(DISCOVERY_TIMEOUT, Policy::none()).map_err(|_| {
+    http::server_client(url, DISCOVERY_TIMEOUT, Policy::none()).map_err(|_| {
         task_failure(
             TaskErrorCode::Network,
             "Create discovery client or check proxy settings",

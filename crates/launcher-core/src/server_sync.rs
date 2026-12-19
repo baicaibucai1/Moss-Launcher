@@ -296,8 +296,12 @@ where
     context.check_cancelled()?;
     context.set_phase("detect");
 
-    let client = http::client_with_timeout(UPDATE_REQUEST_TIMEOUT)?;
     let base_url = Url::parse(&manifest_url).context("invalid manifest URL")?;
+    let client = http::server_client(
+        &base_url,
+        UPDATE_REQUEST_TIMEOUT,
+        http::safe_redirect_policy(10),
+    )?;
     crate::paths::safe_absolute_directory(game_root)
         .with_context(|| format!("create game directory {}", game_root.display()))?;
     let game_root = dunce::canonicalize(game_root)
@@ -392,7 +396,11 @@ where
         let step_plan = Arc::clone(&update_plan);
         let step_bytes = Arc::clone(&aggregate_bytes);
         let step_root = game_root.clone();
-        let step_client = client.clone();
+        let step_client = if download_url.origin() == base_url.origin() {
+            client.clone()
+        } else {
+            http::client_with_timeout(UPDATE_REQUEST_TIMEOUT)?
+        };
         let step_file_count = client_file_count;
         let step_path = file.path.clone();
         let previous_dependency = dependency.clone();
@@ -720,7 +728,7 @@ fn resolve_manifest(
         if remaining < Duration::from_millis(100) {
             break;
         }
-        let client = manifest_client(MANIFEST_REQUEST_TIMEOUT.min(remaining))?;
+        let client = manifest_client(&Url::parse(&url)?, MANIFEST_REQUEST_TIMEOUT.min(remaining))?;
         let Ok(manifest) = fetch_manifest(&client, &url) else {
             continue;
         };
@@ -735,7 +743,7 @@ fn resolve_manifest(
     Ok(None)
 }
 
-fn manifest_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+fn manifest_client(url: &Url, timeout: Duration) -> Result<reqwest::blocking::Client> {
     let redirects = Policy::custom(|attempt| {
         if attempt.previous().len() >= 3 {
             return attempt.error("too many manifest redirects");
@@ -759,7 +767,7 @@ fn manifest_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         attempt.follow()
     });
 
-    http::client_with_timeout_and_redirects(timeout, redirects)
+    http::server_client(url, timeout, redirects)
 }
 
 pub fn account_origin_for_manifest(server: &str, manifest: &str) -> Option<String> {

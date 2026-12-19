@@ -251,7 +251,7 @@ fn resolve_with(
 
 pub fn fetch_account_config(cli_url: &str) -> Result<AccountServerConfig> {
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .get(endpoint(&base, "v1/accounts/config")?)
         .send()
@@ -272,7 +272,7 @@ pub fn enroll_account(
     validate_player_name(player_name)?;
     validate_device_name(device_name)?;
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let mut request =
         client
             .post(endpoint(&base, "v1/accounts/enroll")?)
@@ -302,7 +302,7 @@ pub fn rebind_account(
     let code = normalize_recovery_code(recovery_code)?;
     validate_device_name(device_name)?;
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .post(endpoint(&base, "v1/accounts/rebind")?)
         .json(&RebindAccountRequest {
@@ -319,7 +319,7 @@ pub fn rebind_account(
 pub fn fetch_current_account(cli_url: &str, device_token: &str) -> Result<ServerAccountIdentity> {
     validate_device_token(device_token)?;
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .get(endpoint(&base, "v1/accounts/me")?)
         .bearer_auth(device_token)
@@ -340,7 +340,7 @@ pub struct CheckInStatus {
 pub fn server_check_in(cli_url: &str, device_token: &str, submit: bool) -> Result<CheckInStatus> {
     validate_device_token(device_token)?;
     let url = endpoint(&normalized_url(cli_url)?, "v1/accounts/check-in")?;
-    let client = http::client_with_timeout_and_redirects(REQUEST_TIMEOUT, Policy::none())?;
+    let client = http::server_client(&url, REQUEST_TIMEOUT, Policy::none())?;
     let request = if submit {
         client.post(url).header(reqwest::header::CONTENT_LENGTH, 0)
     } else {
@@ -385,7 +385,7 @@ pub fn home_click(cli_url: &str, action: &str, token: Option<&str>) -> Result<Ho
         bail!("无效的首页按钮标识");
     }
     let url = endpoint(&normalized_url(cli_url)?, "v1/home/click")?;
-    let client = http::client_with_timeout_and_redirects(Duration::from_secs(5), Policy::none())?;
+    let client = http::server_client(&url, Duration::from_secs(5), Policy::none())?;
     let mut request = client.post(url).json(&serde_json::json!({"action":action}));
     if action == "check-in" {
         let token = token.context("请先绑定当前服务器账户")?;
@@ -419,7 +419,7 @@ pub fn rename_account(
     validate_device_token(device_token)?;
     validate_player_name(player_name)?;
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .patch(endpoint(&base, "v1/accounts/me")?)
         .bearer_auth(device_token)
@@ -448,7 +448,7 @@ pub fn upload_account_skin(
     };
     let mut url = endpoint(&base, "v1/accounts/me/skin")?;
     url.query_pairs_mut().append_pair("model", model);
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .put(url)
         .bearer_auth(device_token)
@@ -462,7 +462,7 @@ pub fn upload_account_skin(
 pub fn delete_account_skin(cli_url: &str, device_token: &str) -> Result<ServerAccountIdentity> {
     validate_device_token(device_token)?;
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .delete(endpoint(&base, "v1/accounts/me/skin")?)
         .bearer_auth(device_token)
@@ -478,7 +478,7 @@ pub fn verify_account_session(
 ) -> Result<VerifySessionResponse> {
     validate_device_token(device_token)?;
     let base = normalized_url(cli_url)?;
-    let client = account_client()?;
+    let client = account_client(&base)?;
     let response = client
         .post(endpoint(&base, "v1/session/verify")?)
         .json(&VerifySessionRequest {
@@ -493,7 +493,7 @@ pub fn verify_account_session(
 
 pub fn download_account_skin(cli_url: &str, skin: &AccountSkin) -> Result<Vec<u8>> {
     let base = normalized_url(cli_url)?;
-    fetch_skin_bytes(&account_client()?, &base, skin)
+    fetch_skin_bytes(&account_client(&base)?, &base, skin)
 }
 
 pub fn public_homepage(cli_url: &str) -> Result<Option<String>> {
@@ -502,7 +502,7 @@ pub fn public_homepage(cli_url: &str) -> Result<Option<String>> {
         &base,
         mossbridge_protocol::HOME_PATH.trim_start_matches('/'),
     )?;
-    let client = http::client_with_timeout_and_redirects(Duration::from_secs(3), Policy::none())?;
+    let client = http::server_client(&url, Duration::from_secs(3), Policy::none())?;
     let response = client.get(url).send()?;
     let html = response
         .headers()
@@ -522,7 +522,7 @@ pub fn public_player_skin(cli_url: &str, player_name: &str) -> Result<Option<Vec
     let player_name = player_name.trim();
     validate_player_name(player_name)?;
     let base = normalized_url(cli_url)?;
-    let client = http::client_with_timeout_and_redirects(Duration::from_secs(3), Policy::none())?;
+    let client = http::server_client(&base, Duration::from_secs(3), Policy::none())?;
     let profile = endpoint(&base, &format!("v1/profiles/{player_name}"))?;
     let response = client.get(profile).send()?;
     if response.status() == StatusCode::NOT_FOUND {
@@ -578,7 +578,7 @@ pub fn parse_skin_model(value: &str) -> Result<SkinModel> {
     validate_skin_model(value)
 }
 
-fn account_client() -> Result<Client> {
+fn account_client(base: &Url) -> Result<Client> {
     let redirects = Policy::custom(|attempt| {
         if attempt.previous().len() >= 3 {
             return attempt.error("too many account API redirects");
@@ -595,7 +595,7 @@ fn account_client() -> Result<Client> {
         }
         attempt.follow()
     });
-    http::client_with_timeout_and_redirects(REQUEST_TIMEOUT, redirects)
+    http::server_client(base, REQUEST_TIMEOUT, redirects)
 }
 
 fn normalized_url(value: &str) -> Result<Url> {

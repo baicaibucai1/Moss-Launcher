@@ -702,10 +702,7 @@ where
     let strict_client = if source.headers.is_empty() {
         None
     } else {
-        Some(strict_sensitive_client(
-            item,
-            source_url.origin().ascii_serialization(),
-        )?)
+        Some(strict_sensitive_client(item, &source_url)?)
     };
     let effective_client = strict_client.as_ref().unwrap_or(client);
     let mut request = effective_client.get(source_url.clone());
@@ -985,8 +982,9 @@ fn validate_final_url(original: &str, final_url: &reqwest::Url) -> Result<(), At
 
 fn strict_sensitive_client(
     item: &DownloadItem,
-    expected_origin: String,
+    url: &reqwest::Url,
 ) -> Result<Client, AttemptFailure> {
+    let expected_origin = url.origin().ascii_serialization();
     let timeout = item.timeout.unwrap_or(Duration::from_secs(120));
     let policy = Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
@@ -997,7 +995,7 @@ fn strict_sensitive_client(
         }
         attempt.follow()
     });
-    http::client_with_timeout_and_redirects(timeout, policy).map_err(|error| {
+    http::server_client(url, timeout, policy).map_err(|error| {
         AttemptFailure::new(
             DownloadFailureKind::Security,
             format!("could not create strict download client: {error:#}"),

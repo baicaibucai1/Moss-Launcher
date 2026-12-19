@@ -18,11 +18,11 @@ pub fn client() -> Result<Client> {
 }
 
 pub fn client_with_timeout(timeout: Duration) -> Result<Client> {
-    build_client(timeout, None)
+    build_client(timeout, None, None)
 }
 
 pub fn client_with_timeout_and_redirects(timeout: Duration, redirects: Policy) -> Result<Client> {
-    build_client(timeout, Some(redirects))
+    build_client(timeout, Some(redirects), None)
 }
 
 pub fn safe_redirect_policy(limit: usize) -> Policy {
@@ -54,7 +54,22 @@ fn validate_redirect_chain(
     Ok(())
 }
 
-fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> {
+// This shared NAT host has no operator-controlled DNS. Trust only the
+// workshop's public leaf for its dedicated CLI origin, never for other ports,
+// redirects, global download clients, or the operating system.
+fn workshop_origin(url: &reqwest::Url) -> bool {
+    url.origin().ascii_serialization() == "https://mc3.rhymc.com:35386"
+}
+
+pub fn server_client(url: &reqwest::Url, timeout: Duration, redirects: Policy) -> Result<Client> {
+    build_client(timeout, Some(redirects), Some(url))
+}
+
+fn build_client(
+    timeout: Duration,
+    redirects: Option<Policy>,
+    server: Option<&reqwest::Url>,
+) -> Result<Client> {
     let mut builder = Client::builder()
         .user_agent(format!(
             "{}/{}",
@@ -64,7 +79,15 @@ fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> 
         .connect_timeout(timeout.min(Duration::from_secs(20)))
         .timeout(timeout);
 
-    builder = builder.redirect(redirects.unwrap_or_else(|| safe_redirect_policy(10)));
+    if server.is_some_and(workshop_origin) {
+        builder = builder
+            .add_root_certificate(reqwest::Certificate::from_pem(include_bytes!(
+                "workshop.pem"
+            ))?)
+            .redirect(Policy::none());
+    } else {
+        builder = builder.redirect(redirects.unwrap_or_else(|| safe_redirect_policy(10)));
+    }
 
     if let Some(proxy) = configured_proxy() {
         builder = builder
@@ -504,6 +527,21 @@ mod tests {
     use super::*;
     use crate::task::{CancelToken, is_cancelled_error};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn workshop_trust_is_origin_scoped() {
+        for (url, expected) in [
+            ("https://mc3.rhymc.com:35386/v1/packs", true),
+            ("https://mc3.rhymc.com:35385", false),
+            ("http://mc3.rhymc.com:35386", false),
+            ("https://mc3.rhymc.com.example.org:35386", false),
+        ] {
+            assert_eq!(
+                super::workshop_origin(&reqwest::Url::parse(url).unwrap()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn proxy_display_omits_userinfo() {
