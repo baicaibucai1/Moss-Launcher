@@ -18,6 +18,7 @@ import { InstanceSettingsDialog } from "../components/InstanceSettingsDialog";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { WorldPostcard } from "../components/WorldPostcard";
 import { OnlinePlayers } from "../components/OnlinePlayers";
+import { ScrollingName } from "../components/ScrollingName";
 
 const previewStats = [
   { onlinePlayers: 7, maxPlayers: 20, latencyMs: 32, playerNames: ["Rowan", "Yuki", "Mika", "Kite", "Pine", "Rin", "Nova"] },
@@ -169,9 +170,9 @@ export function OverviewPage({ controller, onNavigate, book }: {
       <div className="launchpad">
         <div className="world-identity">
           <h1>
-            <button className={`world-title${Array.from(name).length > 16 ? " is-long" : ""}`} type="button" aria-haspopup="dialog" title={`${name} · 切换实例`}
+            <button className="world-title" type="button" aria-haspopup="dialog" title={`${name} · 切换实例`}
               onClick={() => setDialog("switch")}>
-              <span>{name}</span><ChevronDownIcon />
+              <ScrollingName name={name} /><ChevronDownIcon />
             </button>
           </h1>
           {serverName && serverName !== name && <p className="world-server-name">{serverName}</p>}

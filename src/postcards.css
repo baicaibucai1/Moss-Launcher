@@ -201,15 +201,17 @@
 .world-title {
   max-width: 100%;
   gap: 13px;
-  margin-left: -2px;
   font-size: clamp(27px, 3.4vw, 35px);
   line-height: 1.35;
   font-weight: 650;
   text-align: left;
 }
-.world-title span, .world-server-name, .switch-choice span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.world-title span { text-wrap: balance; }
-.world-title.is-long { font-size: clamp(22px, 2.65vw, 29px); }
+.world-server-name, .switch-choice span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.scrolling-name { display: block; min-width: 0; overflow: hidden; white-space: nowrap; }
+.scrolling-name > span { display: block; width: max-content; }
+@media (prefers-reduced-motion: reduce) {
+  .scrolling-name { overflow-x: auto; scrollbar-width: none; }
+}
 .world-server-name { margin-top: 5px; font-size: 15px; color: var(--text-soft); }
 .world-version span, .world-footer span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .world-title svg { width: 22px; height: 22px; flex: none; color: #888; transition: transform .2s, color .2s; }
