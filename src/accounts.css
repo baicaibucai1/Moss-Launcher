@@ -87,9 +87,11 @@
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
-  scrollbar-width: thin;
+  scrollbar-width: none;
   padding-right: 4px;
 }
+.account-workspace::-webkit-scrollbar,
+.player-info::-webkit-scrollbar { width: 0; height: 0; }
 .player-details {
   flex: 1;
   display: grid;
@@ -197,7 +199,7 @@
 .player-info { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; overflow-wrap: anywhere; container-type: inline-size; }
 @media (min-width: 731px) {
   .player-details { min-height: 356px; grid-template-rows: minmax(0, 1fr); }
-  .player-info { max-height: 100%; overflow-y: auto; scrollbar-width: thin; padding-right: 5px; }
+  .player-info { max-height: 100%; overflow-y: auto; scrollbar-width: none; padding-right: 5px; }
   .player-info > * { flex-shrink: 0; }
 }
 .player-passport { position: relative; width: 100%; display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr); }
