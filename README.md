@@ -114,7 +114,7 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 
 ## 首页与实例封面
 
-点击左上角 Moss 启动器 返回首页。点击实例名打开快速切换菜单，或用封面两侧的箭头切换实例。点击头像组或在线人数可查看游戏服务器公开的玩家名单，服务器可能只返回部分名字。CLI 提供公开皮肤时，首页最多显示三个头像。点击延迟或版本栏可查看服务器简介、运行环境和进程。下载图标打开任务与日志，右上角头像打开账户。
+点击左上角的 Moss 标志返回首页。点击实例名打开快速切换菜单，或用封面两侧的箭头切换实例。点击头像组或在线人数可查看游戏服务器公开的玩家名单，服务器可能只返回部分名字。CLI 提供公开皮肤时，首页最多显示三个头像。点击延迟或版本栏可查看服务器简介、运行环境和进程。下载图标打开任务与日志，右上角头像打开账户。
 
 点击延迟旁的铅笔或「实例列表 → 编辑首页」选择首页来源。设置按实例 ID 存在本机 WebView 的 IndexedDB 中，不上传到服务器，不随整合包导出。启动时仍显示过桥动画。
 
@@ -135,10 +135,10 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 ## 安装版
 
 ```powershell
-Start-Process 'target\release\bundle\nsis\Moss_0.1.4_x64-setup.exe'
+Start-Process 'target\release\bundle\nsis\Moss 启动器_0.1.4_x64-setup.exe'
 ```
 
-默认安装到当前用户目录 `%LOCALAPPDATA%\Moss`。游戏数据位于 `%APPDATA%\Mossbridge\minecraft`，日志位于 `%LOCALAPPDATA%\com.mossbridge.launcher\logs`。应用品牌为 Moss 启动器，`Mossbridge` 数据目录和内部标识继续保留，用于兼容已有实例、凭据和升级数据。
+新安装默认使用 `%LOCALAPPDATA%\Moss 启动器`，从默认路径升级的旧版沿用 `%LOCALAPPDATA%\Mossbridge`。游戏数据位于 `%APPDATA%\Mossbridge\minecraft`，日志位于 `%LOCALAPPDATA%\com.mossbridge.launcher\logs`。应用品牌为 Moss 启动器，`Mossbridge` 数据目录和内部标识继续保留，用于兼容已有实例、凭据和升级数据。
 
 多实例数据布局：
 
@@ -150,7 +150,7 @@ Start-Process 'target\release\bundle\nsis\Moss_0.1.4_x64-setup.exe'
 
 顶部「实例列表」是本地游戏环境的统一入口。新建实例提供「下载游戏 / 导入整合包 / 从服务器获取」三种来源：下载游戏使用真实 Mojang 版本目录和动态加载器版本；导入整合包可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；从服务器获取复用现有 Moss Server CLI 目录、密钥、校验和安装流程。普通实例可以不填服务器地址并直接启动到单人游戏主界面；服务器地址和自动加入分别管理。每个实例可以打开独立的模组管理，扫描 `mods/` 元数据、启用/禁用、添加本地 JAR，并通过 Modrinth 搜索、解析依赖和事务安装。Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。实例可以重命名、复制、删除和导出可重新导入的 `.mrpack`，默认不含存档和个人设置。空闲时关闭主窗口会隐藏到系统托盘。下载时可确认取消任务并等待清理后退出。游戏运行时，关闭窗口或从托盘选择退出会隐藏启动器，游戏继续运行。
 
-首次以 Moss 启动器启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会优先把整个旧父目录 `%APPDATA%\MCLauncher` 迁移到 `%APPDATA%\Mossbridge`，同时带上 `instances.json`、`instances/`、受管 Java、`server-accounts.json` 和 `launch-session.json`。如果目标父目录已经存在，则只迁移尚不存在的游戏目录和状态条目，不覆盖新目录中的文件；默认游戏目录迁移失败时继续使用旧目录，保证已有客户端仍可启动。
+首次启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会优先把整个旧父目录 `%APPDATA%\MCLauncher` 迁移到 `%APPDATA%\Mossbridge`，同时带上 `instances.json`、`instances/`、受管 Java、`server-accounts.json` 和 `launch-session.json`。如果目标父目录已经存在，则只迁移尚不存在的游戏目录和状态条目，不覆盖新目录中的文件；默认游戏目录迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 
 实例记录会保存 Minecraft 版本和加载器。当前默认实例使用 Minecraft `1.21.1` + NeoForge `21.1.268`；通过新建向导下载游戏时会立即安装所选版本和加载器，从整合包或服务端同步清单读到版本信息后也会更新实例记录。加载器安装按实例选择 NeoForge、Forge、Fabric 或 Quilt：NeoForge/Forge 调用官方 installer 的 headless `--installClient` 流程，并强制校验安装器 SHA-256；缺少 SHA-256 时 fail-closed，不降级到 SHA-1。Fabric/Quilt 使用官方 meta profile；日志写入游戏目录下的 `logs/loaders/`。加载器安装和整合包写入使用事务日志，失败会恢复旧版本目录和 `launcher_profiles.json`；安装期间会阻止重复启动任务。
 

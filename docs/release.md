@@ -35,6 +35,8 @@ tag 发布必须满足以下条件：
 4. 等待 `release` Environment 审批。审批通过后，工作流会重新构建未签名的 Windows 安装包，在独立步骤中签名，校验签名，再生成更新清单和校验清单。
 5. `publish` job 校验 SHA-256 和 `latest.json` 后创建 GitHub Release。
 
+Tauri 在本地生成 `Moss 启动器_X.Y.Z_x64-setup.exe`。工作流在签名前将安装包改名为 `Moss_X.Y.Z_x64-setup.exe`，使签名中的文件名、校验清单和下载地址保持一致。
+
 发布 Release 必须包含：
 
 - `Moss_X.Y.Z_x64-setup.exe`
