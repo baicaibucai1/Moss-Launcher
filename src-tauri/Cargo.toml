@@ -4,7 +4,7 @@ version = "0.1.4"
 description = "Private Minecraft Java server launcher"
 authors = ["Moss contributors"]
 license = "MIT"
-repository = ""
+repository = "https://github.com/baicaibucai1/Moss-Launcher"
 edition = "2024"
 rust-version.workspace = true
 

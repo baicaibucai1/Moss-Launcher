@@ -161,7 +161,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $installerName = "Moss_${env:MOSS_VERSION}_x64-setup.exe"
-          $installer = Join-Path $PWD "target/release/bundle/nsis/$installerName"
+          $product = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).productName
+          $installer = Join-Path $PWD "target/release/bundle/nsis/${product}_${env:MOSS_VERSION}_x64-setup.exe"
           $launcherCli = Join-Path $PWD "target/release/launcher-cli.exe"
           $serverCli = Join-Path $PWD "target/release/mossbridge-server.exe"
           $artifactDirectory = Join-Path $PWD "unsigned-release-artifacts"
@@ -173,6 +174,8 @@ jobs:
             }
             Copy-Item -LiteralPath $file -Destination $artifactDirectory -Force
           }
+          # Keep public asset URLs ASCII and sign only after renaming.
+          Rename-Item -LiteralPath (Join-Path $artifactDirectory (Split-Path -Leaf $installer)) -NewName $installerName
 
           $marker = @"
           UNSIGNED WINDOWS BUILD
@@ -452,7 +455,7 @@ jobs:
           $downloadUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$installerName"
           $latest = [ordered]@{
             version = $version
-            notes = "Moss $version"
+            notes = "Moss 启动器 $version"
             pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{
@@ -640,7 +643,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Moss ${{ needs.sign-release.outputs.version }}
+          name: Moss 启动器 ${{ needs.sign-release.outputs.version }}
           files: |
             release-artifacts/${{ needs.sign-release.outputs.installer_name }}
             release-artifacts/${{ needs.sign-release.outputs.installer_name }}.sig

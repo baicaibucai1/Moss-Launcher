@@ -193,7 +193,7 @@ a {
 .brand, .top-nav, .nav-item, .home-link { display: flex; align-items: center; }
 .brand { gap: 9px; }
 .brand-mark { width: 35px; transition: transform .3s var(--ease); }
-.brand-word { width: 132px; translate: 0 1px; }
+.brand-word { width: 72px; translate: 0 2px; }
 .home-link { height: 44px; }
 .home-link:hover .brand-mark { transform: rotate(-9deg); }
 .top-nav { gap: 4px; }
@@ -2888,7 +2888,7 @@ a {
 
 .boot-screen .brand { gap: 14px; }
 .boot-screen .brand-mark { width: 52px; }
-.boot-screen .brand-word { width: 185px; }
+.boot-screen .brand-word { width: 106px; translate: 0 3px; }
 
 .boot-message {
   min-height: 1.5em;
@@ -2933,7 +2933,7 @@ a {
   .top-nav { gap: 0; }
   .brand { gap: 7px; }
   .brand-mark { width: 29px; }
-  .brand-word { width: 111px; }
+  .brand-word { width: 60px; }
   .header-content { height: 76px; }
   .app-main { padding-top: 0; }
 
@@ -2991,7 +2991,7 @@ a {
 }
 
 @media (max-width: 415px) {
-  .brand-word { width: clamp(67px, 24vw, 98px); }
+  .brand-word { width: 50px; }
   .brand-mark { width: 24px; }
   .brand { gap: 4px; }
   .nav-item { min-width: 32px; padding: 0 5px; }

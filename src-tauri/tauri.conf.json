@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Moss",
+  "productName": "Moss 启动器",
   "version": "0.1.4",
   "identifier": "com.mossbridge.launcher",
   "build": {
@@ -54,7 +54,8 @@
     ],
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "installer-hooks.nsh"
       }
     }
   }
