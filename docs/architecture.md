@@ -442,7 +442,7 @@ manifest 损坏时会尝试保留为 `.mossbridge/instance.json.corrupt-*` 并�
 固定版本：
 
 - Rust：`1.94.0`（锁定依赖中 `tauri-plugin-dialog 2.9.0` 的 MSRV）
-- Node.js：`22.12.0`
+- Node.js：`22.13.1`
 - pnpm：`11.25.0`（`package.json` 的 `packageManager`）
 - Tauri CLI：由 `pnpm-lock.yaml` 锁定为 2.13.x；工作流使用 `pnpm tauri`，不安装额外的全局 CLI
 

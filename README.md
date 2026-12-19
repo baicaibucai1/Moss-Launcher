@@ -195,7 +195,7 @@ target\debug\launcher-cli.exe server update mc.example.com:35383 --root .minecra
 target\debug\launcher-cli.exe server update mc.example.com:35383 --root .minecraft-test --json
 ```
 
-根 CI 位于 `.github/workflows/ci.yml`，固定 Rust `1.94.0`、Node.js `22.12.0` 和 pnpm `11.25.0`。本地可离线执行的核心检查为：
+根 CI 位于 `.github/workflows/ci.yml`，固定 Rust `1.94.0`、Node.js `22.13.1` 和 pnpm `11.25.0`。本地可离线执行的核心检查为：
 
 ```powershell
 cargo fmt --all -- --check
