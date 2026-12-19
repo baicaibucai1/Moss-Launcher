@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   choosePackFile,
+  connectServerAccount,
+  enrollServerAccount,
   downloadServerPack,
   inspectPack,
   listServerPacks,
@@ -12,11 +14,18 @@ import {
 import { errorMessage, isPackFilePath, serverPackErrorMessage } from "../lib/format";
 import type { SelectedPack } from "../types";
 
+const validGameName = /^[A-Za-z0-9_]{3,16}$/;
+
 export interface PackSourceController {
   cliUrl: string;
   setCliUrl: (value: string) => void;
   accessKey: string;
   setAccessKey: (value: string) => void;
+  gameName: string;
+  setGameName: (value: string) => void;
+  gameNameError: string | null;
+  boundName: string;
+  recoveryCode: string;
   catalog: PackCatalog | null;
   catalogBusy: boolean;
   downloadingId: string | null;
@@ -37,13 +46,29 @@ export function usePackSource({
   tauriRuntime,
   locked,
   onSelected,
+  playerName,
+  refreshAccounts,
 }: {
+  playerName: string;
+  refreshAccounts: () => Promise<void>;
   tauriRuntime: boolean;
   locked: boolean;
   onSelected?: (inspection: PackInspection) => void;
 }): PackSourceController {
   const [cliUrl, setCliUrlState] = useState("");
   const [accessKey, setAccessKeyState] = useState("");
+  const [gameName, setGameNameState] = useState(() => {
+    const preferred = playerName.trim();
+    return validGameName.test(preferred) && preferred !== "Player"
+      ? preferred
+      : "Player_" + crypto.randomUUID().slice(0, 8);
+  });
+  const [nameTaken, setNameTaken] = useState(false);
+  const gameNameError = !validGameName.test(gameName.trim())
+    ? "请输入 3–16 位英文字母、数字或下划线"
+    : nameTaken ? "这个游戏名已被使用，请换一个。邀请码仍然有效。" : null;
+  const [boundName, setBoundName] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
   const [catalog, setCatalog] = useState<PackCatalog | null>(null);
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -66,13 +91,25 @@ export function usePackSource({
 
   const setCliUrl = useCallback((value: string) => {
     setCliUrlState(value);
+    setAccessKeyState("");
+    setNameTaken(false);
+    setBoundName("");
+    setRecoveryCode("");
+    setSelectedPack(null);
     setCatalog(null);
   }, []);
 
   const setAccessKey = useCallback((value: string) => {
     setAccessKeyState(value);
+    setNameTaken(false);
+    setSelectedPack(null);
     setCatalog(null);
   }, []);
+
+  const setGameName = (value: string) => {
+    setGameNameState(value);
+    setNameTaken(false);
+  };
 
   const inspectPath = useCallback(
     async (path: string) => {
@@ -166,18 +203,44 @@ export function usePackSource({
     setCatalogBusy(true);
     setError(null);
     try {
-      const next = await listServerPacks(cliUrl.trim(), accessKey);
+      const address = cliUrl.trim();
+      const url = address.includes("://") ? address : "https://" + address;
+      const key = accessKey.trim();
+      const invited = key.startsWith("mbi_");
+      if (invited) {
+        if (!/^mbi_[0-9a-f]{64}$/i.test(key)) {
+          throw new Error("邀请码不完整，请重新复制服主发来的整段代码");
+        }
+        const connection = await connectServerAccount(url, null);
+        if (connection.existingAccount) {
+          setBoundName(connection.existingAccount.account.playerName);
+        } else {
+          if (gameNameError) return;
+          const result = await enrollServerAccount(connection.cliUrl, gameName.trim(), null, key);
+          setBoundName(result.account.account.playerName);
+          setRecoveryCode(result.recoveryCode);
+        }
+        setAccessKeyState("");
+        await refreshAccounts();
+      }
+      // Never send the invitation to the pack endpoint. Rust looks up the device
+      // token for this exact URL even on retries or subsequent visits.
+      const next = await listServerPacks(url, invited ? "" : key);
       setCatalog(next);
       if (next.packs.length === 0) {
         setError("服务器没有提供可下载的整合包");
       }
     } catch (reason) {
       setCatalog(null);
-      setError(serverPackErrorMessage(reason));
+      if (/player name is already registered/i.test(errorMessage(reason))) {
+        setNameTaken(true);
+      } else {
+        setError(serverPackErrorMessage(reason));
+      }
     } finally {
       setCatalogBusy(false);
     }
-  }, [accessKey, busy, cliUrl]);
+  }, [accessKey, busy, cliUrl, gameName, gameNameError, refreshAccounts]);
 
   const downloadCatalogEntry = useCallback(
     async (entry: PackCatalogEntry) => {
@@ -193,12 +256,16 @@ export function usePackSource({
           accessKey,
           entry.id,
         );
+        const inspection = {
+          ...downloaded.inspection,
+          server: downloaded.server || downloaded.inspection.server,
+        };
         setSelectedPack({
           path: downloaded.path,
-          inspection: downloaded.inspection,
+          inspection,
           ownerId: downloaded.ownerId,
         });
-        onSelectedRef.current?.(downloaded.inspection);
+        onSelectedRef.current?.(inspection);
       } catch (reason) {
         setError(serverPackErrorMessage(reason));
       } finally {
@@ -230,6 +297,11 @@ export function usePackSource({
     setCliUrl,
     accessKey,
     setAccessKey,
+    gameName,
+    setGameName,
+    gameNameError,
+    boundName,
+    recoveryCode,
     catalog,
     catalogBusy,
     downloadingId,

@@ -1,3 +1,4 @@
+import { ServerPackConnection } from "../components/ServerPackConnection";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   choosePackDestination,
@@ -10,7 +11,6 @@ import { errorMessage, formatBytes, instanceInitial } from "../lib/format";
 import {
   DownloadIcon,
   PackageIcon,
-  RefreshIcon,
   ServerIcon,
   UploadIcon,
   WarningIcon,
@@ -22,7 +22,6 @@ import {
   Notice,
   PageHeader,
   SectionCard,
-  StatusBadge,
 } from "../components/Primitives";
 import { PackInspectionPanel } from "../components/PackInspectionPanel";
 import { Spinner } from "../components/Icons";
@@ -73,6 +72,8 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
   }, []);
 
   const packSource = usePackSource({
+    playerName: controller.accountStatus.profile?.name || controller.settings.username,
+    refreshAccounts: controller.refreshServerAccounts,
     tauriRuntime,
     locked: locked || installPending,
     onSelected: handlePackSelected,
@@ -229,61 +230,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
         description="通过 server-cli 暴露的目录读取可用整合包"
         icon={<ServerIcon />}
       >
-        <div className="form-grid">
-          <Field
-            label="CLI 地址"
-            hint="HTTP 仅适合内网，公网请使用 HTTPS 反向代理"
-          >
-            <input
-              type="text"
-              value={packSource.cliUrl}
-              maxLength={512}
-              placeholder="http://host:35384"
-              autoComplete="off"
-              spellCheck={false}
-              disabled={packSource.busy}
-              onChange={(event) => packSource.setCliUrl(event.target.value)}
-            />
-          </Field>
-          <Field label="访问密钥" hint="留空表示不需要鉴权">
-            <input
-              type="password"
-              value={packSource.accessKey}
-              maxLength={512}
-              placeholder="可留空"
-              autoComplete="off"
-              disabled={packSource.busy}
-              onChange={(event) => packSource.setAccessKey(event.target.value)}
-            />
-          </Field>
-        </div>
-        <div className="section-actions">
-          <button
-            className="button button-secondary"
-            type="button"
-            disabled={packSource.busy || !packSource.cliUrl.trim()}
-            onClick={() => void packSource.scanCatalog()}
-          >
-            {packSource.catalogBusy ? (
-              <>
-                <Spinner />
-                正在读取目录
-              </>
-            ) : (
-              <>
-                <RefreshIcon />
-                扫描服务器整合包
-              </>
-            )}
-          </button>
-          {packSource.catalog ? (
-            <StatusBadge
-              tone={packSource.catalog.packs.length > 0 ? "success" : "warning"}
-              label={`${packSource.catalog.packs.length} 个可用整合包`}
-            />
-          ) : null}
-        </div>
-
+        <ServerPackConnection source={packSource} />
         {packSource.catalog && packSource.catalog.packs.length > 0 ? (
           <ul className="pack-catalog" aria-label="服务器整合包目录">
             {packSource.catalog.packs.map((entry) => (

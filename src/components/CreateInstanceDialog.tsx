@@ -1,3 +1,4 @@
+import { ServerPackConnection } from "../components/ServerPackConnection";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getInstances,
@@ -133,12 +134,14 @@ export function CreateInstanceDialog({
     }
   };
   const packSource = usePackSource({
+    playerName: controller.accountStatus.profile?.name || controller.settings.username,
+    refreshAccounts: controller.refreshServerAccounts,
     tauriRuntime,
     locked,
     onSelected: (inspection: PackInspection) => {
       setName((current) => current.trim() || inspection.name);
       setServer((current) =>
-        current.trim() || inspection.server?.trim() || "",
+        source === "server" ? inspection.server?.trim() || "" : current.trim() || inspection.server?.trim() || "",
       );
       setAutoJoin(
         Boolean(inspection.server?.trim()) && inspection.autoJoin,
@@ -849,49 +852,7 @@ export function CreateInstanceDialog({
 
       {source === "server" ? (
         <div className="form-stack">
-          <div className="form-grid">
-            <Field label="Server CLI 地址" hint="HTTP 仅适合内网，公网请使用 HTTPS">
-              <input
-                type="text"
-                value={packSource.cliUrl}
-                placeholder="http://127.0.0.1:35384"
-                disabled={packSource.busy || locked}
-                onChange={(event) => packSource.setCliUrl(event.target.value)}
-              />
-            </Field>
-            <Field label="访问密钥" hint="留空表示无需鉴权">
-              <input
-                type="password"
-                value={packSource.accessKey}
-                placeholder="可留空"
-                disabled={packSource.busy || locked}
-                onChange={(event) =>
-                  packSource.setAccessKey(event.target.value)
-                }
-              />
-            </Field>
-          </div>
-          <div className="section-actions">
-            <button
-              className="button button-secondary"
-              type="button"
-              disabled={
-                packSource.busy || locked || !packSource.cliUrl.trim()
-              }
-              onClick={() => void packSource.scanCatalog()}
-            >
-              {packSource.catalogBusy ? <Spinner /> : <RefreshIcon />}
-              扫描服务器整合包
-            </button>
-            {packSource.catalog ? (
-              <StatusBadge
-                tone={
-                  packSource.catalog.packs.length > 0 ? "success" : "warning"
-                }
-                label={`${packSource.catalog.packs.length} 个整合包`}
-              />
-            ) : null}
-          </div>
+          <ServerPackConnection source={packSource} />
           {packSource.catalog?.packs.map((entry) => (
             <div className="server-pack-choice" key={entry.id}>
               <span>
@@ -932,7 +893,7 @@ export function CreateInstanceDialog({
           ) : (
             <EmptyState
               title="从服务器获取实例"
-              description="扫描 Server CLI 目录并下载整合包；服务器文件仍通过完整性校验和文件所有权记录。"
+              description="首次连接会自动绑定账户。选择整合包后，游戏版本、加载器和进服地址会自动填好。"
               icon={<ServerIcon />}
             />
           )}

@@ -105,7 +105,7 @@ export function missingPackFieldLabel(item: string): string {
 export function serverPackErrorMessage(reason: unknown): string {
   const message = errorMessage(reason);
   if (/401|403|鉴权|unauthor|forbidden/i.test(message)) {
-    return "鉴权失败，请检查访问密钥";
+    return "无法验证身份。首次连接请检查邀请码是否过期或已使用，已有账户请检查设备绑定。";
   }
   if (/404|not found|没有提供|目录不存在/i.test(message)) {
     return "服务器 CLI 没有提供可用的整合包目录";

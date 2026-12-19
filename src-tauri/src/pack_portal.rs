@@ -52,10 +52,13 @@ pub async fn list_server_packs(
     base_url: String,
     access_key: String,
 ) -> Result<PackCatalog, String> {
-    tauri::async_runtime::spawn_blocking(move || fetch_catalog(&base_url, &access_key))
-        .await
-        .map_err(|error| format!("服务器整合包目录任务失败: {error}"))?
-        .map_err(|error| format!("{error:#}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = pack_credential(&base_url, &access_key)?;
+        fetch_catalog(&base_url, &key)
+    })
+    .await
+    .map_err(|error| format!("服务器整合包目录任务失败: {error}"))?
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -83,7 +86,8 @@ pub async fn download_server_pack(
     let task_handle = task.handle();
     let joined = tauri::async_runtime::spawn_blocking(
         move || -> (AppTask, anyhow::Result<ServerPackDownload>) {
-            let result = download_pack(&base_url, &access_key, &pack_id, &cancel);
+            let result = pack_credential(&base_url, &access_key)
+                .and_then(|key| download_pack(&base_url, &key, &pack_id, &cancel));
             (task, result)
         },
     )
@@ -395,7 +399,7 @@ impl Drop for InstanceRollback {
 fn fetch_catalog(base_url: &str, access_key: &str) -> Result<PackCatalog> {
     let mut base = normalize_base_url(base_url)?;
     let catalog_url = base.join("v1/packs").context("构造整合包目录地址失败")?;
-    let client = portal_client_with_policy(CATALOG_TIMEOUT, Policy::none())?;
+    let client = launcher_core::http::server_client(&catalog_url, CATALOG_TIMEOUT, Policy::none())?;
     let response = send_authorized(&client, catalog_url.clone(), access_key)?;
     let final_url = response.url().clone();
     if final_url.origin() != catalog_url.origin() {
@@ -449,7 +453,8 @@ fn download_pack(
         bail!("整合包下载地址与服务器 CLI 不在同一站点，已拒绝");
     }
 
-    let client = portal_client(DOWNLOAD_TIMEOUT)?;
+    let client =
+        launcher_core::http::server_client(&download_url, DOWNLOAD_TIMEOUT, Policy::none())?;
     let mut source = DownloadSource::new(download_url.as_str(), DownloadSourceKind::Server)
         .with_origin(expected_origin);
     if !access_key.trim().is_empty() {
@@ -499,44 +504,25 @@ fn normalize_base_url(raw: &str) -> Result<Url> {
         bail!("服务器 CLI 地址为空");
     }
     let candidate = if raw.contains("://") {
-        raw.to_string()
+        raw.to_owned()
     } else {
-        format!("http://{raw}")
+        format!("https://{raw}")
     };
-    let mut url = Url::parse(&candidate).context("服务器 CLI 地址无效")?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("服务器 CLI 地址必须是 http:// 或 https:// 地址");
-    }
-    let authority_has_credentials = url
-        .as_str()
-        .split('/')
-        .nth(2)
-        .is_some_and(|authority| authority.contains('@'));
-    if !url.username().is_empty() || authority_has_credentials {
-        bail!("服务器 CLI 地址不能包含账号或密钥");
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    let path = url.path().trim_end_matches('/');
-    url.set_path(&format!("{path}/"));
-    Ok(url)
+    Url::parse(&launcher_core::normalize_cli_url(&candidate)?).context("服务器 CLI 地址无效")
 }
 
-fn portal_client(timeout: Duration) -> Result<Client> {
-    portal_client_with_policy(timeout, launcher_core::http::safe_redirect_policy(3))
-}
-
-fn portal_client_with_policy(timeout: Duration, redirects: Policy) -> Result<Client> {
-    let mut builder = Client::builder()
-        .user_agent("Mossbridge/0.1")
-        .timeout(timeout)
-        .redirect(redirects);
-    if let Ok(proxy) =
-        std::env::var("MOSSBRIDGE_PROXY").or_else(|_| std::env::var("MC_LAUNCHER_PROXY"))
-    {
-        builder = builder.proxy(reqwest::Proxy::all(&proxy)?);
+// Only a bound device can reuse its own credential. Invitations must go
+// through enrollment and must never be forwarded to pack endpoints.
+fn pack_credential(base_url: &str, explicit: &str) -> Result<String> {
+    let base = normalize_base_url(base_url)?;
+    let key = explicit.trim();
+    if key.starts_with("mbi_") {
+        bail!("请先用邀请码绑定服务器账户");
     }
-    builder.build().context("创建服务器 CLI HTTP 客户端失败")
+    if !key.is_empty() {
+        return Ok(key.to_owned());
+    }
+    Ok(launcher_core::load_server_account_token(base.as_str())?.unwrap_or_default())
 }
 
 fn send_authorized(client: &Client, url: Url, access_key: &str) -> Result<Response> {
@@ -568,7 +554,7 @@ fn send_authorized(client: &Client, url: Url, access_key: &str) -> Result<Respon
             continue;
         }
         if matches!(response.status().as_u16(), 401 | 403) {
-            bail!("鉴权失败，请检查服务器 CLI 访问密钥");
+            bail!("鉴权失败，请填写邀请码或重新绑定服务器账户");
         }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("服务器 CLI 没有提供整合包目录");
@@ -620,6 +606,41 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use url::Url;
+
+    #[test]
+    #[ignore = "Requires an isolated CLI project and a disposable invitation"]
+    fn invited_player_can_download_server_pack() -> anyhow::Result<()> {
+        let base = std::env::var("MOSS_TEST_CLI")?;
+        let code = std::env::var("MOSS_TEST_INVITATION")?;
+        let url = super::normalize_base_url(&base)?;
+        let config = launcher_core::fetch_account_config(url.as_str())?;
+        assert!(config.enrollment_requires_key);
+        assert!(super::fetch_catalog(&base, &code).is_err());
+        let register =
+            |name| launcher_core::enroll_account(url.as_str(), Some(&code), name, "Smoke test");
+        let name = format!("Test{}", std::process::id());
+        let enrolled = register(&name)?;
+        assert!(register("SecondPlayer").is_err());
+        let token = &enrolled.device_token;
+        assert!(launcher_core::verify_account_session(url.as_str(), token, Some(&name))?.allowed);
+        let catalog = super::fetch_catalog(&base, token)?;
+        assert_eq!(catalog.server, config.server);
+        let pack = catalog
+            .packs
+            .iter()
+            .max_by_key(|pack| pack.size)
+            .expect("published pack");
+        let result = super::download_pack(&base, token, &pack.id, &super::CancelToken::new())?;
+        assert_eq!(result.inspection.server, config.server);
+        let inspection = serde_json::to_value(result.inspection)?;
+        assert_eq!(inspection["autoJoin"], true);
+        assert_eq!(inspection["installSupported"], true);
+        println!(
+            "Verified {} bytes, game {}",
+            pack.size, inspection["gameVersion"]
+        );
+        Ok(())
+    }
 
     fn read_request(stream: &mut TcpStream) -> String {
         stream
@@ -680,6 +701,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn portal_defaults_to_https_and_never_forwards_invitations() {
+        assert_eq!(
+            super::normalize_base_url("play.example.org:35386")
+                .unwrap()
+                .as_str(),
+            "https://play.example.org:35386/"
+        );
+        assert!(super::normalize_base_url("http://play.example.org:35386").is_err());
+        assert!(super::normalize_base_url("http://127.0.0.1:35386").is_ok());
+        assert!(super::pack_credential("play.example.org:35386", " mbi_123 ").is_err());
     }
 
     #[test]
