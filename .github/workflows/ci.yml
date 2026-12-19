@@ -126,6 +126,11 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Test Rust workspace
+        # Hosted Windows often supplies an 8.3 path under RUNNER~1.
+        # Use the runner's absolute scratch directory consistently for test fixtures.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --workspace --locked
 
       - name: Lint Rust workspace
