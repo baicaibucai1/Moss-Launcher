@@ -105,8 +105,8 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
   const skin = book.skinFor(account);
   const saved = book.wardrobes[id];
   const removed = book.removedOutfits[id];
-  const outfits = useMemo(() => listOutfits(saved ?? [], skin).filter((item) => !removed?.includes(item.key)),
-    [saved, removed, skin.url, skin.model, skin.autoDetect]);
+  const outfits = useMemo(() => listOutfits(saved ?? [], skin, book.localDefaults).filter((item) => !removed?.includes(item.key)),
+    [saved, removed, skin.url, skin.model, skin.autoDetect, book.localDefaults]);
   const [preview, setPreview] = useState<Outfit | null>(null);
   const [pending, setPending] = useState<Outfit | null>(null);
   const importOnly = useRef(false);

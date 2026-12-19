@@ -1893,6 +1893,11 @@ export async function setActiveServerAccount(cliUrl: string): Promise<void> {
   await invoke("set_active_server_account", { cliUrl });
 }
 
+export async function getLocalDefaultSkins(): Promise<{ name: string; bytes: number[] }[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke("get_local_default_skins");
+}
+
 export async function getServerAccountSkin(
   cliUrl: string,
 ): Promise<Uint8Array> {

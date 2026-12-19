@@ -241,6 +241,10 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
 
+**本机默认皮肤**
+
+Windows 桌面版在启动时读取 `%LOCALAPPDATA%\com.mossbridge.launcher\default-skins` 中的 PNG 文件。可使用 `01 - 名称.png` 这样的文件名排序。衣橱会显示这些本机预设，没有指定皮肤的账户默认使用第一张。没有有效文件时沿用内置皮肤。图片无需放进源码或安装包，也不会自动上传。
+
 **披风与鞘翅**
 
 点击右上角头像，选择账户并打开「披风与鞘翅」，导入自己的 PNG 材质。支持 64 × 32 及其整数倍，最大 1024 × 512、512 KiB。切换到「鞘翅」并选择「飞行」可查看展开效果。每个账户在本机单独保存一张自定义材质和穿戴状态。卸下会保留材质，移除自定义不会删除原文件。预览不会更改游戏内外观。

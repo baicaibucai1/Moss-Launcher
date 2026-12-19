@@ -16,8 +16,9 @@ export function makeOutfit(skin: Skin, name: string): Outfit {
   return { key: outfitKey(skin), name, skin, favorite: false };
 }
 
-export function listOutfits(saved: Outfit[], equipped: Skin) {
-  const presets = ["橙光", "松林", "雾蓝"].map((name, index) => makeOutfit(defaultSkin(index), name));
+export function listOutfits(saved: Outfit[], equipped: Skin, localDefaults: Outfit[] = []) {
+  const presets = localDefaults.length ? localDefaults
+    : ["橙光", "松林", "雾蓝"].map((name, index) => makeOutfit(defaultSkin(index), name));
   const items = new Map(presets.map((item) => [item.key, item]));
   for (const item of saved) items.set(item.key, item);
   const current = makeOutfit(equipped, "我的皮肤");

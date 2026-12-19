@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getServerAccountSkin, type ServerAccountView } from "../api";
+import { getLocalDefaultSkins, getServerAccountSkin, type ServerAccountView } from "../api";
 import { saveCape } from "../lib/capes";
 import { defaultSkin, readSkin, type Skin } from "../lib/skins";
 import { trackSession } from "../lib/playerProfile";
@@ -75,6 +75,7 @@ const examples: PlayerAccount[] = [
 export function useAccounts(controller: LauncherController) {
   const { settings, updateSettings, serverAccounts, serverAccount, accountStatus, tauriRuntime } = controller;
   const [data, setData] = useState(() => loadAccounts(settings.username.trim()));
+  const [localDefaults, setLocalDefaults] = useState<Outfit[]>([]);
   const [remote, setRemote] = useState<Record<string, Skin>>({});
   const [failed, setFailed] = useState<string[]>([]);
   const [storageError, setStorageError] = useState("");
@@ -92,6 +93,25 @@ export function useAccounts(controller: LauncherController) {
   if (!tauriRuntime) accounts.push(...examples);
 
   const playing = tauriRuntime && controller.derived.isRunning && controller.pid !== null;
+  useEffect(() => {
+    if (!tauriRuntime) return;
+    let disposed = false;
+    async function loadDefaults() {
+      const files = await getLocalDefaultSkins();
+      const decoded = await Promise.allSettled(files.map(async ({ name, bytes }) => {
+        const skin = await readSkin(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
+        return makeOutfit(skin, name.replace(/^\d+\s+-\s+/, "") || name);
+      }));
+      if (!disposed) {
+        setLocalDefaults(decoded.flatMap((result) => result.status === "fulfilled" ? [result.value] : []));
+      }
+    }
+    void loadDefaults().catch(() => {
+      if (!disposed) setStorageError("本机默认皮肤读取失败，已使用内置皮肤。");
+    });
+    return () => { disposed = true; };
+  }, [tauriRuntime]);
+
   useEffect(() => {
     if (playing && currentId) return trackSession(currentId);
   }, [playing, controller.pid, currentId]);
@@ -158,8 +178,9 @@ export function useAccounts(controller: LauncherController) {
     const serverSkin = item.server?.account.skin;
     if (serverSkin && remote[serverSkin.hash]) return { ...remote[serverSkin.hash], model: serverSkin.model };
     const saved = data.skins[item.id];
-    return typeof saved?.url === "string" && saved.url.startsWith("data:image/png;base64,")
-      ? saved : defaultSkin(item.variant);
+    if (typeof saved?.url === "string" && saved.url.startsWith("data:image/png;base64,")) return saved;
+    const hidden = data.removedOutfits[item.id];
+    return localDefaults.find((outfit) => !hidden?.includes(outfit.key))?.skin ?? defaultSkin(item.variant);
   }
 
   function updateWardrobe(id: string, entries: Outfit[], skins = data.skins) {
@@ -194,10 +215,10 @@ export function useAccounts(controller: LauncherController) {
   }
 
   return {
-    accounts, current: accounts.find((item) => item.id === currentId), offline, skinFor,
+    accounts, current: accounts.find((item) => item.id === currentId), offline, skinFor, localDefaults,
     changeSkin, removeOffline, setOfflineName, storageError, setStorageError, updateWardrobe,
     wardrobes: data.wardrobes, removedOutfits: data.removedOutfits, removeOutfit,
-    hasSkin: (item: PlayerAccount) => Boolean(item.server?.account.skin || data.skins[item.id]),
+    hasSkin: (item: PlayerAccount) => Boolean(item.server?.account.skin || data.skins[item.id] || localDefaults.length),
     failedSkin: (item: PlayerAccount) => failed.includes(item.server?.account.skin?.hash ?? ""),
   };
 }

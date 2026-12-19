@@ -3,6 +3,7 @@ mod content;
 mod crash;
 mod instances;
 mod library;
+mod local_skins;
 mod mod_batch;
 mod mod_presentation;
 mod mod_updates;
@@ -648,6 +649,7 @@ pub fn run() {
             library::list_minecraft_versions,
             library::get_game_source,
             library::set_game_source,
+            local_skins::get_local_default_skins,
             library::list_loader_versions,
             library::get_minecraft_version_java_major,
             content::search_content,
