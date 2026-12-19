@@ -2,7 +2,8 @@
 .instance-settings .instance-profile, .instance-settings .pref-line { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
 .instance-settings .instance-profile div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .instance-settings .instance-profile strong { font-size: 18px; }
-.instance-settings .instance-profile > span { color: var(--muted); background: var(--surface-sunken); font-size: 12px; border-radius: 20px; padding: 5px 10px; }
+.instance-settings .instance-profile > span:not(.instance-thumbnail) { color: var(--muted); background: var(--surface-sunken); font-size: 12px; border-radius: 20px; padding: 5px 10px; }
+.instance-settings .instance-profile .web-thumbnail { width: clamp(96px, 19vw, 156px); height: 60px; }
 .instance-settings small, .instance-settings p, .instance-settings details, .pref-scale {
   color: var(--muted); font-size: 13px; line-height: 1.55; display: block; margin-top: 4px; overflow-wrap: anywhere;
 }
@@ -28,7 +29,7 @@
 .instance-reset { margin-right: auto; font-size: 13px; }
 @media (max-width: 500px) {
   .instance-settings .instance-thumbnail { width: 64px; height: 48px; }
-  .instance-settings .instance-profile > span, .instance-settings nav svg { display: none; }
+  .instance-settings .instance-profile > span:not(.instance-thumbnail), .instance-settings nav svg { display: none; }
   .instance-settings nav { gap: 0; justify-content: space-between; }
   .modal-foot:has(.instance-reset) { gap: 8px; }
   .modal-foot:has(.instance-reset) .button { padding-inline: 10px; }

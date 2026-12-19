@@ -497,24 +497,34 @@ pub fn download_account_skin(cli_url: &str, skin: &AccountSkin) -> Result<Vec<u8
 }
 
 pub fn public_homepage(cli_url: &str) -> Result<Option<String>> {
-    let base = normalized_url(cli_url)?;
-    let url = endpoint(
-        &base,
+    public_text(
+        cli_url,
         mossbridge_protocol::HOME_PATH.trim_start_matches('/'),
-    )?;
+        "text/html",
+        mossbridge_protocol::MAX_HOME_BYTES,
+    )
+}
+
+pub fn public_logo(cli_url: &str) -> Result<Option<String>> {
+    public_text(cli_url, "v1/logo.svg", "image/svg+xml", 64 * 1024)
+}
+
+fn public_text(cli_url: &str, path: &str, mime_type: &str, limit: usize) -> Result<Option<String>> {
+    let base = normalized_url(cli_url)?;
+    let url = endpoint(&base, path)?;
     let client = http::server_client(&url, Duration::from_secs(3), Policy::none())?;
     let response = client.get(url).send()?;
-    let html = response
+    let expected_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|header| header.to_str().ok())
         .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"));
-    if response.status() != StatusCode::OK || !html {
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(mime_type));
+    if response.status() != StatusCode::OK || !expected_type {
         return Ok(None);
     }
-    let bytes = read_limited(response, mossbridge_protocol::MAX_HOME_BYTES)?;
-    let page = String::from_utf8(bytes).context("服务器首页需要使用 UTF-8 编码")?;
+    let bytes = read_limited(response, limit)?;
+    let page = String::from_utf8(bytes).context("服务器资源需要使用 UTF-8 编码")?;
     Ok((!page.trim().is_empty()).then_some(page))
 }
 
@@ -777,6 +787,44 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn public_logo_is_anonymous_bounded_and_never_follows_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let mime = "image/svg+xml; charset=utf-8";
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+        let fetch = |status: u16, content_type: &str, body: &[u8]| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/workshop/", listener.local_addr().unwrap());
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nLocation: /other\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let body = body.to_vec();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                assert_eq!(lines.next().unwrap(), "GET /workshop/v1/logo.svg HTTP/1.1");
+                for header in lines.take_while(|s| !s.is_empty()) {
+                    assert!(!header.to_ascii_lowercase().starts_with("authorization:"));
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+                // The client may close early for an oversized response.
+                let _ = stream.write_all(&body);
+            });
+            let result = super::public_logo(&url);
+            server.join().unwrap();
+            result
+        };
+        assert_eq!(fetch(200, mime, svg).unwrap().unwrap().as_bytes(), svg);
+        assert!(fetch(302, mime, svg).unwrap().is_none());
+        assert!(fetch(404, mime, svg).unwrap().is_none());
+        assert!(fetch(200, "text/html", svg).unwrap().is_none());
+        assert!(fetch(200, mime, &[0xff]).is_err());
+        assert!(fetch(200, mime, &vec![b'x'; 65537]).is_err());
+    }
 
     #[test]
     fn check_in_reads_without_posting_and_validates_confirmation() {

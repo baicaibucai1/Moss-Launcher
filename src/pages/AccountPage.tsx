@@ -15,6 +15,7 @@ import { Wardrobe } from "../components/Wardrobe";
 import { listOutfits, makeOutfit, outfitKey, rememberOutfit, type Outfit } from "../lib/wardrobe";
 import { accountTypes, type AccountBook, type PlayerAccount } from "../hooks/useAccounts";
 import type { LauncherController } from "../hooks/useLauncherState";
+import { useServerLogos } from "../hooks/useServerLogos";
 import { errorMessage } from "../lib/format";
 import { readSkin } from "../lib/skins";
 
@@ -29,6 +30,13 @@ export function AccountPage({ controller, book }: AccountProps) {
   const [working, setWorking] = useState(false);
   const [layered, setLayered] = useState(true);
   const { accounts, current, skinFor } = book;
+  const logos = useServerLogos(controller.serverAccounts.accounts);
+  function serverBadge({ server }: PlayerAccount) {
+    if (!server) return null;
+    const src = logos.get(server.cliUrl);
+    return src ? <img className="server-logo" src={src} alt="服务器标志"
+      title={server.server || server.cliUrl} draggable={false} /> : null;
+  }
   const selected = accounts.find((account) => account.id === selectedId) ?? current ?? accounts[0];
 
   function selectAccount(id: string | null) {
@@ -51,7 +59,9 @@ export function AccountPage({ controller, book }: AccountProps) {
                 aria-pressed={selected?.id === account.id} onClick={() => selectAccount(account.id)}>
                 <SkinFace skin={skinFor(account)} />
                 <span className="account-entry-copy">
-                  <strong>{account.name}</strong>
+                  <span className="account-entry-name">
+                    <strong>{account.name}</strong>{serverBadge(account)}
+                  </span>
                   <small>{accountTypes[account.kind]}</small>
                 </span>
                 {current?.id === account.id && <span className="account-check" title="当前启动账户">
@@ -72,7 +82,7 @@ export function AccountPage({ controller, book }: AccountProps) {
       <div className="account-workspace">
         {selected ? (
           <PlayerDetails key={selected.server ? `${selected.id}:${selected.server.account.accountId}` : selected.id} account={selected} book={book} controller={controller}
-            layered={layered} onToggle={() => setLayered((enabled) => !enabled)}
+            badge={serverBadge(selected)} layered={layered} onToggle={() => setLayered((enabled) => !enabled)}
             working={working} setWorking={setWorking} onRemoved={() => selectAccount(null)} />
         ) : (
           <div className="account-empty">
@@ -88,7 +98,8 @@ export function AccountPage({ controller, book }: AccountProps) {
   );
 }
 
-function PlayerDetails({ account, book, controller, working, setWorking, onRemoved, layered, onToggle }: AccountProps & {
+function PlayerDetails({ account, badge, book, controller, working, setWorking, onRemoved, layered, onToggle }: AccountProps & {
+  badge: React.ReactNode;
   layered: boolean;
   onToggle: () => void;
   account: PlayerAccount;
@@ -246,6 +257,7 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
         </div>
         <div className="player-name-row">
           <h2 title={name}><ScrollingName name={name} /></h2>
+          {badge}
           {!sample && (offline || server) && <button type="button" aria-label="修改游戏名" title="修改游戏名"
             className="account-icon" disabled={locked} onClick={() => { clearMessages(); setDraft(name); setDialog("rename"); }}>
             <EditIcon />

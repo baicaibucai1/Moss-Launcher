@@ -124,6 +124,8 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 
 服主可以将 [松林小报示例](docs/home.html) 复制到 `mossbridge-server serve` 的发布目录，与 `manifest.json` 同级，文件名为 `home.html`。CLI 每次请求读取该文件，修改后无需重启。这个接口公开访问，请勿写入私密信息。使用反向代理时也需转发 `/v1/home`。
 
+如需在账户列表和详情的玩家名旁标记服务器，请把[示例 Logo](docs/logo.svg) 或自制的正方形 SVG 放在同一发布目录，命名为 `logo.svg`（UTF-8，最大 64 KiB）。新版 CLI 通过公开的 `GET /v1/logo.svg` 提供图片，反向代理也需转发此路径。替换后重新进入账户页即可看到更新，未配置时不显示标记。
+
 服主可直接使用[飞艇工坊互动首页](docs/workshop-home.html)。在“跟随服务器”模式下，点击 `<button data-action="news" data-show="news">更新日志</button>` 会显示 `data-view="news"` 面板并隐藏同级面板。只写 `data-show` 可在页面内切换，断网后仍可浏览已加载的内容。每个面板标识应在页面内唯一。
 
 按钮的 `data-action` 必须匹配 `[a-z][a-z0-9_-]{0,47}`。反向代理需转发 `POST /v1/home/click`。请求体仅含按钮标识，如 `{"action":"news"}`。默认 CLI 记录普通点击并返回 `{}`。自建服务可返回 `label`（最多 32 个字符）、`disabled`（布尔值）和 `message`（最多 160 个字符）。消息以纯文本显示在 `<span data-feedback="news"></span>`，响应上限为 2 KiB。

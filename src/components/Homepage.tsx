@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getServerHomepage, isTauriRuntime, type HomeFeedback } from "../api";
-import type { Postcard } from "../lib/postcards";
+import { useCardImage, usePostcard } from "../lib/postcards";
 
 export const homeByteLimit = 1024 * 1024;
 const tags = new Set(`style main header footer nav section article aside div span p br hr h1 h2 h3 h4 h5 h6 button
@@ -129,7 +129,11 @@ export function HomeFrame({ page, title, onAction, status }: {
     referrerPolicy="no-referrer" title={title} srcDoc={page} />;
 }
 
-export function useHomePage(card: Postcard, id: string, address: string, manifestUrl: string | null, refresh: number) {
+export function useInstanceCover(id: string, address = "", manifestUrl: string | null = null, refresh = 0) {
+  const card = usePostcard(id);
+  const { src, focus, fallback } = useCardImage(card);
+  const [failed, setFailed] = useState<string>();
+  const image = !src || src === failed ? fallback : src;
   const [remote, setRemote] = useState<{ key: string; html: string | null }>();
   const key = JSON.stringify([id, address, manifestUrl]);
   useEffect(() => {
@@ -150,5 +154,24 @@ export function useHomePage(card: Postcard, id: string, address: string, manifes
   const serverHtml = remote?.key === key ? remote.html : null;
   const html = card.mode === "custom" ? card.html : card.mode === "server" ? serverHtml : null;
   const page = useMemo(() => html ? homeDocument(html) : null, [html]);
-  return page;
+  return { card, page, image, focus, onError: () => setFailed(image) };
+}
+
+export type InstanceCover = ReturnType<typeof useInstanceCover>;
+
+export function CoverThumbnail({ cover }: { cover: InstanceCover }) {
+  if (!cover.page) {
+    return <img className="instance-thumbnail" style={{ objectPosition: cover.focus }}
+      src={cover.image} onError={cover.onError} alt="" loading="lazy" />;
+  }
+  // Render the already sanitized document at desktop size without an action bridge.
+  return <span className="instance-thumbnail web-thumbnail" aria-hidden="true" inert>
+    <iframe title="首页缩略图" tabIndex={-1} sandbox="" referrerPolicy="no-referrer"
+      loading="lazy" srcDoc={cover.page} />
+  </span>;
+}
+
+export function InstanceThumbnail({ id }: { id: string }) {
+  const cover = useInstanceCover(id);
+  return <CoverThumbnail cover={cover} />;
 }

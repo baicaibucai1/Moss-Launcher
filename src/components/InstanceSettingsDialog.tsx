@@ -13,7 +13,7 @@ import {
 import { MemorySummary } from "./MemorySummary";
 import { resolveMemoryMb } from "../lib/settings";
 import { GAME_LANGUAGE_OPTIONS, type GameLanguage } from "../types";
-import { InstanceThumbnail } from "./PostcardEditor";
+import { CoverThumbnail, type InstanceCover } from "./Homepage";
 import { Modal, Notice } from "./Primitives";
 import { MemoryIcon, GearIcon, LayersIcon, CheckIcon } from "./Icons";
 import "./instance-settings.css";
@@ -58,10 +58,12 @@ function feedbackFromResult(
 
 export function InstanceSettingsDialog({
   instance,
+  cover,
   controller,
   onClose,
 }: {
   instance: GameInstance;
+  cover: InstanceCover;
   controller: LauncherController;
   onClose: () => void;
 }) {
@@ -275,7 +277,7 @@ export function InstanceSettingsDialog({
     >
       <div className="instance-settings">
         <div className="instance-profile">
-          <InstanceThumbnail id={instance.id} />
+          <CoverThumbnail cover={cover} />
           <div>
             <strong>{instance.name}</strong>
             <small>

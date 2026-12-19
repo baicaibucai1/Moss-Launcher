@@ -1,9 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { serverCheckIn, serverHomeClick, type GameInstance, type HomeFeedback } from "../api";
-import { useCardImage, usePostcard } from "../lib/postcards";
 import { readPlayRecord } from "../lib/playerProfile";
 import { ChevronRightIcon, ClockIcon, TrophyIcon } from "./Icons";
-import { HomeFrame, useHomePage } from "./Homepage";
+import { HomeFrame, type InstanceCover } from "./Homepage";
 
 const previewRecords: Record<string, { minutes: number; achievements: number }> = {
   default: { minutes: 128 * 60 + 36, achievements: 47 },
@@ -42,7 +41,7 @@ function WorldStats({ accountId, instanceId, imported }: { accountId?: string; i
   );
 }
 
-export function WorldPostcard({ instances, index, locked, accountId, onSwitch, address, manifestUrl,
+export function WorldPostcard({ instances, index, locked, accountId, onSwitch, address, manifestUrl, cover,
   refresh, children, serverAccountId, onBind, onSigned }: {
   serverAccountId: string | null;
   onBind: () => void;
@@ -52,17 +51,14 @@ export function WorldPostcard({ instances, index, locked, accountId, onSwitch, a
   manifestUrl: string | null;
   refresh: number;
   instances: GameInstance[];
+  cover: InstanceCover;
   index: number;
   locked: boolean;
   accountId?: string;
   onSwitch: (id: string) => void;
 }) {
   const current = instances[index];
-  const card = usePostcard(current?.id ?? "");
-  const page = useHomePage(card, current?.id ?? "", address, manifestUrl, refresh);
-  const { src, focus, fallback } = useCardImage(card);
-  const [failed, setFailed] = useState<string>();
-  const cover = !src || src === failed ? fallback : src;
+  const { card, page, image, focus, onError } = cover;
   const hasChoices = instances.length > 1;
   const offset = Math.min(Math.max(0, index - 2), Math.max(0, instances.length - 5));
   const move = (direction: number) => onSwitch(instances[(index + direction + instances.length) % instances.length].id);
@@ -78,8 +74,8 @@ export function WorldPostcard({ instances, index, locked, accountId, onSwitch, a
           ) : <HomeFrame page={page} title={`${current.name} · 自定义网页`} />
         ) : current && (
           <div className="world-image" key={current.id}>
-            <img src={cover} alt={current.name + "封面"} style={{ objectPosition: focus }} draggable={false}
-              onError={() => setFailed(cover)} />
+            <img src={image} alt={current.name + "封面"} style={{ objectPosition: focus }} draggable={false}
+              onError={onError} />
             <WorldStats key={accountId} accountId={accountId} instanceId={current.id}
               imported={accountId === card.achievementAccountId ? card.achievementSummary?.unlocked : undefined} />
           </div>

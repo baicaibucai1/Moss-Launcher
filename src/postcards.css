@@ -264,6 +264,17 @@
 .switch-choice svg { width: 18px; height: 18px; margin-left: auto; color: var(--orange); flex: none; }
 .server-description img { width: 40px; border-radius: 4px; }
 .instance-thumbnail { flex: none; object-fit: cover; height: 60px; width: 96px; border-radius: 5px; }
+.web-thumbnail { position: relative; display: block; overflow: hidden; background: var(--surface-sunken); pointer-events: none; }
+.web-thumbnail iframe {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 1000%;
+  height: 1000%;
+  border: 0;
+  transform-origin: top left;
+  transform: scale(.1);
+  pointer-events: none;
+}
 .switch-choice .instance-thumbnail { height: 42px; width: 66px; }
 .cover-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .cover-options button { color: var(--muted); font-size: 13px; }

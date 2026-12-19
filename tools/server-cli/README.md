@@ -170,6 +170,18 @@ https://<server>:<game-port + 1>/manifest.json
 
 例如游戏地址是 `mc.example.com:35383`，发布服务就应监听 `35384`。也可以把清单反向代理到 `https://<server>/.well-known/mossbridge.json`。
 
+### 可选的站点 Logo
+
+服主可以在发布根目录（与 `home.html` 同级）放置普通 UTF-8 文件 `logo.svg`。服务每次请求都会重新读取该文件，修改或删除后无需重启：
+
+```text
+https://<server>:<game-port + 1>/v1/logo.svg
+```
+
+- 仅支持公开 `GET` 与 `HEAD`；`PUT`、`POST` 等方法返回 `405`。文件缺失、非普通文件、符号链接或 Windows reparse point 返回 `404`，无效 UTF-8 或空白文件返回 `415`，超过 64 KiB 返回 `413`。
+- `GET` 返回原始 UTF-8 SVG，响应类型为 `image/svg+xml; charset=utf-8`，并附带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'`，禁止脚本执行和外部资源加载；`HEAD` 返回相同响应头但不返回正文。
+- 启动器只将 Logo 作为图片显示在已绑定的服务器账户名旁。未提供、无法访问或无法解码时不显示标记。替换文件后重新进入账户页即可查看。建议使用正方形、无脚本、无需外部资源的 SVG，参考[示例](../../docs/logo.svg)。
+
 ## 发布整合包目录
 
 实例管理可以从服务端 CLI 获取 `.mrpack` 整合包目录。把一个或多个 `.mrpack` 文件放在单独目录的顶层，然后启用目录接口：
@@ -327,7 +339,7 @@ target\release\mossbridge-server.exe pack `
 cargo test -p mossbridge-protocol -p mossbridge-server
 ```
 
-覆盖共享协议、路径冲突、URL 校验、构建、内容寻址、外部链接、篡改修复、HTTP 缓存头、目录列表关闭、账户模式、重名冲突、换绑令牌轮换、皮肤校验和未授权访问。
+覆盖共享协议、路径冲突、URL 校验、构建、内容寻址、外部链接、篡改修复、HTTP 缓存头、目录列表关闭、公开首页与站点 Logo 路由、账户模式、重名冲突、换绑令牌轮换、皮肤校验和未授权访问。
 
 ## Linux systemd
 

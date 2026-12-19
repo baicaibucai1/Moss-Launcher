@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,11 @@ const MAX_TARGET_BYTES: usize = 4 * 1024;
 const SERVER_VERSION: &str = "MossUpdate/0.2";
 const PACK_CATALOG_PATH: &str = "/v1/packs";
 const HOME_CLICK_PATH: &str = "/v1/home/click";
+const LOGO_PATH: &str = "/v1/logo.svg";
+const LOGO_NAME: &str = "logo.svg";
+const MAX_LOGO_BYTES: usize = 64 * 1024;
+const LOGO_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
+const LOGO_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
 const RANKING_MARKER: &str = "<!-- mossbridge:ranking -->";
 const RANKING_PAGE_SIZE: usize = 3;
 const MAX_RANKING_ENTRIES: usize = 30;
@@ -469,6 +474,13 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
             return send_method_not_allowed(stream, include_body);
         }
         return send_home(stream, &state.root, &state.accounts, include_body);
+    }
+
+    if path == LOGO_PATH {
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        return send_logo(stream, &state.root, include_body);
     }
 
     if path == HOME_CLICK_PATH {
@@ -1312,6 +1324,87 @@ fn send_home(
     )
 }
 
+fn open_logo(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const O_NOFOLLOW: i32 = 0o400000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn send_logo(stream: &mut TcpStream, root: &Path, include_body: bool) -> Result<()> {
+    let path = root.join(LOGO_NAME);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return send_error(stream, 404, "not found", include_body);
+    };
+    if is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return send_error(stream, 404, "not found", include_body);
+    }
+    let Ok(file) = open_logo(&path) else {
+        return send_error(stream, 404, "not found", include_body);
+    };
+    let Ok(metadata) = file.metadata() else {
+        return send_error(stream, 404, "not found", include_body);
+    };
+    if is_link_or_reparse(&metadata) || !metadata.is_file() {
+        return send_error(stream, 404, "not found", include_body);
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_LOGO_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("read logo")?;
+    if bytes.len() > MAX_LOGO_BYTES {
+        return send_error(stream, 413, "logo too large", include_body);
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return send_error(stream, 415, "expected UTF-8 SVG", include_body);
+    };
+    if text.trim().is_empty() {
+        return send_error(stream, 415, "expected UTF-8 SVG", include_body);
+    }
+    let bytes = text.into_bytes();
+    send_response_extra(
+        stream,
+        200,
+        "OK",
+        LOGO_CONTENT_TYPE,
+        &bytes,
+        "no-store",
+        &[("Content-Security-Policy".into(), LOGO_CSP.into())],
+        include_body,
+    )
+}
+
 fn send_error(
     stream: &mut TcpStream,
     status: u16,
@@ -1483,7 +1576,10 @@ fn hex_digit(value: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServeState, load_discovery, load_state, percent_decode, serve_listener};
+    use super::{
+        LOGO_CONTENT_TYPE, LOGO_CSP, LOGO_PATH, MAX_LOGO_BYTES, ServeState, load_discovery,
+        load_state, percent_decode, serve_listener,
+    };
     use crate::accounts::CheckInRankingEntry;
     use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse, parse_descriptor};
     use mossbridge_protocol::{AccountMode, AccountServerConfig, EnrollAccountResponse};
@@ -2012,6 +2108,132 @@ mod tests {
         assert_eq!(fetch().status, 415);
         fs::write(&home, vec![0; mossbridge_protocol::MAX_HOME_BYTES + 1]).unwrap();
         assert_eq!(fetch().status, 413);
+        stop_server(stop, handle);
+    }
+
+    fn padded_svg(total_bytes: usize) -> Vec<u8> {
+        let prefix = r#"<svg xmlns="http://www.w3.org/2000/svg"><title>"#;
+        let suffix = "</title></svg>";
+        let mut svg = String::with_capacity(total_bytes);
+        svg.push_str(prefix);
+        svg.push_str(&"x".repeat(total_bytes - prefix.len() - suffix.len()));
+        svg.push_str(suffix);
+        svg.into_bytes()
+    }
+
+    #[test]
+    fn logo_is_optional_bounded_raw_utf8_and_reloadable() {
+        let temporary = TemporaryDirectory::new("logo");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root.clone(),
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let logo = root.join("logo.svg");
+        let fetch = || request(address, "/v1/logo.svg");
+
+        let missing = fetch();
+        assert_eq!(missing.status, 404);
+        assert_eq!(missing.header("cache-control"), Some("no-store"));
+
+        let first = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>松林</title></svg>";
+        fs::write(&logo, first).unwrap();
+        let response = fetch();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, first.as_bytes());
+        assert_eq!(response.header("content-type"), Some(LOGO_CONTENT_TYPE));
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        assert_eq!(response.header("content-security-policy"), Some(LOGO_CSP));
+        assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            response.header("content-length"),
+            Some(first.len().to_string().as_str())
+        );
+
+        let head = request_empty(address, "HEAD", LOGO_PATH, "");
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+        assert_eq!(
+            head.header("content-length"),
+            Some(first.len().to_string().as_str())
+        );
+        assert_eq!(head.header("content-type"), Some(LOGO_CONTENT_TYPE));
+        assert_eq!(head.header("content-security-policy"), Some(LOGO_CSP));
+        assert_eq!(head.header("x-content-type-options"), Some("nosniff"));
+
+        let updated = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>更新</title></svg>";
+        fs::write(&logo, updated).unwrap();
+        assert_eq!(fetch().body, updated.as_bytes());
+
+        let exact_limit = padded_svg(MAX_LOGO_BYTES);
+        fs::write(&logo, &exact_limit).unwrap();
+        let response = fetch();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, exact_limit);
+
+        fs::write(&logo, padded_svg(MAX_LOGO_BYTES + 1)).unwrap();
+        assert_eq!(fetch().status, 413);
+
+        fs::write(&logo, []).unwrap();
+        assert_eq!(fetch().status, 415);
+        fs::write(&logo, b" \r\n\t").unwrap();
+        assert_eq!(fetch().status, 415);
+        fs::write(&logo, [255]).unwrap();
+        assert_eq!(fetch().status, 415);
+
+        fs::write(&logo, first).unwrap();
+        assert_eq!(request_json(address, "PUT", LOGO_PATH, "", "").status, 405);
+        assert_eq!(request_json(address, "POST", LOGO_PATH, "", "").status, 405);
+        assert_eq!(request(address, "/logo.svg").status, 404);
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn logo_rejects_symbolic_links() {
+        let temporary = TemporaryDirectory::new("logo-link");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let outside = temporary.path().join("outside.svg");
+        fs::write(
+            &outside,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><title>outside</title></svg>"#,
+        )
+        .unwrap();
+        let logo = root.join("logo.svg");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &logo).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &logo).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if !linked {
+            return;
+        }
+
+        let state = load_state(
+            root,
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let response = request(address, LOGO_PATH);
+        assert_eq!(response.status, 404);
+        assert_ne!(response.body, fs::read(&outside).unwrap());
+
         stop_server(stop, handle);
     }
 

@@ -70,6 +70,9 @@
   text-overflow: ellipsis;
 }
 .account-entry-copy strong { font-size: 15px; font-weight: 600; }
+.account-entry-name { display: flex; align-items: center; gap: 5px; }
+.server-logo { flex: none; width: 16px; height: 16px; object-fit: contain; }
+.player-name-row .server-logo { width: 23px; height: 23px; margin-left: 2px; }
 .account-entry-copy small, .login-methods small { color: var(--muted); font-size: 12px; }
 
 .skin-face, .skin-face > span {

@@ -17,11 +17,6 @@ const starter = `<style>
   <p>沿河修一条铁路，把村庄和家连起来。</p>
 </details>`;
 
-export function InstanceThumbnail({ id }: { id: string }) {
-  const { src, focus } = useCardImage(usePostcard(id));
-  return <img className="instance-thumbnail" style={{ objectPosition: focus }} src={src} alt="" loading="lazy" />;
-}
-
 export function PostcardEditor({ instance, accounts = [], onClose }: { instance: GameInstance; accounts?: Array<{ id: string; name: string }>; onClose: () => void }) {
   const saved = usePostcard(instance.id);
   const [draft, setDraft] = useState<Postcard>();

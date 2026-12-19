@@ -6,7 +6,8 @@ import {
 } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { LOADER_LABELS } from "../lib/format";
-import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
+import { PostcardEditor } from "../components/PostcardEditor";
+import { InstanceThumbnail } from "../components/Homepage";
 import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { savePostcard } from "../lib/postcards";

@@ -2576,6 +2576,10 @@ export function getServerHomepage(address: string, manifestUrl: string | null) {
   return invoke<string | null>("get_server_homepage", { address, manifestUrl });
 }
 
+export function getServerAccountLogo(cliUrl: string) {
+  return invoke<string | null>("get_server_account_logo", { cliUrl });
+}
+
 export interface CheckInStatus {
   checkedIn: boolean;
   streak: number;

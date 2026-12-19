@@ -13,7 +13,8 @@ import {
 import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
 import { EmptyState, Field, KeyValueList, Modal, Notice } from "../components/Primitives";
 import { HttpSourceNotice, LaunchNotices } from "../components/LaunchNotices";
-import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
+import { PostcardEditor } from "../components/PostcardEditor";
+import { CoverThumbnail, InstanceThumbnail, useInstanceCover } from "../components/Homepage";
 import { InstanceSettingsDialog } from "../components/InstanceSettingsDialog";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { WorldPostcard } from "../components/WorldPostcard";
@@ -53,6 +54,8 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const index = instances.findIndex((instance) => instance.id === activeInstance?.id);
   const hasServer = activeServerAddress.length > 0;
   const manifest = hasServer && !serverAddressPending && serverSync.data?.supported ? serverSync.data : null;
+  const homeAddress = serverAddressPending ? "" : activeServerAddress;
+  const cover = useInstanceCover(activeInstance?.id ?? "", homeAddress, manifest?.manifestUrl ?? null, homeRefresh);
   const serverName = manifest?.name?.trim();
   const stats = tauriRuntime ? (hasServer ? serverStatus.data : null) : previewStats[index];
   const offline = hasServer && serverStatus.phase === "offline";
@@ -147,7 +150,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
   return (
     <div className="page-overview">
       <WorldPostcard instances={instances} index={index} locked={locked}
-        address={serverAddressPending ? "" : activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null} refresh={homeRefresh}
+        cover={cover} address={homeAddress} manifestUrl={manifest?.manifestUrl ?? null} refresh={homeRefresh}
         serverAccountId={serverAccount?.server?.toLowerCase() === activeServerAddress.toLowerCase()
           ? serverAccount.account.accountId : null}
         onBind={() => setDialog("bind")} onSigned={() => setHomeRefresh(value => value + 1)}
@@ -225,7 +228,8 @@ export function OverviewPage({ controller, onNavigate, book }: {
           onSelect={() => setHomeRefresh(value => value + 1)} onClose={() => setDialog(null)} />
       )}
       {dialog === "manage" && activeInstance && (
-        <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance} onClose={() => setDialog(null)} />
+        <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance}
+          cover={cover} onClose={() => setDialog(null)} />
       )}
       {(dialog === "mods" || dialog === "downloads") && activeInstance && (
         <InstanceModsDialog downloads={dialog === "downloads"} instance={activeInstance} open onClose={() => setDialog(null)} />
@@ -239,7 +243,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
         {dialog === "switch" && instances.map((instance) => (
           <button type="button" className="switch-choice" key={instance.id} disabled={locked}
             aria-current={instance.id === activeInstance?.id ? "true" : undefined} onClick={() => switchTo(instance.id)}>
-            <InstanceThumbnail id={instance.id} />
+            {instance.id === activeInstance.id ? <CoverThumbnail cover={cover} /> : <InstanceThumbnail id={instance.id} />}
             <span>{instance.name}<small>{instance.minecraftVersion} · {instance.loader ? LOADER_LABELS[instance.loader.kind] : "Vanilla"}</small></span>
             {instance.id === activeInstance?.id && <CheckIcon />}
           </button>

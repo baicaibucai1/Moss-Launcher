@@ -479,6 +479,29 @@ pub async fn server_home_click(
 }
 
 #[tauri::command]
+pub async fn get_server_account_logo(
+    state: State<'_, AppState>,
+    cli_url: String,
+) -> Result<Option<String>, String> {
+    let cli_url = normalize_cli_url(&cli_url).map_err(|error| error.to_string())?;
+    if state
+        .server_accounts
+        .read()
+        .map_err(|_| "服务器账户状态锁已损坏")?
+        .find(&cli_url)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::server_account::public_logo(&cli_url)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn get_server_homepage(
     state: State<'_, AppState>,
     address: String,
