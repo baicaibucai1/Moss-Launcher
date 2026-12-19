@@ -241,6 +241,18 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
 
+**披风与鞘翅**
+
+点击右上角头像，选择账户并打开「披风与鞘翅」，导入自己的 PNG 材质。支持 64 × 32 及其整数倍，最大 1024 × 512、512 KiB。切换到「鞘翅」并选择「飞行」可查看展开效果。每个账户在本机单独保存一张自定义材质和穿戴状态。卸下会保留材质，移除自定义不会删除原文件。预览不会更改游戏内外观。
+
+**使用邀请码加入服务器**
+
+1. 请服主私下发来 CLI 地址和一次性邀请码。地址示例为 `play.example.com:35386`，省略协议时默认 HTTPS。
+2. 打开「实例列表 → 创建实例 → 从服务器获取」，填入两项。首次注册时可直接编辑预填的「游戏名」，使用 3–16 位英文字母、数字或下划线。点击「绑定并获取整合包」，重名时可保留邀请码重新取名。绑定后请展开并保存换绑码。
+3. 下载服主指定的整合包，确认创建。游戏地址、版本、加载器和自动进服设置来自服务器。再次连接时邀请码可留空，同一设备会复用已绑定账户。
+
+服主应分别公布游戏端口和 CLI 的 HTTPS 端口。建议将 CLI 设为游戏端口加一，便于启动器自动发现更新。把公网游戏地址写入项目配置及整合包，重新发布清单并生成整合包。只向玩家发送 CLI 地址和单人邀请码，长期访问密钥由服主保管。详见[服务端 CLI](tools/server-cli/README.md)。
+
 点击右上角头像管理服务器账户。服务端 CLI 的 `offline`、`managed`、`mixed` 模式都可以登记账户，`managed` 必须配置访问密钥。创建时会显示一次 6 位换绑码，设备令牌保存在 Windows 凭据管理器。托管账户支持改名、换绑和 PNG 皮肤上传，`mixed` 模式仍允许游客按原名进入。稳定 UUID 需要部署 [`server-bridge`](server-bridge/README.md)，否则原版离线服务端仍会按游戏名计算 UUID。原版客户端不接受未签名的服务器皮肤，因此皮肤目前只在启动器中预览。详见 [服务器账户与皮肤](docs/accounts.md)。
 
 微软登录需要自有 Azure 应用 client ID。可在账户页填写 Azure 应用 ID，也可设置 `MOSSBRIDGE_MS_CLIENT_ID` 或在构建时提供同名环境变量。登录只把 refresh token 与公开档案写入 Windows Credential Manager，access token 仅存在内存中。Minecraft Services 对新 Azure 应用有独立准入要求，具体配置与验证方法见 [微软登录](docs/microsoft-auth.md)。

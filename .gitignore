@@ -11,6 +11,8 @@
 /.chrome-profile
 /.edge-profile
 /.tmp
+/src/assets/migrator-elytra.png
+/default-skins/
 *.log
 *.part-*
 Thumbs.db

@@ -195,6 +195,11 @@
 .skin-instructions svg { width: 16px; height: 16px; }
 
 .player-info { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; overflow-wrap: anywhere; container-type: inline-size; }
+@media (min-width: 731px) {
+  .player-details { min-height: 356px; grid-template-rows: minmax(0, 1fr); }
+  .player-info { max-height: 100%; overflow-y: auto; scrollbar-width: thin; padding-right: 5px; }
+  .player-info > * { flex-shrink: 0; }
+}
 .player-passport { position: relative; width: 100%; display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr); }
 .personal-seal { position: absolute; top: 0; right: 0; width: clamp(54px, 24cqw, 80px); color: #313131; }
 .personal-seal text { transform-origin: center; transform: rotate(12deg); }
@@ -213,7 +218,51 @@
 .passport-stats div + div { padding-left: 18px; border-left: 1px solid var(--border); }
 .passport-stats dt { color: var(--muted); font-size: 12px; }
 .passport-stats dd { font-size: 14px; margin-top: 3px; font-weight: 550; }
-.wardrobe { width: 100%; border-top: 1px solid var(--border); padding-top: 10px; }
+.appearance-tabs {
+  display: flex;
+  gap: 22px;
+  width: 100%;
+  border-bottom: 1px solid var(--border);
+}
+.appearance-tabs button {
+  font-size: 14px;
+  padding: 5px 0 9px;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.appearance-tabs button[aria-pressed="true"] { color: var(--text); font-weight: 600; border-color: var(--orange); }
+.appearance-tabs button:hover { color: var(--text); }
+.cape-settings { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; width: 100%; }
+.cape-heading { display: flex; align-items: center; justify-content: space-between; }
+.cape-heading h3 { font-size: 15px; font-weight: 600; }
+.cape-heading button { color: var(--muted); font-size: 13px; }
+.cape-heading button:hover { color: var(--text); }
+.cape-heading .cape-remove { margin-left: auto; margin-right: 12px; font-size: 12px; }
+.cape-heading .cape-remove:hover { color: var(--danger); }
+.cape-swatch {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) 16px;
+  gap: 13px;
+  align-items: center;
+  padding: 12px 14px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.cape-swatch:hover { background: var(--surface-soft); }
+.cape-swatch[aria-pressed="true"] { background: #fff7ef; border-color: #ffc497; }
+.cape-swatch svg { width: 16px; height: 16px; color: var(--orange); }
+.cape-swatch strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+.cape-swatch small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.cape-thumbnail {
+  width: 30px;
+  height: 48px;
+  background-size: 192px 96px;
+  background-position: -3px -3px;
+  image-rendering: pixelated;
+}
+.wardrobe { width: 100%; }
 .wardrobe header, .outfit-row, .wardrobe-rename { display: flex; align-items: center; gap: 6px; }
 .wardrobe header .account-icon { width: 22px; }
 .wardrobe h3 { font-size: 15px; margin-right: auto; font-weight: 600; }
@@ -344,6 +393,8 @@
   .account-operations { margin-top: 0; }
 }
 @media (min-width: 731px) and (max-height: 705px) {
+  .cape-settings { gap: 8px; }
+  .cape-swatch { padding: 7px 12px; }
   .app-main.is-accounts { padding-block: 8px 12px; gap: 8px; }
   .player-info { gap: 7px; }
   .player-passport { gap: 2px; }

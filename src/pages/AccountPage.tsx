@@ -7,6 +7,9 @@ import { AddAccountDialog } from "../components/AddAccountDialog";
 import { CheckIcon, EditIcon, PlusIcon, RefreshIcon, Spinner, TrashIcon, UploadIcon } from "../components/Icons";
 import { Field, Modal, Notice } from "../components/Primitives";
 import { SkinFace, SkinPreview } from "../components/SkinPreview";
+import { CapeSettings } from "../components/CapeSettings";
+import { ScrollingName } from "../components/ScrollingName";
+import { equippedCape, loadCape } from "../lib/capes";
 import { PlayerPassport } from "../components/PlayerPassport";
 import { Wardrobe } from "../components/Wardrobe";
 import { listOutfits, makeOutfit, outfitKey, rememberOutfit, type Outfit } from "../lib/wardrobe";
@@ -68,7 +71,7 @@ export function AccountPage({ controller, book }: AccountProps) {
       </aside>
       <div className="account-workspace">
         {selected ? (
-          <PlayerDetails key={selected.id} account={selected} book={book} controller={controller}
+          <PlayerDetails key={selected.server ? `${selected.id}:${selected.server.account.accountId}` : selected.id} account={selected} book={book} controller={controller}
             layered={layered} onToggle={() => setLayered((enabled) => !enabled)}
             working={working} setWorking={setWorking} onRemoved={() => selectAccount(null)} />
         ) : (
@@ -94,6 +97,10 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
   onRemoved: () => void;
 }) {
   const { server, name, sample, kind, id } = account;
+  const capeOwner = server ? `${id}:${server.account.accountId}` : id;
+  const [capes, setCapes] = useState(() => loadCape(capeOwner));
+  const cape = useMemo(() => equippedCape(capes), [capes]);
+  const [showCape, setShowCape] = useState(false);
   const { accountBusy, derived, updateSettings, refreshServerAccounts, handleMicrosoftSignOut } = controller;
   const skin = book.skinFor(account);
   const saved = book.wardrobes[id];
@@ -229,7 +236,8 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
   const provider = sample ?? (server ? server.server || server.cliUrl : kind === "microsoft" ? "Minecraft Java" : "此设备");
   return (
     <div className="player-details">
-      <SkinPreview name={name} skin={skin} preview={preview} model={appliedModel} onDetect={setModel} layered={layered} onToggle={onToggle} />
+      <SkinPreview name={name} skin={skin} preview={preview} model={appliedModel} onDetect={setModel}
+        layered={layered} onToggle={onToggle} cape={cape} showBack={showCape} />
       <div className="player-info">
         <div className="player-passport">
         <div className="player-status">
@@ -237,7 +245,7 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
             isServerSelected ? "服务器首选账户" : offline && book.offline?.id === id ? "首选离线账户" : "账户详情"}
         </div>
         <div className="player-name-row">
-          <h2 title={name}>{name}</h2>
+          <h2 title={name}><ScrollingName name={name} /></h2>
           {!sample && (offline || server) && <button type="button" aria-label="修改游戏名" title="修改游戏名"
             className="account-icon" disabled={locked} onClick={() => { clearMessages(); setDraft(name); setDialog("rename"); }}>
             <EditIcon />
@@ -250,6 +258,15 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
           {offline ? (controller.serverAccount || controller.accountStatus.profile ? "设为首选离线账户" : "设为当前账户") : "设为服务器首选"}
         </button>}
         {server && !active && <p className="account-caption">切换至对应服务器时使用此身份。</p>}
+        <div className="appearance-tabs" role="group" aria-label="角色外观">
+          <button type="button" aria-pressed={!showCape} onClick={() => setShowCape(false)}>皮肤</button>
+          <button type="button" aria-pressed={showCape} onClick={() => { setPreview(null); setShowCape(true); }}>
+            披风与鞘翅
+          </button>
+        </div>
+        {showCape ? (
+          <CapeSettings accountId={capeOwner} wardrobe={capes} onChange={setCapes} disabled={working} />
+        ) : <>
         <Wardrobe entries={outfits} equipped={outfitKey(skin)} disabled={locked} onPreview={setPreview}
           onWear={wear} onImport={() => upload(true)} onChange={saveOutfit}
           onRemove={(key) => { clearMessages(); setPreview(null); return book.removeOutfit(id, key); }} />
@@ -271,6 +288,7 @@ function PlayerDetails({ account, book, controller, working, setWorking, onRemov
           </div>
           <p className="account-caption">PNG · 64 × 64 或 64 × 32<br />{server ? "上传至该服务器，供启动器预览。" : "仅用于本机头像与角色预览。"}</p>
         </div>
+        </>}
         {book.failedSkin(account) && <p role="alert" className="field-error">未能读取皮肤，暂时显示默认角色。</p>}
         {!dialog && err && <p role="alert" className="field-error">{err}</p>}
         {message && <p role="status" className="account-caption">{message}</p>}

@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { SkinViewer } from "skinview3d";
 import type { SkinModel } from "../api";
 import type { Skin } from "../lib/skins";
 import type { attachSkinLayers } from "../lib/skinLayers";
 import type { Outfit } from "../lib/wardrobe";
+import type { Cape } from "../lib/capes";
 import { LayersIcon, PauseIcon, PlayIcon, RefreshIcon, RotateIcon, Spinner } from "./Icons";
 
 const poses = { idle: "站立", walk: "行走", run: "奔跑", fly: "飞行" };
@@ -19,8 +20,10 @@ export function SkinFace({ skin }: { skin: Skin }) {
   return <span className="skin-face" aria-hidden="true" style={face(8)}><span style={face(40)} /></span>;
 }
 
-export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, preview }: {
+export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, preview, cape, showBack }: {
   skin: Skin;
+  cape: Cape | null;
+  showBack: boolean;
   preview: Outfit | null;
   name: string;
   model: SkinModel;
@@ -41,6 +44,7 @@ export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, pr
   const [spinning, setSpinning] = useState(false);
   const [background, setBackground] = useState<keyof typeof backgrounds>("paper");
   const [failedUrl, setFailedUrl] = useState("");
+  const [capeFailed, setCapeFailed] = useState(false);
   const fit = useRef<() => void>(() => {});
   const displayed = preview?.skin ?? skin;
   const visibleModel = preview ? preview.skin.model : model;
@@ -77,7 +81,8 @@ export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, pr
         if (!width || !height) return;
         view.setSize(width, height);
         const flying = view.animation instanceof kit.FlyingAnimation;
-        const widthFactor = flying ? .9 : 1.4;
+        const wings = view.playerObject.backEquipment === "elytra";
+        const widthFactor = wings ? (flying ? .64 : 1.02) : flying ? .9 : 1.4;
         view.zoom = Math.min(flying ? .7 : .86, widthFactor * width / height, 540 / height);
         view.controls.position0.setFromSphericalCoords(view.camera.position.length(), 1.42, .42);
         draw();
@@ -142,18 +147,41 @@ export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, pr
     view.render();
   }, [state, paused, spinning, motion]);
 
-  const orient = (direction: "front" | "flight") => {
+  useEffect(() => {
+    const view = viewer.current;
+    if (!view || state !== "ready") return;
+    setCapeFailed(false);
+    view.loadCape(null);
+    fit.current();
+    if (!cape) return;
+    let cancelled = false;
+    const image = new Image();
+    image.src = cape.url;
+    void image.decode().then(() => {
+      if (cancelled) return;
+      view.loadCape(image, { backEquipment: cape.mode });
+      fit.current();
+    }).catch(() => {
+      if (!cancelled) setCapeFailed(true);
+    });
+    return () => { cancelled = true; };
+  }, [state, cape]);
+
+  const orient = useCallback((direction: "front" | "flight" | "back") => {
     setSpinning(false);
     const view = viewer.current;
     if (!view) return;
     view.playerWrapper.rotation.y = 0;
     const pitch = direction === "flight" ? .84 : 1.42;
-    const yaw = direction === "flight" ? 2.55 : .42;
+    const yaw = direction === "flight" ? 2.55 : direction === "back" ? Math.PI - .24 : .42;
     view.camera.position.setFromSphericalCoords(view.camera.position.length(), pitch, yaw);
     view.controls.update();
     view.render();
-  };
-  const reset = () => orient(motion === "fly" ? "flight" : "front");
+  }, []);
+  useEffect(() => {
+    if (state === "ready") orient(motion === "fly" ? "flight" : showBack ? "back" : "front");
+  }, [showBack, state, orient, motion === "fly"]);
+  const reset = () => orient(motion === "fly" ? "flight" : showBack ? "back" : "front");
   return (
     <div className={`skin-stage stage-${background} motion-${motion}`}>
       <div className="stage-swatches" role="group" aria-label="预览背景">
@@ -191,13 +219,12 @@ export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, pr
       {(state === "error" || failedUrl === displayed.url) && <div className="skin-fallback" role="status"><SkinFace skin={displayed} />无法加载 3D 预览</div>}
       {state === "ready" && <>
         {preview && <span className="fitting-label">试穿 · {preview.name}</span>}
+        {capeFailed && <span role="alert" className="fitting-label">无法加载披风，请重新导入</span>}
         <div className="skin-controls">
           <div className="pose-row" role="group" aria-label="角色动作">
             {(Object.keys(poses) as Motion[]).map((pose) => (
               <button type="button" key={pose} aria-pressed={motion === pose} onClick={() => {
                 setMotion(pose); setPaused(false);
-                if (pose === "fly") orient("flight");
-                else if (motion === "fly") orient("front");
               }}>{poses[pose]}</button>
             ))}
           </div>

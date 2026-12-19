@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getServerAccountSkin, type ServerAccountView } from "../api";
+import { saveCape } from "../lib/capes";
 import { defaultSkin, readSkin, type Skin } from "../lib/skins";
 import { trackSession } from "../lib/playerProfile";
 import { makeOutfit, outfitKey, rememberOutfit, type Outfit } from "../lib/wardrobe";
@@ -145,6 +146,11 @@ export function useAccounts(controller: LauncherController) {
     delete removedOutfits[id];
     if (!save({ offline: next, skins, wardrobes, removedOutfits })) return false;
     if (id === offline?.id) updateSettings({ username: next[0]?.name ?? "" });
+    try {
+      saveCape(id, null);
+    } catch {
+      setStorageError("账户已移除，但无法清理其披风数据，请检查本地存储。");
+    }
     return true;
   }
 
