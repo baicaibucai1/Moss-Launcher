@@ -161,6 +161,20 @@ fn regression_year_based_versions_keep_only_recognized_minecraft_formats() {
 }
 
 #[test]
+fn launcher_version_accepts_both_brand_names_with_numeric_versions_only() {
+    let preview = prepare_preview(
+        context(),
+        request(DiagnosticKind::CrashReport),
+        b"Moss version: 0.1.4\nMossbridge version: 0.1.3\nMoss version: 1.PlayerName\n",
+        NOW,
+    )
+    .unwrap();
+    assert!(preview.text().contains("Moss version: 0.1.4"));
+    assert!(preview.text().contains("Mossbridge version: 0.1.3"));
+    assert!(!preview.text().contains("PlayerName"));
+}
+
+#[test]
 fn numeric_version_cores_reject_mixed_arbitrary_names() {
     let valid = b"Minecraft version: 1.21.1\nMinecraft version: 24w14a\nMinecraft version: 1.21.1-pre1\nMinecraft version: 1.21.1-rc1\nJava version: 21.0.4\nJava version: 17.0.12\nJava version: 1.8.0_421\nFabric Loader: 0.16.10\nFabric Loader: 0.16.10-beta.1\nNeoForge version: 21.1.268\nForge version: 1.20.1-47.2.0\n";
     let preview =

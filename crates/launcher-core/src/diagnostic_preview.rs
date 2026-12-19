@@ -759,10 +759,10 @@ fn sanitize_exception(line: &str) -> Option<String> {
     if !safe_java_symbol(class, false) {
         return None;
     }
-    if !contextual
-        && !(class.ends_with("Exception")
-            || class.ends_with("Error")
-            || class.ends_with("Throwable"))
+    if !(contextual
+        || class.ends_with("Exception")
+        || class.ends_with("Error")
+        || class.ends_with("Throwable"))
     {
         return None;
     }
@@ -777,6 +777,7 @@ fn sanitize_version(line: &str) -> Option<String> {
         "Forge version",
         "Fabric Loader",
         "Quilt Loader",
+        "Moss version",
         "Mossbridge version",
     ];
     for label in LABELS {
@@ -817,7 +818,7 @@ fn safe_version_for_label(label: &str, value: &str) -> bool {
         "Minecraft version" => safe_minecraft_version(value),
         "NeoForge version" | "Forge version" => safe_loader_version(value),
         "Fabric Loader" | "Quilt Loader" => safe_loader_version(value),
-        "Mossbridge version" => safe_dotted_version(value),
+        "Moss version" | "Mossbridge version" => safe_dotted_version(value),
         _ => false,
     }
 }
