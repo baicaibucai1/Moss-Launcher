@@ -26,7 +26,7 @@ export function UpdateBanner({
   return (
     <Notice
       tone={status === "error" ? "danger" : "info"}
-      title={`Mossbridge ${update.version} 已发布`}
+      title={`Moss 启动器 ${update.version} 已发布`}
       role="status"
       action={
         <div className="banner-actions">

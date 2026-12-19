@@ -83,7 +83,7 @@ fn lookup(title: String) -> Option<WikiEntry> {
         return None;
     }
     let client = reqwest::blocking::Client::builder()
-        .user_agent("Mossbridge/0.1.4")
+        .user_agent("Moss/0.1.4")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(7))
         .build()

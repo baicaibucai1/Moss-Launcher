@@ -1,6 +1,6 @@
 # 微软登录
 
-Mossbridge 使用标准 OAuth 2.0 设备码流程，不内置任何第三方启动器的 client ID，也不使用 client secret。
+Moss 启动器使用标准 OAuth 2.0 设备码流程，不内置任何第三方启动器的 client ID，也不使用 client secret。
 
 ## Azure 应用
 

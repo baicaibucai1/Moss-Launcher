@@ -157,10 +157,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
-          MOSSBRIDGE_VERSION: ${{ steps.release_meta.outputs.version }}
+          MOSS_VERSION: ${{ steps.release_meta.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $installerName = "Mossbridge_${env:MOSSBRIDGE_VERSION}_x64-setup.exe"
+          $installerName = "Moss_${env:MOSS_VERSION}_x64-setup.exe"
           $installer = Join-Path $PWD "target/release/bundle/nsis/$installerName"
           $launcherCli = Join-Path $PWD "target/release/launcher-cli.exe"
           $serverCli = Join-Path $PWD "target/release/mossbridge-server.exe"
@@ -248,7 +248,7 @@ jobs:
     permissions:
       contents: read
     env:
-      MOSSBRIDGE_VERSION: ${{ needs.windows.outputs.version }}
+      MOSS_VERSION: ${{ needs.windows.outputs.version }}
       RELEASE_TAG: ${{ github.ref_name }}
     outputs:
       version: ${{ needs.windows.outputs.version }}
@@ -285,7 +285,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:MOSSBRIDGE_VERSION
+          $version = $env:MOSS_VERSION
           $configVersion = (Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
           $packageVersion = (Get-Content "package.json" -Raw | ConvertFrom-Json).version
           if ($configVersion -ne $version) {
@@ -295,7 +295,7 @@ jobs:
             throw "Version mismatch in signing job: package.json=$packageVersion expected=$version"
           }
 
-          $installerName = "Mossbridge_${version}_x64-setup.exe"
+          $installerName = "Moss_${version}_x64-setup.exe"
           $sourceDirectory = Join-Path $PWD "unsigned-artifacts"
           $sourceInstaller = Join-Path $sourceDirectory $installerName
           $artifactDirectory = Join-Path $PWD "release-artifacts"
@@ -335,8 +335,8 @@ jobs:
             throw "TAURI_SIGNING_PRIVATE_KEY must be an environment secret in the protected release environment."
           }
 
-          $version = $env:MOSSBRIDGE_VERSION
-          $installer = Join-Path $PWD "release-artifacts/Mossbridge_${version}_x64-setup.exe"
+          $version = $env:MOSS_VERSION
+          $installer = Join-Path $PWD "release-artifacts/Moss_${version}_x64-setup.exe"
           $signature = "$installer.sig"
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
             throw "Installer to sign is missing: $installer"
@@ -358,8 +358,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:MOSSBRIDGE_VERSION
-          $installerName = "Mossbridge_${version}_x64-setup.exe"
+          $version = $env:MOSS_VERSION
+          $installerName = "Moss_${version}_x64-setup.exe"
           $installer = Join-Path $PWD "release-artifacts/$installerName"
           $signature = "$installer.sig"
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
@@ -422,7 +422,7 @@ jobs:
           INSTALLER_NAME: ${{ steps.stage.outputs.installer_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:MOSSBRIDGE_VERSION
+          $version = $env:MOSS_VERSION
           $tag = $env:RELEASE_TAG
           $installerName = $env:INSTALLER_NAME
           $artifactDirectory = Join-Path $PWD "release-artifacts"
@@ -452,7 +452,7 @@ jobs:
           $downloadUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$installerName"
           $latest = [ordered]@{
             version = $version
-            notes = "Mossbridge $version"
+            notes = "Moss $version"
             pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{
@@ -547,11 +547,11 @@ jobs:
       - name: Validate release artifact set and checksums
         shell: pwsh
         env:
-          MOSSBRIDGE_VERSION: ${{ needs.sign-release.outputs.version }}
+          MOSS_VERSION: ${{ needs.sign-release.outputs.version }}
           INSTALLER_NAME: ${{ needs.sign-release.outputs.installer_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:MOSSBRIDGE_VERSION
+          $version = $env:MOSS_VERSION
           $installerName = $env:INSTALLER_NAME
           $tag = $env:GITHUB_REF_NAME
           $artifactDirectory = Join-Path $PWD "release-artifacts"
@@ -640,7 +640,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Mossbridge ${{ needs.sign-release.outputs.version }}
+          name: Moss ${{ needs.sign-release.outputs.version }}
           files: |
             release-artifacts/${{ needs.sign-release.outputs.installer_name }}
             release-artifacts/${{ needs.sign-release.outputs.installer_name }}.sig

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Mossbridge server discovery and admission policy"
+description = "Moss server discovery and admission policy"
 
 [dependencies]
 anyhow.workspace = true

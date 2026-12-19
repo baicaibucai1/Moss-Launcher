@@ -1431,7 +1431,7 @@ impl ModrinthClient {
                 return Some((
                     ModrinthErrorCode::UnmanagedFile,
                     format!(
-                        "模组目录中已存在同名文件 {}，但它不是由 Mossbridge 安装的。为保护手动添加的文件，安装已停止。",
+                        "模组目录中已存在同名文件 {}，但它不是由 Moss 安装的。为保护手动添加的文件，安装已停止。",
                         entry.filename
                     ),
                     format!("path={key}; unmanaged=true"),
@@ -1557,7 +1557,7 @@ impl ModrinthClient {
         unmanaged_matches.sort_by(|left, right| left.0.cmp(&right.0));
         if unmanaged_matches.len() > 1 {
             let message = format!(
-                "检测到多个未由 Mossbridge 管理的同项目手动文件（{}），无法判断应替换哪一个，请先手动整理。",
+                "检测到多个未由 Moss 管理的同项目手动文件（{}），无法判断应替换哪一个，请先手动整理。",
                 unmanaged_matches
                     .iter()
                     .map(|(path, _)| path.as_str())
@@ -1623,7 +1623,7 @@ impl ModrinthClient {
             let Some(actual_sha256) = installed.unmanaged_sha256.get(&path_key_lower).cloned()
             else {
                 let message = format!(
-                    "检测到未由 Mossbridge 管理的同项目文件 {file_name}，但无法计算其 SHA-256，已拒绝替换。"
+                    "检测到未由 Moss 管理的同项目文件 {file_name}，但无法计算其 SHA-256，已拒绝替换。"
                 );
                 let mut issue = plan_issue(
                     ModrinthPlanIssueKind::Conflict,
@@ -10406,7 +10406,7 @@ mod tests {
         assert!(
             unmanaged_plan.conflicts[0]
                 .message
-                .contains("不是由 Mossbridge 安装")
+                .contains("不是由 Moss 安装")
         );
         assert!(unmanaged_plan.replacements.is_empty());
 

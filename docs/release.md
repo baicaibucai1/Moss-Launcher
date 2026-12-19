@@ -1,6 +1,6 @@
 # 发布与签名
 
-本文描述 Mossbridge 的 Windows tag 发布流程、GitHub 配置和发布产物校验。发布工作流位于 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。
+本文描述 Moss 启动器的 Windows tag 发布流程、GitHub 配置和发布产物校验。发布工作流位于 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)。
 
 ## 发布边界
 
@@ -37,8 +37,8 @@ tag 发布必须满足以下条件：
 
 发布 Release 必须包含：
 
-- `Mossbridge_X.Y.Z_x64-setup.exe`
-- `Mossbridge_X.Y.Z_x64-setup.exe.sig`
+- `Moss_X.Y.Z_x64-setup.exe`
+- `Moss_X.Y.Z_x64-setup.exe.sig`
 - `latest.json`
 - `launcher-cli.exe`
 - `mossbridge-server.exe`
@@ -57,7 +57,7 @@ tag 发布必须满足以下条件：
 当前安装的 Tauri CLI `2.13.0` 没有 `tauri signer verify` 子命令。工作流使用同一 CLI 的 `tauri signer sign --app-version X.Y.Z` 生成 Tauri updater `.sig`，然后把 Tauri 的 base64 包装解码为 minisign 文件，并用 `src-tauri/tauri.conf.json` 中的公钥执行：
 
 ```powershell
-minisign -V -m Mossbridge_X.Y.Z_x64-setup.exe -x installer.minisig -p updater.pub
+minisign -V -m Moss_X.Y.Z_x64-setup.exe -x installer.minisig -p updater.pub
 ```
 
 minisign verifier 固定为 `2.0.1`，下载后先校验仓库中固定的 SHA-256，再执行。签名可信注释还必须包含正确的文件名和 `version:X.Y.Z`；任一校验失败都会阻止 `latest.json` 生成、artifact 上传和 GitHub Release 创建。

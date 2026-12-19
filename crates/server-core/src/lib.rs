@@ -1,4 +1,4 @@
-//! Mossbridge server policy and public metadata, independent of the HTTP
+//! Moss server policy and public metadata, independent of the HTTP
 //! transport, credentials, filesystem and the game server implementation.
 
 pub mod admission;

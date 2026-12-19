@@ -4160,7 +4160,7 @@ mod tests {
         write_archive(
             &path,
             &[
-                ("server.properties", b"motd=Mossbridge\n"),
+                ("server.properties", b"motd=Moss\n"),
                 ("eula.txt", b"eula=true\n"),
                 ("world/level.dat", b"world"),
             ],

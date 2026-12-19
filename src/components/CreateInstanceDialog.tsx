@@ -41,7 +41,7 @@ const SOURCES: Array<{
 }> = [
   { id: "download", label: "下载游戏", hint: "选择版本与加载器", icon: DownloadIcon },
   { id: "pack", label: "导入整合包", hint: "本地 .mrpack / .zip", icon: PackageIcon },
-  { id: "server", label: "从服务器获取", hint: "Mossbridge Server CLI", icon: ServerIcon },
+  { id: "server", label: "从服务器获取", hint: "Moss Server CLI", icon: ServerIcon },
 ];
 
 const LOADERS = ["forge", "neoForge", "fabric"] as const;

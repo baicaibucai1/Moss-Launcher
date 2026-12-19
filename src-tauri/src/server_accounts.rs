@@ -12,7 +12,7 @@ use mossbridge_protocol::{
 use serde::Serialize;
 use tauri::State;
 
-const DEFAULT_DEVICE_NAME: &str = "Mossbridge Windows";
+const DEFAULT_DEVICE_NAME: &str = "Moss Windows";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

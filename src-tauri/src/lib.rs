@@ -753,7 +753,7 @@ fn request_exit(app: &tauri::AppHandle) {
     let handle = app.clone();
     app.dialog()
         .message(message)
-        .title("退出 Mossbridge")
+        .title("退出 Moss 启动器")
         .buttons(MessageDialogButtons::OkCancelCustom(
             exit_label.into(),
             "继续运行".into(),
@@ -791,12 +791,12 @@ fn request_exit(app: &tauri::AppHandle) {
 }
 
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "打开 Mossbridge", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出 Mossbridge", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "打开 Moss 启动器", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 Moss 启动器", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("Mossbridge")
+        .tooltip("Moss 启动器")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -866,7 +866,7 @@ fn acquire_launcher_instance_lock(install_root: &Path) -> anyhow::Result<Launche
     match file.try_lock() {
         Ok(()) => Ok(LauncherInstanceLock { _file: file }),
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "另一个 Mossbridge 启动器实例正在使用该数据目录：{}",
+            "另一个 Moss 启动器实例正在使用该数据目录：{}",
             install_root.display()
         ),
         Err(std::fs::TryLockError::Error(error)) => {
@@ -1037,7 +1037,7 @@ mod tests {
             Ok(_) => panic!("a second launcher instance must be rejected"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("另一个 Mossbridge"));
+        assert!(format!("{error:#}").contains("另一个 Moss 启动器"));
 
         drop(first);
         let replacement =

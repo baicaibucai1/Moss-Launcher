@@ -1,6 +1,6 @@
-# Mossbridge Login Bridge
+# Moss Login Bridge
 
-Mossbridge 的 NeoForge 1.21.1 服务端登录桥接 mod。
+Moss 的 NeoForge 1.21.1 服务端登录桥接 mod。
 
 它从 Minecraft 登录阶段的 `ServerboundHelloPacket.profileId` 读取客户端生成的 UUID v8 设备证明，调用服务器本地 CLI 的 `/v1/session/verify`，验证成功后把登录 GameProfile 替换成服务器账户的稳定 UUID。普通 UUID 按游客处理，不再被误判为证明。该 mod 不复制第三方启动器代码，也不内置任何账号或密钥。
 
@@ -9,7 +9,7 @@ Mossbridge 的 NeoForge 1.21.1 服务端登录桥接 mod。
 - Minecraft 1.21.1 + NeoForge 21.1.x
 - 服务端 `online-mode=false`
 - 服务端 CLI 已启动，并能从 Minecraft 进程访问
-- 客户端由 Mossbridge 启动，或使用相同账户证明逻辑启动
+- 客户端由 Moss 启动，或使用相同账户证明逻辑启动
 - `managed` 模式必须配置 CLI `--access-key`；不部署桥接时，离线服务端不会执行托管账户限制
 
 ## 构建

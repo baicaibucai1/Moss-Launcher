@@ -112,7 +112,7 @@ fn parse_menu(arguments: &[String]) -> Result<Command> {
 fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
     let mut root = None;
     let mut out = None;
-    let mut name = "Mossbridge Pack".to_string();
+    let mut name = "Moss Pack".to_string();
     let mut pack_version = None;
     let mut minecraft = "1.21.1".to_string();
     let mut loader_kind = LoaderKind::Vanilla;
@@ -166,7 +166,7 @@ fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
 fn parse_build(arguments: &[String]) -> Result<BuildOptions> {
     let mut root = None;
     let mut out = None;
-    let mut name = "Mossbridge Server".to_string();
+    let mut name = "Moss Server".to_string();
     let mut pack_version = None;
     let mut minecraft = "1.21.1".to_string();
     let mut loader_kind = LoaderKind::Vanilla;
@@ -358,7 +358,7 @@ fn parse_loader(value: String) -> Result<LoaderKind> {
 }
 
 pub fn help() -> &'static str {
-    "Mossbridge client update and server account service
+    "Moss client update and server account service
 
 Project commands (default directory is current directory):
   menu [--dir <dir>]            Chinese interactive project management menu

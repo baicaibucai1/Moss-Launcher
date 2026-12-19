@@ -14,7 +14,7 @@ function PersonalSeal({ identity }: { identity: string }) {
       <g fill="none" stroke="currentColor" strokeWidth="1.4">
         <circle cx="50" cy="50" r="48" /><circle cx="50" cy="50" r="32" />
       </g>
-      <text><textPath href={`#${arc}`} textLength="230">MOSSBRIDGE · PLAYER · {serial} · </textPath></text>
+      <text><textPath href={`#${arc}`} textLength="230">MOSS · PLAYER · {serial} · </textPath></text>
       {Array.from({ length: spokes }, (_, index) => (
         <g key={index} transform={`rotate(${index * 360 / spokes} 50 50)`}>
           <ellipse cx="50" cy="32" rx={3 + (seed >> 5 & 3)} ry="10" fill="currentColor"

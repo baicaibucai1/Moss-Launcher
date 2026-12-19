@@ -1337,7 +1337,7 @@ pub async fn launch_game(
             emit_stage(
                 &app_for_task,
                 "checking",
-                "正在验证 Mossbridge 服务器账户",
+                "正在验证 Moss 服务器账户",
                 "info",
             );
             let verification = launcher_core::verify_account_session(

@@ -708,7 +708,7 @@ fn pack_export(args: &[String]) -> Result<()> {
             .get("output")
             .context("missing --output for pack export")?,
     );
-    let name = flag(&flags, "name", "Mossbridge 实例");
+    let name = flag(&flags, "name", "Moss 实例");
     let version = flag(&flags, "version", "1.0.0");
     let game_version = flag(&flags, "minecraft", DEFAULT_VERSION);
     let loader_kind = parse_loader_kind(&flag(&flags, "loader", "vanilla"))?;
@@ -824,7 +824,7 @@ fn server_discover(args: &[String]) -> Result<()> {
         return print_json(&serde_json::json!({ "ok": true, "result": descriptor }));
     }
     println!(
-        "{} (Mossbridge v{})",
+        "{} (Moss v{})",
         descriptor.name, descriptor.protocol_version
     );
     println!("Server ID: {}", descriptor.server_id);
@@ -963,7 +963,7 @@ fn print_server_update(address: &str, flags: &HashMap<String, String>) -> Result
     ) {
         Ok(plan) if plan.supported => plan,
         Ok(_) => {
-            let error = anyhow::anyhow!("server does not advertise a Mossbridge update manifest");
+            let error = anyhow::anyhow!("server does not advertise a Moss update manifest");
             settle_task(run, task, Err::<(), _>(error))?;
             unreachable!("settle_task must return an error for a failed plan");
         }

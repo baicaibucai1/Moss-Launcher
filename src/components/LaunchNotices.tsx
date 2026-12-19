@@ -271,7 +271,7 @@ export function LaunchNotices({ controller, onNavigate }: {
           <div className="sync-plan">
             {!syncPlan.supported ? (
               <Notice tone="info" title="常规服务器">
-                该服务器没有提供 Mossbridge 客户端清单，不会执行文件同步。
+                该服务器没有提供 Moss 客户端清单，不会执行文件同步。
               </Notice>
             ) : (
               <>

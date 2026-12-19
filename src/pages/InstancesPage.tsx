@@ -173,7 +173,7 @@ export function InstancesPage({
           .replace(/[\\/:*?"<>|]/g, "-")
           .replace(/\s+/g, " ")
           .trim()
-          .slice(0, 80) || "Mossbridge 实例";
+          .slice(0, 80) || "Moss 实例";
       const destination = await choosePackDestination(`${safeName}.mrpack`);
       if (!destination) {
         return;

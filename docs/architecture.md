@@ -1,4 +1,4 @@
-# Mossbridge 架构：当前实现与演进计划
+# Moss 启动器架构：当前实现与演进计划
 
 - 状态：当前实现说明 + 分阶段演进计划
 - 最后更新：2026-12-13
@@ -8,7 +8,7 @@
 
 ## 1. 产品定位
 
-Mossbridge 是一个 Minecraft Java 版桌面启动器。常规启动器能力和服务器接入能力是并列的两个方向：
+Moss 启动器是一个 Minecraft Java 版桌面启动器。常规启动器能力和服务器接入能力是并列的两个方向：
 
 1. 常规启动器：Java 检测/安装、Minecraft 版本安装、加载器安装、实例、整合包导入/导出、账户、启动参数、服务器状态。
 2. 服务器接入与 CLI：私服清单同步、服务器资源完整性校验、私服账户与设备证明、稳定 UUID、`tools/launcher-cli`、`tools/server-cli` 和共享协议。
@@ -478,8 +478,8 @@ pnpm build
 
 发布产物：
 
-- `Mossbridge_<version>_x64-setup.exe`
-- `Mossbridge_<version>_x64-setup.exe.sig`
+- `Moss_<version>_x64-setup.exe`
+- `Moss_<version>_x64-setup.exe.sig`
 - `launcher-cli.exe`
 - `mossbridge-server.exe`
 - `latest.json`（仅 tag 构建）
@@ -488,7 +488,7 @@ pnpm build
 `SHA256SUMS.txt` 使用 ASCII、每行 `<64位小写SHA-256>  <文件名>`（两个空格），例如：
 
 ```text
-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Mossbridge_0.1.3_x64-setup.exe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Moss_0.1.3_x64-setup.exe
 ```
 
 Windows runner 需要 MSVC v143、Windows SDK 和 WebView2 Runtime；`windows-latest` 通常已包含。真正执行 NSIS bundle 时 Tauri 可能需要下载 NSIS 或使用 `NSIS_PATH`。

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Mossbridge Minecraft client update and server account service"
+description = "Moss Minecraft client update and server account service"
 
 [[bin]]
 name = "mossbridge-server"

@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Mossbridge",
+  "productName": "Moss",
   "version": "0.1.4",
   "identifier": "com.mossbridge.launcher",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Mossbridge",
+        "title": "Moss 启动器",
         "width": 1160,
         "height": 760,
         "minWidth": 900,
@@ -33,7 +33,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/baicaibucai1/Mossbridge/releases/latest/download/latest.json"
+        "https://github.com/baicaibucai1/Moss-Launcher/releases/latest/download/latest.json"
       ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM4NTdERjFBNTI4Nzk4ODMKUldTRG1JZFNHdDlYT1BwcWcvSDJhTjByL3I1cHBvblhROFN1cW1HclRRNlNHL2dXbW1IVU5KZ1YK",
       "requireSignedVersion": true
@@ -42,7 +42,7 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
-    "publisher": "Mossbridge",
+    "publisher": "Moss",
     "shortDescription": "Minecraft Java 版启动器，支持独立游玩和服务器接入",
     "targets": ["nsis"],
     "icon": [

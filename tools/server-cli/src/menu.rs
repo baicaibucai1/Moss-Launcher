@@ -505,7 +505,7 @@ fn operation_args(dir: &Path, operation: &Operation) -> (&'static str, Vec<Strin
 }
 
 fn print_menu(output: &mut impl Write, dir: &Path) -> Result<()> {
-    writeln!(output, "Mossbridge 服务端项目管理菜单")?;
+    writeln!(output, "Moss 服务端项目管理菜单")?;
     writeln!(output, "项目目录：{}", dir.display())?;
     writeln!(output)?;
     writeln!(output, "发布与维护：")?;
@@ -831,7 +831,7 @@ mod tests {
 
         assert!(executed.is_empty());
         let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("Mossbridge 服务端项目管理菜单"));
+        assert!(text.contains("Moss 服务端项目管理菜单"));
         assert!(text.contains("EOF"));
         assert!(text.contains("安全退出"));
     }

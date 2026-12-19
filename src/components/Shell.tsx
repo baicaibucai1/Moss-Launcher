@@ -38,7 +38,7 @@ export function LauncherHeader({ controller, accountBook, page, onNavigate }: {
       {tauriRuntime && <WindowControls enabled />}
       <div className="header-content">
         <button className="home-link" type="button" onClick={() => onNavigate("overview")}
-          aria-label="Mossbridge 首页" title="返回首页" aria-current={page === "overview" ? "page" : undefined}>
+          aria-label="Moss 启动器首页" title="返回首页" aria-current={page === "overview" ? "page" : undefined}>
           <Brand />
         </button>
         <nav className="top-nav" aria-label="主导航">

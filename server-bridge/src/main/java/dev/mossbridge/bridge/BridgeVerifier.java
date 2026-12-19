@@ -32,7 +32,7 @@ public final class BridgeVerifier {
             return Resolution.skip();
         }
         if (!StringUtil.isValidPlayerName(playerName)) {
-            return Resolution.failure("Invalid Mossbridge player name.");
+            return Resolution.failure("Invalid Moss player name.");
         }
         try {
             boolean mossbridgeProof = profileId.version() == 8;
@@ -54,13 +54,13 @@ public final class BridgeVerifier {
             );
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 response.body().close();
-                return failureOrOpen("Mossbridge CLI rejected login with HTTP " + response.statusCode(), null);
+                return failureOrOpen("Moss CLI rejected login with HTTP " + response.statusCode(), null);
             }
             String responseBody;
             try (InputStream stream = response.body()) {
                 byte[] bytes = stream.readNBytes(MAX_RESPONSE_BYTES + 1);
                 if (bytes.length > MAX_RESPONSE_BYTES) {
-                    return failureOrOpen("Mossbridge CLI response is too large.", null);
+                return failureOrOpen("Moss CLI response is too large.", null);
                 }
                 responseBody = new String(bytes, StandardCharsets.UTF_8);
             }
@@ -70,7 +70,7 @@ public final class BridgeVerifier {
                 String reason = result.has("reason")
                     ? result.get("reason").getAsString()
                     : "server rejected the login";
-                return failureOrOpen("Mossbridge login denied: " + reason, null);
+                return failureOrOpen("Moss login denied: " + reason, null);
             }
 
             JsonObject account = result.has("account") && result.get("account").isJsonObject()
@@ -82,15 +82,15 @@ public final class BridgeVerifier {
 
             String stableName = account.get("playerName").getAsString();
             if (!stableName.equalsIgnoreCase(playerName)) {
-                return failureOrOpen("Mossbridge account name does not match the login name.", null);
+                return failureOrOpen("Moss account name does not match the login name.", null);
             }
             UUID stableUuid = UUID.fromString(account.get("playerUuid").getAsString());
             return Resolution.handled(new GameProfile(stableUuid, stableName));
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
-            return failureOrOpen("Mossbridge CLI verification was interrupted.", error);
+            return failureOrOpen("Moss CLI verification was interrupted.", error);
         } catch (Exception error) {
-            return failureOrOpen("Mossbridge CLI verification failed.", error);
+            return failureOrOpen("Moss CLI verification failed.", error);
         }
     }
 

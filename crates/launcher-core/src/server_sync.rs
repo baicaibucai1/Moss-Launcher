@@ -291,7 +291,7 @@ where
     F: FnMut(ServerSyncProgress) + Send + 'static,
 {
     let Some((manifest, manifest_url)) = resolve_manifest(server, manifest_override)? else {
-        bail!("server does not advertise a Mossbridge update manifest");
+        bail!("server does not advertise a Moss update manifest");
     };
     context.check_cancelled()?;
     context.set_phase("detect");

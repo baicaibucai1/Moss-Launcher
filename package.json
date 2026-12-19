@@ -1,8 +1,8 @@
 {
-  "name": "mossbridge",
+  "name": "moss-launcher",
   "private": true,
   "version": "0.1.4",
-  "description": "Minecraft Java 版启动器，支持独立游玩和服务器接入",
+  "description": "Moss 启动器，支持 Minecraft Java 版独立游玩和服务器接入",
   "type": "module",
   "packageManager": "pnpm@11.25.0",
   "engines": {

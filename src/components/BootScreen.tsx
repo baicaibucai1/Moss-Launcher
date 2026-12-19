@@ -24,14 +24,14 @@ export function BootScreen({
 
   const message = settled
     ? "正在完成启动准备"
-    : (messages[messageIndex % messages.length] ?? "正在准备 Mossbridge");
+    : (messages[messageIndex % messages.length] ?? "正在准备 Moss 启动器");
 
   return (
     <section
       className={`boot-screen${leaving ? " is-leaving" : ""}`}
       role="status"
       aria-live="polite"
-      aria-label="Mossbridge 正在启动"
+      aria-label="Moss 启动器正在启动"
     >
       <Brand />
       <p className="boot-message" key={message}>

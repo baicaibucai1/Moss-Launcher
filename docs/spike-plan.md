@@ -1,4 +1,4 @@
-# Mossbridge Spike 计划
+# Moss 启动器 Spike 计划
 
 - 状态：进行中
 - 目标：在正式实现前验证最高风险的技术假设
@@ -63,7 +63,7 @@
 - S7 自动更新：完成基础配置（2026-12-10）
   - 接入 Tauri updater 与 process 插件，启动后自动检查，设置页可手动检查并安装
   - 更新端点指向 GitHub Releases 的 `latest.json`，安装包使用 minisign 签名；公钥写配置，私钥只保留在发布机
-  - NSIS 构建已生成 `Mossbridge_0.1.3_x64-setup.exe` 与 `.sig`
+  - NSIS 构建已生成 `Moss_0.1.3_x64-setup.exe` 与 `.sig`
 - S8 私服托管账户与登录桥接：完成基础实现（2026-12-10）
   - 服务端 CLI 支持 `offline`、`managed`、`mixed`，提供登记、换绑、改名、皮肤和登录校验 API
   - 客户端保存设备令牌到 Credential Manager；账户中心支持创建、换绑、改名、皮肤上传和预览

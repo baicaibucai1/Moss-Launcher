@@ -32,12 +32,12 @@ public final class BridgeConfig {
     public static void logStartup() {
         if (CLI_URL == null) {
             LOGGER.warn(
-                "Mossbridge Bridge is installed but {} is not set; login bridging is disabled.",
+                "Moss Bridge is installed but {} is not set; login bridging is disabled.",
                 CLI_URL_PROPERTY
             );
         } else {
             LOGGER.info(
-                "Mossbridge Bridge is validating logins through {} (failOpen={}).",
+                "Moss Bridge is validating logins through {} (failOpen={}).",
                 CLI_URL,
                 FAIL_OPEN
             );

@@ -627,7 +627,7 @@ export function useLauncherState(): LauncherController {
           setUpdateMessage(null);
           pushActivity(
             "checking",
-            `发现 Mossbridge ${update.version} 更新`,
+            `发现 Moss 启动器 ${update.version} 更新`,
             "warning",
           );
         } else {
@@ -659,7 +659,7 @@ export function useLauncherState(): LauncherController {
     }
     setUpdateStatus("installing");
     setUpdateMessage("正在下载并安装更新，完成后启动器会自动重启…");
-    pushActivity("downloading", `正在安装 Mossbridge ${updateInfo.version}`);
+    pushActivity("downloading", `正在安装 Moss 启动器 ${updateInfo.version}`);
     try {
       await updateInfo.downloadAndInstall();
       await relaunch();

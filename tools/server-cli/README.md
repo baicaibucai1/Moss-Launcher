@@ -1,8 +1,8 @@
-# Mossbridge Server CLI
+# Moss Server CLI
 
 使用 `serve --server-id <uuid>` 可额外启用只读 `GET/HEAD /v2/server`。不传此参数时返回 404。详见 [双端验证与协议范围](../../docs/protocol/README.md)。此开关不改变现有账户模式或公开文件权限。
 
-Mossbridge 项目的正式服务端组件。它把一份客户端文件目录转换成可校验的更新清单，通过 HTTP 提供更新文件、整合包目录和服务端账户 API。
+Moss 启动器项目的正式服务端组件。它把一份客户端文件目录转换成可校验的更新清单，通过 HTTP 提供更新文件、整合包目录和服务端账户 API。
 
 服务端和客户端共享 [`mossbridge-protocol`](../../crates/mossbridge-protocol/src/lib.rs) 中的清单/账户数据结构、路径规则和 URL 校验。Linux 发布产物是静态 musl 单文件，不依赖 Python、JVM 或其他运行时。
 
@@ -237,7 +237,7 @@ target\release\mossbridge-server.exe serve `
 
 三种模式都会提供账户登记、资料和皮肤接口；模式只决定登录校验时是否允许游客以及游客能否占用已登记游戏名。
 
-`/v1/session/verify` 返回 `allowed`、`mode`、可选 `account` 和拒绝原因。请求可以携带长期 `deviceToken`，也可以携带登录桥接使用的 `deviceProof`；`deviceProof` 是设备令牌做域分离派生的 UUID v8 证明，不会替代令牌本身。`managed` 模式没有有效凭证时一定返回 `allowed: false`；`offline` 和 `mixed` 接受游客。普通 UUID 不再被误判为证明，桥接只把 UUID v8 作为 Mossbridge 登录证明。
+`/v1/session/verify` 返回 `allowed`、`mode`、可选 `account` 和拒绝原因。请求可以携带长期 `deviceToken`，也可以携带登录桥接使用的 `deviceProof`；`deviceProof` 是设备令牌做域分离派生的 UUID v8 证明，不会替代令牌本身。`managed` 模式没有有效凭证时一定返回 `allowed: false`；`offline` 和 `mixed` 接受游客。普通 UUID 不再被误判为证明，桥接只把 UUID v8 作为 Moss 登录证明。
 
 NeoForge 1.21.1 离线服务端可配合 [`server-bridge`](../../server-bridge/README.md) 在登录阶段校验 `deviceProof`，并把 GameProfile 替换为账户的稳定 UUID。启动器不会把原始设备令牌传给游戏进程。
 

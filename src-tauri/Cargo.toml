@@ -2,7 +2,7 @@
 name = "mossbridge-app"
 version = "0.1.4"
 description = "Private Minecraft Java server launcher"
-authors = ["Mossbridge contributors"]
+authors = ["Moss contributors"]
 license = "MIT"
 repository = ""
 edition = "2024"

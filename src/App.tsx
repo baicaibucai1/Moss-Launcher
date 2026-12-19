@@ -119,7 +119,7 @@ export default function App() {
           {page !== "overview" && (
             <footer className="app-footer">
               {page === "account" && !controller.tauriRuntime && "Web 预览 · 含示例账户 · "}
-              Mossbridge {controller.appVersion} · Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。
+              Moss 启动器 {controller.appVersion} · Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。
             </footer>
           )}
         </main>

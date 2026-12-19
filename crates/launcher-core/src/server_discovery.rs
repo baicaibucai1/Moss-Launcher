@@ -28,7 +28,7 @@ pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result
         .get(endpoint)
         .header(ACCEPT, "application/json")
         .send()
-        .context("Mossbridge server discovery request failed")?;
+        .context("Moss server discovery request failed")?;
     let status = response.status();
     if status != StatusCode::OK {
         let code = match status {

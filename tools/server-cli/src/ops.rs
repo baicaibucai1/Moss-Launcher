@@ -45,7 +45,7 @@ fn init(dir: &Path, server: String) -> Result<()> {
     random[8] = (random[8] & 63) | 128;
     let h = hex::encode(random);
     let project = Project {
-        name: "Mossbridge Server".into(),
+        name: "Moss Server".into(),
         server,
         server_id: format!(
             "{}-{}-{}-{}-{}",

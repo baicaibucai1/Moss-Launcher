@@ -312,10 +312,9 @@ fn acquire_root_lock(transactions: &Path, root: &Path) -> Result<File> {
         .with_context(|| format!("打开事务根锁 {} 失败", lock_path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => bail!(
-            "另一个 Mossbridge 进程正在使用该游戏目录：{}",
-            root.display()
-        ),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("另一个 Moss 进程正在使用该游戏目录：{}", root.display())
+        }
         Err(std::fs::TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("锁定事务根目录 {} 失败", root.display()))
         }
@@ -861,7 +860,7 @@ mod tests {
             Ok(_) => panic!("a concurrent transaction must be rejected"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("另一个 Mossbridge 进程"));
+        assert!(format!("{error:#}").contains("另一个 Moss 进程"));
         drop(first);
 
         let replacement = FileTransaction::new(&root, "replacement").unwrap();

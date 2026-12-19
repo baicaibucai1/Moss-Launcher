@@ -1,5 +1,5 @@
 [Unit]
-Description=Mossbridge client update and server account service
+Description=Moss client update and server account service
 After=network-online.target
 Wants=network-online.target
 
