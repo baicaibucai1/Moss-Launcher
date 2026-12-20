@@ -366,6 +366,12 @@ Project commands (default directory is current directory):
   publish | doctor | serve --dir <dir>
   verify [--root <publish-dir> | --dir <dir>] [--json]
   status [--dir <dir> | --addr <IP:port>]
+  dashboard [--dir <dir>] [--json]    Live game, release, announcement and server mods
+  announcement show | set <text> | clear [--dir <dir>] [--json]
+  mods list [--dir <dir>] [--json]
+  mods update <installed.jar> <incoming.jar> --stopped [--dir <dir>] [--json]
+  mods rollback <installed.jar> <sha256> --stopped [--dir <dir>] [--json]
+  panel [--dir <dir>] [--port 38481]  Local only, requires MOSSBRIDGE_ADMIN_KEY
   account list | enable <id> | disable <id> [--dir <dir> | --accounts-dir <dir>]
   invite create [--hours 24] | list | revoke <id> [--dir <dir> | --accounts-dir <dir>]
   Managed mode requires an access key. Invitations authorize one enrollment only on keyed servers.

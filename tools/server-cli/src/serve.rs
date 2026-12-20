@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+pub(crate) mod panel;
+
 const MANIFEST_NAME: &str = "manifest.json";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_JSON_BYTES: usize = 64 * 1024;
@@ -251,6 +253,11 @@ impl HttpRequest {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServeState) -> Result<()> {
+    // Accepted sockets on Windows inherit the listener's nonblocking mode.
+    // Each worker uses blocking reads with a deadline, including split headers.
+    stream
+        .set_nonblocking(false)
+        .context("configure request stream")?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .context("set request timeout")?;
@@ -440,6 +447,16 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
     let method = request.method.as_str();
     let path = request.path.as_str();
 
+    if path == "/v1/announcement" {
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        return match crate::admin::read_announcement(&state.root) {
+            Ok(Some(value)) => send_json(stream, 200, &value, "no-store", include_body),
+            Ok(None) => send_error(stream, 404, "no announcement", include_body),
+            Err(_) => send_error(stream, 500, "invalid announcement", include_body),
+        };
+    }
     if path == DISCOVERY_PATH {
         let Some(descriptor) = state.discovery.as_deref() else {
             return send_json(
@@ -977,7 +994,7 @@ fn build_pack_catalog(
     Ok((catalog, paths))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -1344,7 +1361,7 @@ fn open_logo(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -1506,6 +1523,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -2119,6 +2137,70 @@ mod tests {
         svg.push_str(&"x".repeat(total_bytes - prefix.len() - suffix.len()));
         svg.push_str(suffix);
         svg.into_bytes()
+    }
+
+    #[test]
+    fn waits_for_headers_on_a_preconnected_socket() {
+        let temp = TemporaryDirectory::new("late-headers");
+        let root = temp.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root,
+            None,
+            None,
+            None,
+            &temp.path().join("state"),
+            AccountMode::Offline,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        thread::sleep(Duration::from_millis(120));
+        stream
+            .write_all(b"Host: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut result = String::new();
+        stream.read_to_string(&mut result).unwrap();
+        stop_server(stop, handle);
+        assert!(result.starts_with("HTTP/1.1 200 "));
+    }
+
+    #[test]
+    fn announcement_is_live_read_only_and_optional() {
+        let temp = TemporaryDirectory::new("announcement");
+        let root = temp.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root.clone(),
+            None,
+            None,
+            None,
+            &temp.path().join("state"),
+            AccountMode::Offline,
+            None,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+        let fetch = || request(address, "/v1/announcement");
+        assert_eq!(fetch().status, 404);
+        let path = root.join("announcement.json");
+        fs::write(&path, br#"{"text":"maintenance","updatedAt":5}"#).unwrap();
+        let response = fetch();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        assert_eq!(
+            request_empty(address, "POST", "/v1/announcement", "").status,
+            405
+        );
+        assert_eq!(request(address, "/admin").status, 404);
+        fs::write(path, b"broken").unwrap();
+        assert_eq!(fetch().status, 500);
+        stop_server(stop, handle);
     }
 
     #[test]

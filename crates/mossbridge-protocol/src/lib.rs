@@ -4,7 +4,30 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use url::Url;
 
+pub mod server_status;
 pub mod v2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Announcement {
+    pub text: String,
+    pub updated_at: u64,
+}
+
+impl Announcement {
+    pub fn validate(&self) -> Result<()> {
+        if self.text.trim().is_empty()
+            || self.text.chars().count() > 1200
+            || self
+                .text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            bail!("公告应包含 1 至 1200 个可显示字符");
+        }
+        Ok(())
+    }
+}
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PACK_CATALOG_SCHEMA_VERSION: u32 = 1;

@@ -39,6 +39,7 @@ export function OnlinePlayers({ address, manifestUrl, serverName, stats, checked
   preview: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState("");
   const names = useMemo(() => roster(stats), [stats]);
   const requests = useMemo(() => new Map<string, Promise<Skin | null>>(), [address, manifestUrl, checkedAt]);
   const [skins, setSkins] = useState<Map<string, Skin>>(new Map());
@@ -81,9 +82,13 @@ export function OnlinePlayers({ address, manifestUrl, serverName, stats, checked
         </span> : <PlayersIcon />}
         {count}
       </button>
-      <Modal open={open} title="在线玩家" description={`${serverName} · ${count}`} size="small" onClose={() => setOpen(false)}>
+      <Modal open={open} title="在线玩家" description={`${serverName} · ${count}`} size="small" onClose={() => {setOpen(false); setFilter("");}}>
+        {checkedAt && <small>最近查询 · {new Date(checkedAt).toLocaleTimeString("zh-CN")} · 公开名单 {players.length} 人</small>}
+        {(players.length > 5 || filter) && <input aria-label="筛选在线玩家" placeholder="按玩家名筛选"
+          value={filter} onChange={e => setFilter(e.target.value)} />}
+        {filter && !players.some(p => p.name.toLowerCase().includes(filter.trim().toLowerCase())) && <p>公开名单中没有匹配的玩家。</p>}
         {players.length > 0 && <ul className="online-roster" aria-label="在线玩家名单">
-          {players.map(({ name, skin }) => <li key={name}>
+          {players.filter(p => p.name.toLowerCase().includes(filter.trim().toLowerCase())).map(({ name, skin }) => <li key={name}>
             {skin ? <SkinFace skin={skin} /> : <span className="roster-initial" aria-hidden="true">{Array.from(name)[0].toUpperCase()}</span>}
             <span>{name}</span>
           </li>)}

@@ -496,6 +496,15 @@ pub fn download_account_skin(cli_url: &str, skin: &AccountSkin) -> Result<Vec<u8
     fetch_skin_bytes(&account_client(&base)?, &base, skin)
 }
 
+pub fn public_announcement(cli_url: &str) -> Result<Option<mossbridge_protocol::Announcement>> {
+    let Some(text) = public_text(cli_url, "v1/announcement", "application/json", 16384)? else {
+        return Ok(None);
+    };
+    let value: mossbridge_protocol::Announcement = serde_json::from_str(&text)?;
+    value.validate()?;
+    Ok(Some(value))
+}
+
 pub fn public_homepage(cli_url: &str) -> Result<Option<String>> {
     public_text(
         cli_url,

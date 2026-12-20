@@ -1851,6 +1851,8 @@ export function useLauncherState(): LauncherController {
         `已更新 ${result.updatedFiles} 个文件（${formatBytes(result.downloadedBytes)}）`,
         `未改动 ${result.skippedFiles} 个`,
       ];
+      if (result.repairedFiles > 0) details.push(`已修复 ${result.repairedFiles} 个截断的模组`);
+      if (result.recoveredTransactions > 0) details.push(`已恢复 ${result.recoveredTransactions} 项中断的操作`);
       if (result.deletedFiles > 0) {
         details.push(`删除 ${result.deletedFiles} 个旧文件`);
       }

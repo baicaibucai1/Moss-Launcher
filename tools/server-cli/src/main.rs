@@ -1,4 +1,5 @@
 mod accounts;
+mod admin;
 mod args;
 mod builder;
 mod menu;
@@ -13,10 +14,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    let json_errors = arguments
-        .first()
-        .is_some_and(|command| matches!(command.as_str(), "inspect" | "verify"))
-        && arguments.iter().any(|argument| argument == "--json");
+    let json_errors = arguments.iter().any(|argument| argument == "--json");
     match run(arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -34,7 +32,17 @@ fn run(arguments: Vec<String>) -> Result<()> {
     if let Some((cmd, rest)) = arguments.split_first()
         && (matches!(
             cmd.as_str(),
-            "init" | "publish" | "verify" | "status" | "doctor" | "account" | "invite"
+            "init"
+                | "publish"
+                | "verify"
+                | "status"
+                | "doctor"
+                | "account"
+                | "invite"
+                | "dashboard"
+                | "announcement"
+                | "mods"
+                | "panel"
         ) || (cmd == "serve" && rest.iter().any(|a| a == "--dir")))
     {
         if rest.iter().any(|a| a == "--help" || a == "-h") {

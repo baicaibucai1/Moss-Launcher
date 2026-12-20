@@ -1,3 +1,4 @@
+//! Minecraft Java status probe shared by the launcher and local operator tools.
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

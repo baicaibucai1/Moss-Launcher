@@ -1,0 +1,15 @@
+*{box-sizing:border-box}body{margin:0;background:#f6f6f4;color:#222;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:980px;margin:auto;padding:20px 5vw 80px;overflow-wrap:anywhere}header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding:6px 0 18px;border-bottom:1px solid #ddd;margin-bottom:28px}header strong{font-size:26px;letter-spacing:-1px;display:flex;align-items:center;gap:7px}
+i{width:10px;height:24px;border-radius:100%;background:#222;transform:skew(-22deg);box-shadow:7px -4px #222;margin:0 16px 0 5px;position:relative}
+i:after{content:"";position:absolute;width:8px;height:8px;background:#fa5800;bottom:1px;left:19px;border-radius:50%}
+header small{margin-left:auto}.row>:first-child{flex:1;min-width:0}h1,h2,p{margin:0}h1{font-size:25px}h2{font-size:18px}p,small,span{color:#636363}p{margin:8px 0}
+section,form,dialog{border:1px solid #dfdfde;border-radius:12px;background:white;padding:20px;margin:14px 0}
+form,dialog{max-width:min(92vw,460px);margin:9vh auto;padding:28px}dialog{margin:auto}dialog::backdrop{background:#0005}
+label{display:block;margin:16px 0}input,textarea,button,select{font:inherit;border:1px solid #ccc;border-radius:7px;background:white;color:inherit;padding:7px 12px;max-width:100%}
+textarea,#key{display:block;width:100%;margin:10px 0;resize:vertical}button{cursor:pointer;font-weight:600}button:hover{border-color:#fa5800}button:disabled{opacity:.45;cursor:wait}button.primary{background:#222;color:white;border-color:#222}
+:focus-visible{outline:2px solid #fa5800;outline-offset:2px}
+.stats{display:grid;gap:12px;grid-template-columns:repeat(3,1fr)}.stats section{margin-bottom:0}.stats h2{font-size:22px}
+.item{border-top:1px solid #eee;padding:12px 0}.item small{display:block}.item select{max-width:min(100%,300px)}
+output:not(:empty){display:block;position:sticky;top:8px;background:#fff2e8;border:1px solid #ffc7a1;border-radius:7px;padding:10px 14px;margin:10px 0;z-index:1}
+[hidden]{display:none!important}@media(max-width:610px){.stats{grid-template-columns:1fr;gap:0}.item>:first-child{flex-basis:100%}.item select{max-width:70%}section{padding:14px}}

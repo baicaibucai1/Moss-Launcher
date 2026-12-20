@@ -16,6 +16,9 @@ enum MenuAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OperationInput {
+    Dashboard,
+    Mods,
+    Panel,
     Init { server: Option<String> },
     Publish,
     Verify,
@@ -32,6 +35,9 @@ enum OperationInput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Operation {
+    Dashboard,
+    Mods,
+    Panel,
     Init { server: String },
     Publish,
     Verify,
@@ -85,7 +91,7 @@ where
     print_menu(output, dir)?;
 
     loop {
-        write!(output, "\n请选择操作 [0-12/?]：")?;
+        write!(output, "\n请选择操作 [0-15/?]：")?;
         output.flush()?;
         let Some(line) = read_line(input)? else {
             print_eof(output)?;
@@ -187,6 +193,9 @@ where
     W: Write,
 {
     let operation = match input_operation {
+        OperationInput::Dashboard => Operation::Dashboard,
+        OperationInput::Mods => Operation::Mods,
+        OperationInput::Panel => Operation::Panel,
         OperationInput::Init {
             server: Some(server),
         } => Operation::Init { server },
@@ -274,6 +283,17 @@ fn parse_input(line: &str) -> Result<Option<MenuAction>> {
     let parts = trimmed.split_whitespace().collect::<Vec<_>>();
     let command = parts[0].to_ascii_lowercase();
     let action = match command.as_str() {
+        "dashboard" | "panel" => {
+            ensure_no_args(&parts, &command)?;
+            MenuAction::Operation(if command == "dashboard" {
+                OperationInput::Dashboard
+            } else {
+                OperationInput::Panel
+            })
+        }
+        "mods" if parts.as_slice() == ["mods", "list"] => {
+            MenuAction::Operation(OperationInput::Mods)
+        }
         "q" | "quit" | "exit" | "退出" => {
             ensure_no_args(&parts, &command)?;
             MenuAction::Exit
@@ -327,6 +347,9 @@ fn parse_numbered_choice(input: &str) -> Option<MenuAction> {
         "12" => operation(OperationInput::InviteRevoke {
             invitation_id: None,
         }),
+        "13" => operation(OperationInput::Dashboard),
+        "14" => operation(OperationInput::Mods),
+        "15" => operation(OperationInput::Panel),
         "?" => Some(MenuAction::Help),
         _ => None,
     }
@@ -446,7 +469,10 @@ fn confirmation_prompt(dir: &Path, operation: &Operation) -> Option<String> {
         Operation::Serve => {
             Some("确认在当前菜单中启动更新服务？服务运行期间菜单将暂停。".to_owned())
         }
-        Operation::Verify
+        Operation::Panel => Some("确认启动仅本机可访问的 Web 面板？运行期间菜单会暂停。".into()),
+        Operation::Dashboard
+        | Operation::Mods
+        | Operation::Verify
         | Operation::Doctor
         | Operation::Status { .. }
         | Operation::AccountList
@@ -465,6 +491,13 @@ fn operation_args(dir: &Path, operation: &Operation) -> (&'static str, Vec<Strin
         }
         Operation::Publish => ("publish", dir_args()),
         Operation::Verify => ("verify", dir_args()),
+        Operation::Dashboard => ("dashboard", dir_args()),
+        Operation::Panel => ("panel", dir_args()),
+        Operation::Mods => {
+            let mut args = vec!["list".to_string()];
+            args.extend(dir_args());
+            ("mods", args)
+        }
         Operation::Doctor => ("doctor", dir_args()),
         Operation::Status { addr: Some(addr) } => {
             ("status", vec!["--addr".to_owned(), addr.clone()])
@@ -523,6 +556,9 @@ fn print_menu(output: &mut impl Write, dir: &Path) -> Result<()> {
     writeln!(output, " 10) 创建注册邀请 (invite create [小时]，默认 24)")?;
     writeln!(output, " 11) 列出注册邀请 (invite list)")?;
     writeln!(output, " 12) 撤销注册邀请 (invite revoke <邀请ID>)")?;
+    writeln!(output, " 13) 查看运行概览与公告 (dashboard)")?;
+    writeln!(output, " 14) 查看服务端模组和历史版本 (mods list)")?;
+    writeln!(output, " 15) 启动本机 Web 管理面板 (panel)")?;
     writeln!(output)?;
     writeln!(output, "  0) 退出")?;
     writeln!(output, "  ?) 查看帮助")?;

@@ -89,7 +89,7 @@ fn init(dir: &Path, server: String) -> Result<()> {
     Ok(())
 }
 
-fn take(args: &mut Vec<String>, key: &str) -> Result<Option<String>> {
+pub(crate) fn take(args: &mut Vec<String>, key: &str) -> Result<Option<String>> {
     let Some(index) = args.iter().position(|s| s == key) else {
         return Ok(None);
     };
@@ -159,6 +159,16 @@ fn load(dir: &Path) -> Result<Project> {
 pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
     let base = take(&mut args, "--dir")?;
     let dir = PathBuf::from(base.as_deref().unwrap_or("."));
+    if matches!(command, "dashboard" | "announcement" | "mods" | "panel") {
+        let p = load(&dir)?;
+        let project = crate::admin::Project {
+            dir: dir.canonicalize()?,
+            name: p.name,
+            server: p.server,
+            version: p.pack_version,
+        };
+        return crate::admin::run(project, command, args);
+    }
     if matches!(command, "account" | "invite") {
         let explicit = take(&mut args, "--accounts-dir")?;
         ensure!(

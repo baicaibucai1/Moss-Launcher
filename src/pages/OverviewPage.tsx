@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { getServerAnnouncement, type ServerAnnouncement } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
 import type { AccountBook } from "../hooks/useAccounts";
 import { AddAccountDialog } from "../components/AddAccountDialog";
@@ -55,6 +56,24 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const hasServer = activeServerAddress.length > 0;
   const manifest = hasServer && !serverAddressPending && serverSync.data?.supported ? serverSync.data : null;
   const homeAddress = serverAddressPending ? "" : activeServerAddress;
+  const [announcement, setAnnouncement] = useState<ServerAnnouncement | null>(null);
+  const manifestUrl = manifest?.manifestUrl ?? null;
+  useEffect(() => {
+    setAnnouncement(null);
+    if (!homeAddress || !tauriRuntime) return;
+    let active = true;
+    async function load() {
+      try {
+        const next = await getServerAnnouncement(homeAddress, manifestUrl);
+        if (active) setAnnouncement(next);
+      } catch {
+        // Announcements are optional and cannot block a game launch.
+      }
+    }
+    void load();
+    const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 60000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [activeInstance?.id, homeAddress, manifestUrl, homeRefresh, tauriRuntime]);
   const cover = useInstanceCover(activeInstance?.id ?? "", homeAddress, manifest?.manifestUrl ?? null, homeRefresh);
   const serverName = manifest?.name?.trim();
   const stats = tauriRuntime ? (hasServer ? serverStatus.data : null) : previewStats[index];
@@ -230,6 +249,8 @@ export function OverviewPage({ controller, onNavigate, book }: {
                   <PlayersIcon />{!hasServer ? "未绑定服务器 · 主界面" : offline ? "服务器离线" : "正在查询"}
                 </button>
               )}
+              {announcement && <button type="button" className="announcement-trigger" title={announcement.text}
+                onClick={() => setDialog("details")}><InfoIcon />公告</button>}
               {tauriRuntime && hasServer && (
                 <button type="button" aria-label="刷新服务器状态与同步" title="刷新服务器状态与同步"
                   disabled={locked || checking || serverStatus.phase === "loading"}
@@ -298,6 +319,9 @@ export function OverviewPage({ controller, onNavigate, book }: {
             disabled={instanceBusy || !!busy || phase !== "idle" || previewing}
             onChange={(event) => updateSettings({ server: event.target.value })} />
         </Field>
+        {announcement && <Notice tone="info" title={"服务器公告 · " + new Date(announcement.updatedAt * 1000).toLocaleString("zh-CN")}>
+          <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{announcement.text}</span>
+        </Notice>}
         {!hasServer ? (
           <Notice tone="info" title="当前是单人游戏实例">
             没有绑定服务器。启动后直接进入 Minecraft 主界面；需要服务器时可在上方填写地址。

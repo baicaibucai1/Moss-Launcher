@@ -721,6 +721,7 @@ pub fn run() {
             server_accounts::get_server_account_skin,
             server_accounts::get_online_player_skin,
             server_accounts::get_server_homepage,
+            server_accounts::get_server_announcement,
             server_accounts::get_server_account_logo,
             server_accounts::server_check_in,
             server_accounts::server_home_click,

@@ -1178,6 +1178,8 @@ export interface ServerSyncStatus {
 }
 
 export interface ServerSyncApplied {
+  repairedFiles: number;
+  recoveredTransactions: number;
   revision: string;
   updatedFiles: number;
   skippedFiles: number;
@@ -2572,6 +2574,15 @@ export async function getServerStatus(
   }
 
   return invoke<ServerStatus>("get_server_status", { address });
+}
+
+export interface ServerAnnouncement {
+  text: string;
+  updatedAt: number;
+}
+
+export function getServerAnnouncement(address: string, manifestUrl: string | null) {
+  return invoke<ServerAnnouncement | null>("get_server_announcement", { address, manifestUrl });
 }
 
 export function getServerHomepage(address: string, manifestUrl: string | null) {

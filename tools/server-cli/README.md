@@ -10,6 +10,42 @@ Moss 启动器项目的正式服务端组件。它把一份客户端文件目录
 
 验证服务发现、邀请注册和游戏登录时，参见[隔离联调步骤](../../docs/server-integration.md)。
 
+## 运行概览、公告和模组管理
+
+以下示例使用已初始化的项目。中文菜单的 13、14、15 分别打开运行概览、模组清单和本机面板。
+
+```bash
+mossbridge-server dashboard --dir ./realm
+mossbridge-server announcement set "今晚 22:00 维护" --dir ./realm
+mossbridge-server announcement show --dir ./realm
+mossbridge-server announcement clear --dir ./realm
+mossbridge-server mods list --dir ./realm --json
+```
+
+以上命令支持在结尾加 `--json`。概览查询项目配置中的 Minecraft 地址，显示服务器返回的玩家样本。游戏服不可达时仍可管理本地项目。公告为 1 至 1200 字纯文本，保存在 `public/announcement.json`。更新服务实时读取，公开接口为 `GET /v1/announcement`，无公告时返回 404。启动器首页每分钟检查一次，也可以手动刷新。
+
+### 服务端模组升级与回滚
+
+将 Minecraft 服务端放在项目的 `server/` 下，已安装模组放在 `server/mods/`，可信新版放在 `incoming/`。两个目录与客户端发布源 `client/` 分开。先自行停服并备份世界，再执行下列命令。将最后一行的摘要替换成清单中对应历史版本的完整 SHA-256。
+
+```bash
+mossbridge-server mods update example.jar example-new.jar --stopped --dir ./realm
+mossbridge-server mods list --dir ./realm --json
+mossbridge-server mods rollback example.jar <历史版本摘要> --stopped --dir ./realm
+```
+
+`--stopped` 表示服主已确认停服。CLI 不管理游戏进程。更新校验 JAR、模组 ID、元数据类型和文件摘要，保留原文件名。旧文件按摘要存入 `.admin/versions/<文件名>/`，由服主维护磁盘空间。回滚仅恢复选中的 JAR。请另行核对游戏版本、依赖、世界格式和配置兼容性。需要同步给玩家时，单独更新客户端发布源并执行 `publish`。
+
+### 本机 Web 管理面板
+
+通过运行环境为面板单独提供 `MOSSBRIDGE_ADMIN_KEY`，使用 24 至 256 个可见 ASCII 字符的随机值。不要复用玩家访问密钥。启动后用浏览器打开终端显示的地址，输入该密钥。
+
+```bash
+mossbridge-server panel --dir ./realm --port 38481
+```
+
+面板仅监听 `127.0.0.1`，提供概览、公告、账户启停、发布清单校验、模组更新与回滚。刷新页面需重新输入密钥。请勿将管理端口接入公开反向代理。远程管理可通过 SSH 本地端口转发，保持两端端口一致。玩家使用的 `serve` 服务不提供管理接口。
+
 ## 服主管理命令
 
 在空目录中初始化项目。下面的例子使用 Minecraft 端口 35383，更新服务默认使用下一个端口 35384，默认只监听回环地址。

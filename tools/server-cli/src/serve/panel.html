@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moss · 服务器管理</title><link rel="stylesheet" href="/panel.css"><script defer src="/panel.js"></script></head>
+<body><main>
+<header><strong><i></i>Moss</strong><span>服务器管理</span><small>本机面板</small></header>
+<form id="login"><h1>连接管理面板</h1><p>请输入本机管理密钥。关闭或刷新页面后需要重新输入。</p>
+<label>管理密钥<input id="key" type="password" required autocomplete="off" maxlength="256"></label><button class="primary">连接</button></form>
+<output id="status" role="status"></output>
+<div id="workspace" hidden>
+<div class="row"><h1 id="name"></h1><button id="refresh">刷新</button><button id="logout">退出</button></div>
+<p id="address"></p>
+<div class="stats"><section><small>游戏服务器</small><h2 id="online"></h2></section><section><small>在线玩家</small><h2 id="count"></h2></section><section><small>客户端版本</small><h2 id="version"></h2></section></div>
+<section><div class="row"><h2>在线概况</h2><button id="verify">校验发布文件</button></div>
+<p id="motd"></p><p id="players"></p></section>
+<section><div class="row"><h2>服务器公告</h2><small id="date"></small></div>
+<textarea rows="4" id="notice" aria-label="公告内容" maxlength="1200" placeholder="维护时间、活动安排或其他消息"></textarea>
+<div class="row"><span>纯文本 · 最多 1200 字</span><button id="clear">清除</button><button id="publish" class="primary">发布公告</button></div></section>
+<section><h2>服务端模组</h2><p>将可信新版放入项目的 incoming 目录。请先停服，核对文件和依赖。仅替换 server/mods 内选中的 JAR，保留原文件名。</p>
+<div id="mods"></div></section>
+<section><h2>玩家账户</h2><p>停用后将拒绝后续认证，游戏中的玩家不会被踢出。</p><div id="accounts"></div></section>
+</div>
+<dialog id="confirm"><h2 id="question"></h2><p id="detail"></p><label id="stopped"><input type="checkbox" id="stop">我已停止游戏服务器并核对模组版本</label>
+<div class="row"><button id="cancel">取消</button><button class="primary" id="proceed">确认操作</button></div></dialog>
+</main></body></html>

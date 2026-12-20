@@ -502,6 +502,23 @@ pub async fn get_server_account_logo(
 }
 
 #[tauri::command]
+pub async fn get_server_announcement(
+    state: State<'_, AppState>,
+    address: String,
+    manifest_url: Option<String>,
+) -> Result<Option<mossbridge_protocol::Announcement>, String> {
+    let Some(cli_url) = public_cli_url(&state, &address, manifest_url.as_deref())? else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::server_account::public_announcement(&cli_url)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn get_server_homepage(
     state: State<'_, AppState>,
     address: String,

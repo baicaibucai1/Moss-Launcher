@@ -35,7 +35,7 @@ mod process;
 pub mod server_account;
 pub mod server_discovery;
 pub mod server_release;
-pub mod server_status;
+pub use mossbridge_protocol::server_status;
 pub mod server_sync;
 pub mod task;
 pub mod transaction;

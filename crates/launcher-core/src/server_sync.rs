@@ -14,13 +14,15 @@ use crate::server_status::parse_server_address;
 use crate::task::{
     CancelToken, TaskContext, TaskErrorCode, TaskRegistry, is_cancelled_error, task_failure,
 };
-use crate::transaction::FileTransaction;
+use crate::transaction::{ExpectedPath, FileTransaction};
 use anyhow::{Context, Result, bail};
 use mossbridge_protocol::{
     ManifestSide as SyncFileSide, ServerFile as UpdateFile, ServerManifest as UpdateManifest,
 };
 use reqwest::{Url, redirect::Policy};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -79,6 +81,8 @@ impl ServerSyncStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSyncApplied {
+    pub repaired_files: usize,
+    pub recovered_transactions: usize,
     pub revision: String,
     pub updated_files: usize,
     pub skipped_files: usize,
@@ -216,7 +220,7 @@ pub fn plan_server_sync_with_cancel(
         .filter(|file| file.side != SyncFileSide::Server)
         .cloned()
         .collect::<Vec<_>>();
-    let (update_plan, _, _) =
+    let SyncInputs { update_plan, .. } =
         build_server_sync_update_plan(server, &game_root, &manifest_url, &client_files, cancel)?;
 
     let file_sizes = client_files
@@ -318,13 +322,19 @@ where
         .cloned()
         .collect::<Vec<_>>();
     let client_file_count = client_files.len();
-    let (update_plan, managed_store, managed_owner) = build_server_sync_update_plan(
+    let SyncInputs {
+        update_plan,
+        managed_store,
+        managed_owner,
+        repairs,
+    } = build_server_sync_update_plan(
         server,
         &game_root,
         &manifest_url,
         &client_files,
         &context.cancel_token(),
     )?;
+    let repaired_files = repairs.len();
     let protected_files =
         update_plan.count(UpdateChange::UserModified) + update_plan.count(UpdateChange::Extra);
     let conflict_files = update_plan.count(UpdateChange::Conflict);
@@ -433,10 +443,21 @@ where
                     let mut transaction = step_transaction
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let expected = step_plan
+                        .entries_for(&step_path)
+                        .and_then(|entry| {
+                            entry
+                                .existing
+                                .as_ref()
+                                .filter(|_| entry.change == UpdateChange::Changed)
+                        })
+                        .map_or(ExpectedPath::Absent, |record| {
+                            ExpectedPath::FileSha256(record.applied_sha256.clone())
+                        });
                     transaction
                         .as_mut()
                         .context("server sync transaction is closed")?
-                        .prepare_path(&destination)?;
+                        .prepare_path_verified(&destination, expected)?;
                 }
                 let cancel = step.task().cancel_token();
                 let attempt_bytes = Arc::new(AtomicU64::new(0));
@@ -562,7 +583,7 @@ where
         move |step| {
             step.check_cancelled()?;
             verify_context.set_phase("verifying");
-            for (index, (_relative, path, size, expected)) in verify_files.iter().enumerate() {
+            for (index, (relative, path, size, expected)) in verify_files.iter().enumerate() {
                 step.check_cancelled()?;
                 let metadata = fs::symlink_metadata(path)
                     .with_context(|| format!("inspect {}", path.display()))?;
@@ -579,6 +600,24 @@ where
                         TaskErrorCode::HashMismatch,
                         format!("verified file has an unexpected digest: {}", path.display()),
                     ));
+                }
+                // Only accept a truncated copy of the very same artifact. A mismatch
+                // aborts the transaction, restoring the original local bytes.
+                if let Some((length, old_hash)) = repairs.get(relative) {
+                    let mut input = fs::File::open(path)?.take(*length);
+                    let mut hash = Sha256::new();
+                    let mut buffer = [0; 65536];
+                    loop {
+                        step.check_cancelled()?;
+                        let n = input.read(&mut buffer)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hash.update(&buffer[..n]);
+                    }
+                    if hex::encode(hash.finalize()) != *old_hash {
+                        bail!("本地模组 {relative} 与原版内容不同，已撤销修复并保留本地文件");
+                    }
                 }
                 step.set_progress((index + 1) as u64, verify_files.len() as u64);
             }
@@ -653,6 +692,8 @@ where
     }
 
     Ok(ServerSyncApplied {
+        repaired_files,
+        recovered_transactions: recovered,
         revision: manifest.revision,
         updated_files,
         skipped_files: client_file_count.saturating_sub(updated_files),
@@ -663,13 +704,20 @@ where
     })
 }
 
+struct SyncInputs {
+    update_plan: UpdatePlan,
+    managed_store: ManagedFileStore,
+    managed_owner: String,
+    repairs: HashMap<String, (u64, String)>,
+}
+
 fn build_server_sync_update_plan(
     server: &str,
     game_root: &Path,
     manifest_url: &str,
     client_files: &[UpdateFile],
     cancel: &CancelToken,
-) -> Result<(UpdatePlan, ManagedFileStore, String)> {
+) -> Result<SyncInputs> {
     let managed_owner = server_sync_owner(server)?;
     let managed_load =
         ManagedFileStore::load_or_recover(game_root).context("load managed file records")?;
@@ -687,7 +735,7 @@ fn build_server_sync_update_plan(
             )
         })
         .collect::<Vec<_>>();
-    let update_plan = build_update_plan(
+    let mut update_plan = build_update_plan(
         game_root,
         &managed_load.store,
         &desired,
@@ -695,7 +743,62 @@ fn build_server_sync_update_plan(
         &managed_owner,
         cancel,
     )?;
-    Ok((update_plan, managed_load.store, managed_owner))
+    let sizes: HashMap<_, _> = client_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.size))
+        .collect();
+    let mut repairs = HashMap::new();
+    for entry in &mut update_plan.entries {
+        let path = &entry.relative_path;
+        if entry.change != UpdateChange::UserModified
+            || !path.starts_with("mods/")
+            || !path.ends_with(".jar")
+            || path.matches('/').count() != 1
+        {
+            continue;
+        }
+        let Some(record) = entry.existing.as_mut() else {
+            continue;
+        };
+        if record.owner != managed_owner
+            || record.protection != crate::ownership::FileProtection::Managed
+            || record.expected_sha256 != record.applied_sha256
+            || entry.desired.as_ref().and_then(|d| d.sha256.as_ref())
+                != Some(&record.expected_sha256)
+        {
+            continue;
+        }
+        let local = crate::paths::safe_destination_for_inspection(game_root, path)?;
+        let meta = fs::symlink_metadata(&local)?;
+        if !meta.is_file()
+            || crate::paths::is_link_or_reparse(&meta)
+            || meta.len() >= sizes.get(path.as_str()).copied().unwrap_or_default()
+        {
+            continue;
+        }
+        if meta.len() > 0 {
+            let mut header = [0; 4];
+            if fs::File::open(&local)?.read_exact(&mut header).is_err()
+                || header != *b"PK\x03\x04"
+                || zip::ZipArchive::new(fs::File::open(&local)?).is_ok()
+            {
+                continue;
+            }
+        }
+        // This is the in-memory mutation anchor only. The persisted record stays
+        // unchanged until both the complete file and its prefix are verified.
+        let digest = download::hash_file_sha256_with_cancel(&local, cancel)?;
+        repairs.insert(path.clone(), (meta.len(), digest.clone()));
+        record.applied_sha256 = digest;
+        entry.change = UpdateChange::Changed;
+        entry.reason = "修复截断的受管模组，校验原有内容后提交".into();
+    }
+    Ok(SyncInputs {
+        update_plan,
+        managed_store: managed_load.store,
+        managed_owner,
+        repairs,
+    })
 }
 
 fn server_sync_owner(server: &str) -> Result<String> {
@@ -1464,6 +1567,48 @@ mod tests {
         value.file_count = Some(3);
 
         assert!(validate_manifest(&value, "https://play.example.com/manifest.json").is_err());
+    }
+
+    #[test]
+    fn repairs_only_verified_prefixes_and_preserves_modified_jars() {
+        let root = temporary_root("repair");
+        fs::create_dir_all(&root).unwrap();
+        let payload = b"PK\x03\x04original server jar bytes";
+        let server = TestServer::start_with(|address| {
+            HashMap::from([
+                (
+                    "/manifest.json".into(),
+                    serde_json::to_vec(&sync_manifest(address, payload)).unwrap(),
+                ),
+                ("/files/mods/example.jar".into(), payload.to_vec()),
+            ])
+        });
+        let apply = || {
+            let registry = TaskRegistry::new(8);
+            let run = registry.start("server-sync");
+            apply_server_sync_with_context(
+                &server.address,
+                &root,
+                Some(&server.manifest_url()),
+                &run.context(),
+                |_| {},
+            )
+        };
+        let path = root.join("mods/example.jar");
+        assert_eq!(apply().unwrap().repaired_files, 0);
+        for length in [0, 9] {
+            fs::write(&path, &payload[..length]).unwrap();
+            assert_eq!(apply().unwrap().repaired_files, 1);
+            assert_eq!(fs::read(&path).unwrap(), payload);
+        }
+        fs::write(&path, b"PK\x03\x04edited").unwrap();
+        assert!(apply().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"PK\x03\x04edited");
+        fs::write(&path, b"user").unwrap();
+        assert_eq!(apply().unwrap().protected_files, 1);
+        assert_eq!(fs::read(&path).unwrap(), b"user");
+        assert_no_transaction_workspaces(&root);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
