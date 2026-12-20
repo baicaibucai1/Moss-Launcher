@@ -252,6 +252,13 @@ jobs:
       - name: Build bridge
         run: bash gradlew --no-daemon build
 
+      - name: Upload optional performance mod
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: moss-performance-neoforge
+          path: server-bridge/build/libs/moss-performance-*.jar
+          if-no-files-found: error
+
   sign-release:
     name: Sign and validate Windows release
     if: startsWith(github.ref, 'refs/tags/v')

@@ -1,0 +1,8 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "dev.mossbridge.performance.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["DistanceMixin"],
+  "injectors": { "defaultRequire": 0 }
+}

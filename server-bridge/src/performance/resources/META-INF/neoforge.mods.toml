@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+
+[[mods]]
+modId="moss_performance"
+version="1.0.0"
+displayName="Moss Performance"
+description="Local metrics and optional client frame controls for Moss Launcher."
+
+[[mixins]]
+config="moss_performance.mixins.json"
+
+[[dependencies.moss_performance]]
+modId="neoforge"
+type="required"
+versionRange="[21.1.268,21.2)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.moss_performance]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+ordering="NONE"
+side="BOTH"
