@@ -106,7 +106,11 @@ impl Manifest {
         let mut seen = HashSet::new();
         if list.loader.is_some() {
             for item in scan(instance, &mut cache)?.mods {
-                if !item.enabled || !seen.insert(item.sha256.clone()) {
+                // Local telemetry is optional on each end of a connection.
+                if !item.enabled
+                    || item.mod_id == "moss_performance"
+                    || !seen.insert(item.sha256.clone())
+                {
                     continue;
                 }
                 let path =
@@ -445,6 +449,32 @@ mod tests {
             0
         );
         assert_eq!(fs::read(dest).unwrap(), b"player file");
+    }
+
+    #[test]
+    fn does_not_require_the_hosts_performance_helper() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, instance) = setup(&tmp);
+        let dir = instance.game_root.join("mods");
+        fs::create_dir_all(&dir).unwrap();
+        let mut jar = zip::ZipWriter::new(fs::File::create(dir.join("helper.jar")).unwrap());
+        jar.start_file(
+            "META-INF/neoforge.mods.toml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        jar.write_all(include_bytes!(
+            "../../../server-bridge/src/performance/resources/META-INF/neoforge.mods.toml"
+        ))
+        .unwrap();
+        jar.finish().unwrap();
+        assert!(
+            Manifest::from_instance(&state, &instance)
+                .unwrap()
+                .mods
+                .is_empty()
+        );
     }
 
     #[test]

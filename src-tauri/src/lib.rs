@@ -11,6 +11,7 @@ mod mod_presentation;
 mod mod_updates;
 mod mod_wiki;
 mod pack_portal;
+mod performance;
 mod server_accounts;
 mod system_memory;
 mod tasks;
@@ -637,6 +638,8 @@ pub fn run() {
             friends::mods::install_friend_mods,
             commands::get_launcher_status,
             commands::get_system_memory,
+            performance::performance_overview,
+            performance::change_performance,
             commands::get_java_match,
             commands::list_tasks,
             commands::get_task,

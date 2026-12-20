@@ -1442,6 +1442,10 @@ pub async fn launch_game(
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or_default();
         let mut prepared = prepare_launch(&installed, &paths, &config)?;
+        let tuning = crate::performance::tune(&instance, java.major, &mut prepared.jvm_args);
+        if let Some(note) = &tuning.note {
+            report("arguments", "preparing", note);
+        }
         if let Some(id) = request.friend_room_id {
             let address = launch_state
                 .friends
@@ -1457,6 +1461,7 @@ pub async fn launch_game(
         report("launching", "launching", "正在创建 Minecraft 进程");
         cancel.check()?;
         let mut child = prepared.spawn()?;
+        let game_clock = std::time::Instant::now();
         let pid = child.id();
         if let Err(error) = launch_state.set_active_launch(ActiveLaunch {
             pid,
@@ -1481,6 +1486,15 @@ pub async fn launch_game(
         std::thread::spawn(move || {
             let _busy = busy;
             let result = child.wait();
+            if tuning.record {
+                crate::performance::finish(
+                    &instance,
+                    &child,
+                    game_clock.elapsed(),
+                    started_at,
+                    &tuning,
+                );
+            }
             let code = result.as_ref().ok().and_then(|status| status.code());
             let success = result.as_ref().is_ok_and(|status| status.success());
             if let Err(error) = &result {
