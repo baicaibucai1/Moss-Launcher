@@ -2,16 +2,31 @@
 
 面向 Windows 10 / 11 x64 的 Minecraft Java 版启动器。你可以为不同存档和整合包建立独立实例，管理 Java、模组和游戏设置，也可以邀请异地好友加入自己的单人世界。
 
-**源码版本 0.1.4** · [下载公开发行版](https://github.com/baicaibucai1/Moss-Launcher/releases/latest) · [快速开始](#快速开始) · [好友联机](#好友联机) · [程序截图](#程序截图) · [项目结构](#项目结构) · [开发与构建](#开发与构建)
+**源码版本 0.1.4** · [下载公开发行版](https://github.com/baicaibucai1/Moss-Launcher/releases/latest) · [快速开始](#快速开始) · [好友联机](#好友联机) · [实例维护](#备份恢复和增量更新) · [故障排查](#故障排查) · [自动更新](#自动更新) · [开发与构建](#开发与构建)
 
 ![Moss 启动器首页，显示松林生存服、游戏版本、在线人数与启动入口](docs/screenshots/home.jpg)
 
 ## 快速开始
 
-1. 从公开发行版下载 Windows x64 安装包。本文介绍当前源码，已发布的安装包可能尚未包含全部功能。
+1. 在 [GitHub Releases](https://github.com/baicaibucai1/Moss-Launcher/releases/latest) 下载 `Moss_版本号_x64-setup.exe` 并安装。普通玩家只需安装包，两个 CLI 供开发者和服主使用。本文介绍当前源码，公开版的功能以对应发行说明为准。
 2. 打开顶部「实例列表」，选择「创建实例 → 下载游戏」。先选择 Minecraft 版本，再按需选择 Fabric、Forge 或 NeoForge。单人游戏可留空服务器地址。
-3. 检查 Java 和隔离选项，点击「创建并安装」。例如 Minecraft 1.21.1 需要 Java 21。若下载中断，在原实例点击「安装 / 修复」可复用已校验的文件。
+3. 检查 Java 和隔离选项，点击「创建并安装」。例如 Minecraft 1.21.1 需要 Java 21。若下载中断，在原实例点击「继续下载」可复用已校验的文件。
 4. 回到首页，点击「实例管理」调整当前实例，或打开「Mod 列表」查看已安装模组。确认账户与运行环境后启动游戏。
+
+未安装游戏时，首页显示「下载游戏」。点击后只下载和安装，完成后再点「启动游戏」或「进入服务器」。下载中断后可点「继续下载」，文件不完整时可点「修复游戏」。点击进度可打开「下载与任务」，文件计数与百分比对应当前步骤。
+
+### 常用入口
+
+| 想做什么 | 在哪里操作 |
+| --- | --- |
+| 和异地好友玩单人存档 | [好友联机](#好友联机) → 创建房间，或粘贴好友的邀请码 |
+| 备份世界、恢复快照、复制配置或更新整合包 | [实例列表 → 实例维护](#备份恢复和增量更新) |
+| 检查冲突、批量更新或回退模组 | [首页 → Mod 列表](#批量更新和版本回退) |
+| 更换深色模式、强调色或壁纸 | [设置 → 外观](#启动器外观) |
+| 查看服务器公告或管理服务器 | [首页公告与服主管理面板](#服务器管理与公告) |
+| 查看下载进度或诊断异常退出 | [下载与任务、崩溃分析](#故障排查) |
+
+[程序截图](#程序截图) · [项目结构](#项目结构) · [开发计划与验收记录](docs/roadmap.md) · [完整文档索引](#文档)
 
 ## 好友联机
 
@@ -30,6 +45,14 @@
 
 **验证范围**　两种引擎都已在同一台电脑上用模拟世界验证开房、加入和游戏状态查询。没有第二位玩家时，开发者可以运行[单机联机测试](docs/friends-p2p.md#单机联机测试)，模拟一位房主和两位好友。跨运营商穿透、真实游戏进服及与其他启动器的互通仍待实测。
 
+## 服务器管理与公告
+
+服主可以通过[服务端 CLI 与本机 Web 面板](tools/server-cli/README.md)发布公告、查看运行概览、管理玩家账户、校验发布文件和更新或回滚服务端模组。管理面板需要独立密钥，默认地址为 `http://127.0.0.1:38481/`。
+
+绑定服务器后，首页有新公告时可点击「公告」查看。点击延迟可查看运行状态和最近查询时间，点击在线人数可查看服务器公开的玩家样本。
+
+在独立实例执行服务器同步时，启动器会恢复中断的同步事务、补齐缺失文件，并尝试修复本服管理的空文件或截断模组。只有服务器仍提供相同摘要的原版 JAR，且已有内容与原版前缀一致时才提交修复。用户修改和其他来源的文件仍受保护。
+
 ## 程序截图
 
 以下截图来自同一套 React 界面的 Web 预览，使用示例实例、服务器和内存数据。点击图片可看原图。桌面版通过 Tauri 读取系统信息、管理本地文件和启动游戏。
@@ -46,7 +69,7 @@
 
 - **运行内存**可跟随全局设置、自动分配或手动指定。物理内存是电脑安装的容量；当前可用是 Windows 还能分配的物理内存；游戏分配是下次启动的 Java 最大堆内存。手动范围为 512 MB 到 16 GB。推荐值会结合系统可管理的总量和当前可用量计算。
 - **游戏偏好**可单独设置游戏语言、启动窗口分辨率、主音量和鼠标灵敏度。按实例 ID 保存在本机，恢复全局偏好不会切换目录。
-- **实例隔离**决定哪些文件共用。非默认的独立实例可在标准隔离与完全隔离之间切换，游戏目录保持不变。切换后如果缺少运行文件，点击「安装 / 修复」。游戏运行或其他任务进行中时请等待任务结束。
+- **实例隔离**决定哪些文件共用。非默认的独立实例可在标准隔离与完全隔离之间切换，游戏目录保持不变。切换后如果缺少运行文件，按按钮提示下载或修复游戏。游戏运行或其他任务进行中时请等待任务结束。
 
 | 隔离模式 | 存档、模组、配置 | 游戏版本、运行库、资源 |
 | --- | --- | --- |
@@ -55,6 +78,25 @@
 | 共享目录 | 与默认实例共用 | 共享缓存 |
 
 默认实例固定使用共享目录。为避免混用存档，已有实例不能直接切入或切出共享目录。
+
+### 备份、恢复和增量更新
+
+退出游戏，打开「实例列表 → 实例维护」。建议在确认游戏能够正常启动后创建一次手动快照。
+
+| 入口 | 用法 |
+| --- | --- |
+| 世界存档 | 选择世界手动备份，或开启启动前自动备份。默认关闭，每个世界保留最近 5 份自动备份。备份失败时启动会暂停，可检查可用空间或关闭自动备份。 |
+| 快照与回退 | 保存和恢复模组、配置、脚本、资源包、光影、游戏选项及相应管理记录。另有模组替换前的「仅模组」回退点。两类更新前备份各保留 5 份。 |
+| 跨实例复制 | 选择游戏版本和加载器类型相同的独立实例，复制模组或配置与脚本。跳过同名文件、已识别的重复模组及目标受管文件。复制后检查依赖。 |
+| 整合包更新 | 选择同一项目、格式、游戏和加载器版本的新版文件。只支持有唯一整合包来源记录的独立实例。请核对来源，部分包没有稳定的项目编号。更新保留受保护或本地修改的文件，并移除新版不再需要的未修改旧文件。 |
+
+备份保存在启动器数据目录的 `backups/<实例 ID>`，按完整文件复制。手动备份和恢复前的副本需要自行清理。恢复会替换选定范围内的全部内容，包括移除之后新增的文件。共享目录恢复会影响共用这个目录的实例。快照不含世界、Java、游戏运行库、账号或启动器设置。恢复要求游戏版本、加载器和隔离模式与备份时一致。
+
+### 批量更新和版本回退
+
+打开「Mod 列表 → 检查更新」，选择「批量更新」，每次最多选择 32 个项目。只有已启用、未被修改且通过兼容性检查的 Modrinth 受管模组才会进入候选列表。仔细核对联合依赖计划，再确认替换。通过单个模组的「版本」选择较早的兼容版，或在「实例维护 → 快照与回退」恢复更新前的整组模组。两种操作都保留世界进度。
+
+「检查兼容性」显示冲突文件和修复建议。点击文件名可以筛选对应模组，缺少前置时可直接搜索。静态检查无法覆盖所有运行时冲突。
 
 ### 模组安装遇到版本冲突
 
@@ -84,7 +126,18 @@ flowchart TD
 - [客户端核心](crates/launcher-core/)、[服务端核心](crates/server-core/) 和 [协议库](crates/mossbridge-protocol/) 组成共享的 Rust 工作区。
 - [客户端 CLI](tools/launcher-cli/) 用于调试和自动化，[服务端 CLI](tools/server-cli/) 用于生成清单、发布文件和管理账户。[NeoForge 登录桥](server-bridge/) 单独使用 Gradle 构建。
 
-## 0.1.4 游玩测试
+## 故障排查
+
+| 现象 | 建议操作 |
+| --- | --- |
+| 首页停在「正在准备」 | 打开「下载与任务」，查看当前校验、账户验证或备份步骤。大型世界的首次自动备份可能耗时较长。 |
+| 更新模组后进不了游戏 | 从「管理模组」打开兼容性检查。若出现重复模组，保留兼容的一份。仍无法启动时，在「实例维护 → 快照与回退」恢复更新前的模组。 |
+| 无法写入存档或提示文件被占用 | 检查磁盘空间和目录权限，等其他游戏或同步程序正常退出。不要强行删除存档锁。 |
+| Java 启动失败或端口被占用 | 核对 Java 主版本和自定义 JVM 参数。遇到端口冲突时，检查是否重复启动了实例，或改用空闲端口。 |
+
+异常退出时可用「复制诊断信息」保存原因、建议和日志摘录。诊断会过滤常见敏感行，分享前仍请检查内容。原始日志位于实例目录的 `logs/latest.log` 和 `crash-reports/`。
+
+### 0.1.4 游玩测试
 
 1. 打开「实例列表 → 创建实例 → 下载游戏」，选择 Minecraft 1.21.1 和原版，留空服务器地址。首次下载需要联网，按提示选择或安装 Java 21。
 2. 启动游戏，创建一个临时单人世界，保存退出。重新打开同一实例，确认世界和设置仍在。
@@ -92,7 +145,7 @@ flowchart TD
 
 这一版按目标版本匹配 Java，支持在原实例重试安装。启动器会把空白或结构损坏的版本清单、长度与声明不符的客户端 JAR 标为需要修复。实例列表只做轻量检查，无法识别所有同长度的文件损坏。诊断预览现在保留 `26.1` 等新版版本号，尚未接入服务器上传。
 
-如遇失败，请记录实例名称、游戏与加载器版本、Java 主版本和失败步骤。先查看活动页的任务结果，进入游戏后再崩溃可查看实例目录的 `logs/latest.log` 和 `crash-reports/`。分享前请删去令牌、私服地址、聊天记录和个人路径。
+反馈问题时，请附上实例名称、游戏与加载器版本、Java 主版本和复现步骤。请移除令牌、私服地址、聊天记录和个人路径。
 
 ## 常规游戏创建
 
@@ -118,6 +171,7 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 
 ## 文档
 
+- [开发计划与阶段验收](docs/roadmap.md)
 - [Moss 启动器架构与 V1 范围](docs/architecture.md)
 - [V2 服务发现、准入与发布计划（含本地联调和实现进度）](docs/protocol/README.md)
 - [好友联机（陶瓦与 Iroh）](docs/friends-p2p.md)
@@ -129,6 +183,10 @@ NeoForge 按 Minecraft 的具体版本筛选。例如 `1.21.1` 对应 `21.1.x`�
 - [Spike 计划](docs/spike-plan.md)
 - [应用图标](app-icon.svg)
 - [界面标志](src/assets/mark.svg) · [Moss 字标](src/assets/wordmark.svg)
+
+## 启动器外观
+
+在「设置 → 外观」选择浅色、深色或跟随系统，切换强调色、背景图片和显示强度。更改会立即生效并保存在本机。自选图片支持 JPEG、PNG 和 WebP，启动器只保存缩放后的副本。「恢复默认」会清除自选背景并恢复浅色和默认橙色，不改变各实例的首页封面。
 
 ## 首页与实例封面
 
@@ -178,25 +236,29 @@ Start-Process 'target\release\bundle\nsis\Moss 启动器_0.1.4_x64-setup.exe'
 
 ## 开发与构建
 
-只调整界面时优先使用浏览器预览，不必反复启动或编译 Tauri：
+在 Windows x64 上准备 Rust 1.94 或更高版本、Node.js 22.13.1 或更高版本、pnpm 11.25.0。桌面构建还需要 Windows SDK、C++ 构建工具和 WebView2。首次在仓库根目录安装依赖，然后启动界面预览。
 
 ```powershell
+pnpm install --frozen-lockfile
 pnpm dev
 ```
 
 打开 <http://127.0.0.1:1420/>。浏览器预览提供三个示例实例，可以切换封面和演示过桥动画，不探测本机 Java，也不会启动游戏。预览的封面设置与桌面版独立。修改 `src/` 后会即时热更新。执行 `pnpm build` 和 `pnpm tauri build --no-bundle` 可验证前端和桌面可执行文件，生成安装包时参见[发布与签名](docs/release.md)。
 
 ```powershell
-pnpm install
+# 桌面开发模式
 pnpm tauri dev
-pnpm tauri build
+
+# 本地构建未签名的 Windows 安装包
+pnpm tauri build --no-bundle -- --locked
+pnpm tauri bundle --no-sign --bundles nsis
 ```
 
 如果 Tauri 下载 NSIS 超时，但本机已有 NSIS 缓存，可先设置：
 
 ```powershell
 $env:NSIS_PATH = "$env:LOCALAPPDATA\tauri\NSIS"
-pnpm tauri build
+pnpm tauri bundle --no-sign --bundles nsis
 ```
 
 CLI 仍可用于独立验证 Core：
@@ -219,8 +281,8 @@ target\debug\launcher-cli.exe server update mc.example.com:35383 --root .minecra
 
 ```powershell
 cargo fmt --all -- --check
-cargo test --workspace --offline
-cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 pnpm install --frozen-lockfile --offline
 pnpm build
 ```
@@ -231,11 +293,11 @@ pnpm build
 cargo run -p launcher-core --example modrinth_smoke
 ```
 
-Windows runner 需要 MSVC v143、Windows SDK 和 WebView2；完整 CI 还需要联网安装依赖。签名密钥只存放在受保护的 GitHub Environment `release` 中，不写入仓库；普通 push、PR 和不带 tag 的 `workflow_dispatch` 不读取密钥、不发布。不带 tag 的手动触发只构建未签名的 Windows 安装包与 CLI 并上传 Actions artifact，不能用于自动更新。发布所需 secrets、Environment 审批和完整流程见 [发布与签名](docs/release.md)。
+Windows runner 需要 MSVC v143、Windows SDK 和 WebView2；完整 CI 还需要联网安装依赖。签名密钥只存放在受保护的 GitHub Environment `release` 中，不写入仓库；普通 push、PR 和不带 tag 的 `workflow_dispatch` 不读取密钥、不发布。从分支手动触发会构建 Windows 安装包和 CLI，在临时运行器测试安装、覆盖安装和签名更新，再上传未签名的 Actions 产物。该产物不能用于自动更新。发布所需 secrets、Environment 审批和完整流程见 [发布与签名](docs/release.md)。
 
 服主运行 `mossbridge-server menu --dir ./realm` 可进入[中文管理菜单](tools/server-cli/README.md)。玩家在「添加账户 → 服务器账户」填写游戏地址，启动器会检查相邻端口和同域名的 HTTPS 服务，并核对服务返回的游戏地址。也可直接填写服主提供的 HTTPS 地址。注册时填写一次性邀请码，成功后保存换绑码。邀请码不会写入本机密钥存储。仅回环地址允许 HTTP。
 
-服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供只读 HTTP 服务；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
+服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供文件下载、账户服务和可选的本机管理面板；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
 
 ```powershell
 cargo test -p mossbridge-protocol -p mossbridge-server-core -p mossbridge-server
@@ -259,7 +321,7 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 发布服务默认使用 Minecraft 游戏端口的下一个端口，例如游戏端口 `35383` 对应清单端口 `35384`。公网长期部署仍应在前面增加 HTTPS 反向代理。
 
-首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
+首次安装游戏时会下载版本 JSON、客户端 JAR、运行库、资源和本机库。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
 
 **本机默认皮肤**
 
@@ -310,7 +372,15 @@ CurseForge 官方 API 和整合包安装需要个人 API key。可以在“设�
 
 ## 自动更新
 
-启动器使用 Tauri updater，更新端点为 `https://github.com/baicaibucai1/Moss-Launcher/releases/latest/download/latest.json`。发布包使用 minisign 签名，公钥写在 `src-tauri/tauri.conf.json`，私钥只保留在受保护的发布环境中，不进入仓库；`requireSignedVersion` 已启用，更新器会拒绝未绑定当前版本或版本不匹配的签名。CI 的 tag 发布使用 Tauri CLI `2.13.0` 的 `tauri signer sign --app-version` 生成 `.sig`，再用配置中的公钥和固定版本的 minisign 校验安装包；Tauri CLI 当前没有 `signer verify` 子命令，任何签名或清单校验失败都会阻止发布。GitHub Release 会同时上传安装包、`.sig`、`latest.json`、启动器 CLI、服务端 CLI 和 `SHA256SUMS.txt`。
+启动器启动后会在后台检查 GitHub Releases。也可在「设置 → 启动器更新」手动检查。保存游戏并退出，等待下载和维护任务结束，再选择「立即更新」。下载时会显示进度，校验通过后安装并重启启动器。
+
+- 连接超时可稍后重试，或到[公开发行页](https://github.com/baicaibucai1/Moss-Launcher/releases/latest)下载安装包。
+- 签名或版本校验失败时安装会停止，请重新检查更新。只有通过正式签名的版本才能用于自动更新。
+- 源码和本地测试包可能与已发布版本同号。相同版本不会触发自动更新。
+
+正式更新通过 [latest.json](https://github.com/baicaibucai1/Moss-Launcher/releases/latest/download/latest.json) 获取安装包地址和签名。开发者可在本地使用一次性密钥执行[更新演练](docs/release.md#本地发行演练)，无需正式私钥。签名流程和完整产物列表见[发布与签名](docs/release.md)。
+
+### 数据目录与网络代理
 
 测试或迁移时可以用 `MOSSBRIDGE_HOME`（兼容 `MC_LAUNCHER_HOME`）覆盖游戏数据根目录。
 
@@ -322,4 +392,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-任务运行时、服务器同步的 `InstallPlan`、部分统一下载器、分级完整性缓存、每实例 manifest、Full 独立运行时、稳定整合包 ownership、整合包/服务器同步的增量更新、实例列表重命名/复制/删除、普通实例创建向导、真实版本/加载器目录、本地模组管理和 Modrinth 事务安装，以及 CLI Ctrl+C/SIGTERM 协作取消已经落地。仍在推进的是已有实例的版本/加载器切换界面、Modrinth 已安装模组更新检查、加载器和原版安装的统一下载、完整 `InstallPlan` 迁移、统一任务表驱动前端，以及 CLI/Tauri 能力进一步下沉；CurseForge 无 project ID 的回退 owner 仍会在项目集合变化时产生保守冲突，详见 [架构文档](docs/architecture.md)。NeoForge 登录桥接已在隔离的 1.21.1 服务端验证稳定 UUID、进服和停用拒绝，详见[登录桥说明](server-bridge/README.md)。微软登录真实联调需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。
+后续计划见[开发计划与阶段验收](docs/roadmap.md)。现有实例的版本和加载器切换界面、加载器与原版安装的统一下载、完整 `InstallPlan` 迁移，以及 CLI 和桌面端的共用逻辑仍需完善。整合包的文件归属及保护规则见[架构文档](docs/architecture.md)。NeoForge 登录桥接已在隔离的 1.21.1 服务端验证稳定 UUID、进服和停用拒绝，详见[登录桥说明](server-bridge/README.md)。微软登录真实联调需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。
