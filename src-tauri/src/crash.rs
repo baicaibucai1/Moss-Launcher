@@ -329,6 +329,10 @@ fn classify(text: &str, source: &str) -> Option<(u8, CrashReport)> {
     let text = filtered.as_str();
     let lower = text.to_ascii_lowercase();
 
+    if let Some(report) = startup_failure(text, &lower, source) {
+        return Some(report);
+    }
+
     let fabric_missing = lower.contains("incompatible mods found!")
         || lower.contains("mod resolution encountered an incompatible mod set")
         || ((lower.contains("requires") || lower.contains("depends on"))
@@ -545,6 +549,98 @@ fn classify(text: &str, source: &str) -> Option<(u8, CrashReport)> {
     None
 }
 
+fn startup_failure(text: &str, lower: &str, source: &str) -> Option<(u8, CrashReport)> {
+    // Match the failure line itself. A warning elsewhere in latest.log can be unrelated.
+    let rules: &[(&[&str], &str, &str, &str)] = &[
+        (
+            &[
+                "unrecognized vm option",
+                "improperly specified vm option",
+                "unrecognized option: -x",
+            ],
+            "Java 启动参数无效",
+            "当前 Java 无法识别或解析启动参数。",
+            "在实例设置中检查 Java 版本和自定义 JVM 参数，先移除不兼容的参数再启动。",
+        ),
+        (
+            &[
+                "duplicatemodsexception",
+                "found duplicate mods:",
+                "duplicate mods found",
+            ],
+            "存在重复模组",
+            "加载器发现多个文件提供同一个模组。",
+            "打开 Mod 列表检查冲突，只保留与当前游戏和加载器兼容的一份。",
+        ),
+        (
+            &[
+                "sessionlockexception",
+                "directorylock$lockexception",
+                "overlappingfilelockexception",
+                "being used by another process",
+                "另一个程序正在使用此文件",
+            ],
+            "世界或文件被占用",
+            "游戏未能取得文件的独占访问权。",
+            "确认其他游戏或同步程序已完成写入并正常退出，再重新打开世界。请勿手动删除存档锁。",
+        ),
+        (
+            &[
+                "java.net.bindexception: address already in use",
+                "java.net.bindexception: 地址已在使用",
+            ],
+            "本机端口被占用",
+            "游戏或模组无法监听指定的本地端口。",
+            "检查是否有重复运行的实例，或在开放局域网和模组设置中改用其他可用端口。",
+        ),
+        (
+            &[
+                "no space left on device",
+                "not enough space on the disk",
+                "磁盘空间不足",
+                "磁盘没有足够的空间",
+            ],
+            "磁盘空间不足",
+            "游戏无法继续写入文件。",
+            "检查系统盘和实例所在磁盘的剩余空间，腾出空间后重试。保留存档及其备份。",
+        ),
+        (
+            &[
+                "java.nio.file.accessdeniedexception",
+                "permission denied",
+                "access is denied",
+                "拒绝访问",
+            ],
+            "无法访问游戏文件",
+            "游戏读取或写入文件时被系统拒绝。",
+            "检查当前账户对实例和共享文件目录的读写权限，同时检查文件是否只读或被占用。",
+        ),
+    ];
+    for line in lower.lines().rev() {
+        if line.contains("/warn]")
+            || line.contains("/info]")
+            || line.trim_start().starts_with("at ")
+        {
+            continue;
+        }
+        if let Some(&(needles, title, cause, advice)) = rules
+            .iter()
+            .find(|(needles, ..)| needles.iter().any(|needle| line.contains(needle)))
+        {
+            return Some(build(
+                Failure::Startup,
+                title,
+                cause,
+                advice,
+                text,
+                needles,
+                source,
+            ));
+        }
+    }
+    None
+}
+
 fn has_gpu_module(lower: &str) -> bool {
     const MODULES: &[&str] = &[
         "nvoglv",
@@ -577,6 +673,7 @@ enum Failure {
     Dependency = 85,
     Memory = 88,
     Java = 90,
+    Startup = 91,
 }
 
 fn build(
@@ -692,6 +789,9 @@ fn explain_failure(report: &mut CrashReport, text: &str, kind: &Failure) {
         });
     if let Some(line) = &cause {
         report.exception = Some(truncate_chars(line.trim_start_matches("Caused by: "), 220));
+    }
+    if matches!(kind, Failure::Startup) {
+        return;
     }
     let missing = cause.as_deref().and_then(missing_symbol);
     let lower = text.to_ascii_lowercase();
@@ -880,6 +980,9 @@ fn redact_line(raw: &str) -> Option<String> {
         "bearer",
         "cookie",
         "api-key",
+        "api_key",
+        "access_key",
+        "private_key",
         "apikey",
         "uuid",
         "username",
@@ -942,6 +1045,47 @@ mod tests {
 
     fn diagnose(text: &str) -> CrashReport {
         classify(text, "sample").unwrap().1
+    }
+
+    #[test]
+    fn identifies_startup_errors_without_exposing_private_paths() {
+        for (line, title) in [
+            ("Unrecognized VM option 'TestFlag'", "Java 启动参数无效"),
+            (
+                "net.minecraftforge.fml.loading.moddiscovery.DuplicateModsException",
+                "存在重复模组",
+            ),
+            (
+                "Caused by: java.net.BindException: Address already in use: bind",
+                "本机端口被占用",
+            ),
+            (
+                "java.io.IOException: No space left on device",
+                "磁盘空间不足",
+            ),
+            (
+                "java.nio.file.AccessDeniedException: C:\\private\\options.txt",
+                "无法访问游戏文件",
+            ),
+            (
+                "DirectoryLock$LockException: C:\\private\\session.lock",
+                "世界或文件被占用",
+            ),
+        ] {
+            let report = diagnose(line);
+            assert_eq!(report.title, title);
+            assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+            assert!(!report.advice.is_empty());
+        }
+    }
+
+    #[test]
+    fn ignores_unrelated_warnings_and_sensitive_evidence() {
+        let text =
+            "[main/WARN]: Permission denied\n[Render thread/INFO]: Found duplicate mods: example";
+        assert!(classify(text, "sample").is_none());
+        let report = diagnose("Caused by: java.io.IOException: Permission denied api_key=private");
+        assert!(report.exception.is_none() && report.evidence.is_empty());
     }
 
     #[test]
