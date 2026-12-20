@@ -33,7 +33,7 @@ export function UpdateBanner({
           <button
             className="button button-primary"
             type="button"
-            disabled={installing}
+            disabled={installing || status === "checking"}
             onClick={onInstall}
           >
             {installing ? (
@@ -63,7 +63,7 @@ export function UpdateBanner({
         ? (message ?? "正在下载并安装更新…")
         : status === "error"
           ? (message ?? "更新失败，请稍后重试")
-          : "安装后会保留实例、账户和游戏文件。"}
+          : (message ?? "安装后会保留实例、账户和游戏文件。")}
       {status === "checking" ? (
         <span className="banner-status">
           <RefreshIcon />

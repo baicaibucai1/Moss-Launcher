@@ -43,6 +43,7 @@ export type PageId =
   | "settings";
 
 export type BusyState =
+  | "updating"
   | "preparing"
   | "launching"
   | "syncing"

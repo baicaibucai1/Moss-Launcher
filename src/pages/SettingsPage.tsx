@@ -492,13 +492,13 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                       updateStatus === "installing"
                     }
                     onClick={() =>
-                      void (updateInfo ? installUpdate() : checkUpdates(true))
+                      void (updateInfo && updateStatus !== "error" ? installUpdate() : checkUpdates(true))
                     }
                   >
                     {updateStatus === "checking" ? <Spinner /> : null}
                     {updateStatus === "installing"
                       ? "正在更新"
-                      : updateInfo
+                      : updateInfo && updateStatus !== "error"
                         ? "安装更新"
                         : updateStatus === "checking"
                           ? "检查中"

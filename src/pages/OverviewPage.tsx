@@ -130,6 +130,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
       if (gameTask.status === "cancelling") return "正在取消";
       return taskPhaseLabel(gameTask.phase);
     }
+    if (busy === "updating") return "正在更新启动器";
     if (busy === "syncing") return "正在更新";
     if (busy === "installingJava") return "正在安装 Java";
     if (traveling) return phase === "checking" || busy === "preparing" ? "正在准备" : "正在启动";
@@ -165,7 +166,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
     return serverSync.phase === "current" ? "客户端已同步" : "常规服务器";
   }
 
-  const working = traveling || checking || instanceBusy || installing || !!gameTask || busy === "installingJava";
+  const working = traveling || checking || instanceBusy || installing || !!gameTask || busy === "installingJava" || busy === "updating";
   const ready = tauriRuntime && !disabled && action === "launch";
   if (!activeInstance) {
     return (

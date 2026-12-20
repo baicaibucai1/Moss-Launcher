@@ -217,6 +217,19 @@ const backgroundQueries = new Set([
   "mod-batch-plan", "mod-identify", "mod-update-check", "mod-version-list",
 ]);
 
+function updateFailure(reason: unknown): string {
+  const detail = errorMessage(reason);
+  if (/signature|signed version|minisign|pubkey|public key|签名/i.test(detail))
+    return "更新包签名或版本校验失败，已停止安装。请稍后重新检查更新。";
+  if (/disk full|no space left|os error 112\b|磁盘空间/i.test(detail))
+    return "磁盘空间不足。请清理系统盘和安装盘后重试。";
+  if (/access is denied|permission denied|os error (5|32)\b|拒绝访问/i.test(detail))
+    return "无法写入更新文件。请检查安装目录权限，并关闭占用文件的程序。";
+  if (/timeout|timed out|network|connect|request|dns|超时/i.test(detail))
+    return "连接更新服务失败。请检查网络和 GitHub 访问情况后重试。";
+  return "更新未完成。请稍后重试，或从 GitHub Releases 下载正式安装包。";
+}
+
 function taskBusyState(kind: string): BusyState {
   if (kind === "game-launch") return "launching";
   if (kind === "java-install") {
@@ -354,7 +367,8 @@ export function useLauncherState(): LauncherController {
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
-  const [busy, setBusy] = useState<BusyState>(null);
+  const [taskBusy, setBusy] = useState<BusyState>(null);
+  const busy = updateStatus === "installing" ? "updating" : taskBusy;
   const [activeTask, setActiveTask] = useState<TaskSnapshot | null>(null);
   const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
   const [phase, setPhase] = useState<GamePhase>("idle");
@@ -610,6 +624,12 @@ export function useLauncherState(): LauncherController {
   }, [applyTaskSnapshot]);
 
   // --- updater -------------------------------------------------------------
+  const updatePending = useRef(false);
+  const checkedManually = useRef(false);
+  useEffect(() => () => {
+    void updateInfo?.close().catch(() => undefined);
+  }, [updateInfo]);
+
   const checkUpdates = useCallback(
     async (manual: boolean) => {
       if (!tauriRuntime) {
@@ -619,12 +639,13 @@ export function useLauncherState(): LauncherController {
         }
         return;
       }
-      if (manual) {
-        setUpdateStatus("checking");
-        setUpdateMessage(null);
-      }
+      if (updatePending.current || (!manual && checkedManually.current)) return;
+      if (manual) checkedManually.current = true;
+      updatePending.current = true;
+      setUpdateStatus("checking");
+      setUpdateMessage(null);
       try {
-        const update = await checkForUpdate();
+        const update = await checkForUpdate({ timeout: 15_000 });
         if (update) {
           setUpdateInfo(update);
           setUpdateStatus("available");
@@ -645,35 +666,60 @@ export function useLauncherState(): LauncherController {
       } catch (reason) {
         if (manual) {
           setUpdateStatus("error");
-          setUpdateMessage(errorMessage(reason));
+          setUpdateMessage(updateFailure(reason));
         } else {
-          console.warn("自动检查更新失败", reason);
+          setUpdateStatus("idle");
         }
+      } finally {
+        updatePending.current = false;
       }
     },
     [pushActivity, tauriRuntime],
   );
 
   const installUpdate = useCallback(async () => {
-    if (!updateInfo || updateStatus === "installing") {
+    if (!updateInfo || updatePending.current || updateStatus === "installing") {
       return;
     }
-    if (busy || instanceBusy || phase !== "idle") {
+    if (busy || instanceBusy || accountBusy || phase !== "idle" ||
+        tasks.some(task => !isTerminalTask(task) && !backgroundQueries.has(task.kind))) {
       setUpdateMessage("请先等待当前任务结束或退出游戏，再安装更新。");
       return;
     }
+    updatePending.current = true;
     setUpdateStatus("installing");
     setUpdateMessage("正在下载并安装更新，完成后启动器会自动重启…");
     pushActivity("downloading", `正在安装 Moss 启动器 ${updateInfo.version}`);
     try {
-      await updateInfo.downloadAndInstall();
+      let total = 0;
+      let received = 0;
+      let lastPaint = 0;
+      await updateInfo.downloadAndInstall(event => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+        } else if (event.event === "Progress") {
+          received += event.data.chunkLength;
+          const now = performance.now();
+          if (now - lastPaint < 180) return;
+          lastPaint = now;
+          const progress = total ? `${formatBytes(received)} / ${formatBytes(total)}` : formatBytes(received);
+          setUpdateMessage(`正在下载更新 · ${progress}`);
+        } else {
+          setUpdateMessage("正在校验并安装更新，完成后启动器会自动重启…");
+        }
+      }, { timeout: 180_000 });
       await relaunch();
     } catch (reason) {
+      const message = updateFailure(reason);
       setUpdateStatus("error");
-      setUpdateMessage(errorMessage(reason));
-      pushActivity("error", errorMessage(reason), "error");
+      setUpdateMessage(message);
+      pushActivity("error", message, "error");
+    } finally {
+      updatePending.current = false;
     }
   }, [
+    accountBusy,
+    tasks,
     busy,
     instanceBusy,
     phase,
