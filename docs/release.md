@@ -54,6 +54,33 @@ Tauri 在本地生成 `Moss 启动器_X.Y.Z_x64-setup.exe`。工作流在签名�
 
 如果从 tag ref 手动触发，仍会执行与 tag push 相同的版本、`main` 祖先和审批检查。
 
+## 本地发行演练
+
+在 Windows x64 上，从仓库根目录使用 PowerShell 7.3 或更高版本。首次构建需要联网获取依赖。请使用未设置正式签名密钥的终端。
+
+```powershell
+pnpm install --frozen-lockfile
+cargo test --workspace --locked
+cargo build --release --locked -p launcher-cli -p mossbridge-server
+pnpm tauri build --no-bundle -- --locked
+pnpm tauri bundle --no-sign --bundles nsis
+pwsh -NoProfile -NonInteractive -File tools/release/test-update.ps1
+```
+
+[演练脚本](../tools/release/test-update.ps1)复制安装包和两个 CLI 到临时目录，生成一次性密钥，对安装包副本签名，再调用与正式发布共用的[清单生成脚本](../tools/release/write-manifest.ps1)。脚本复算五个文件的 SHA-256，检查顺序，并验证清单生成器会拒绝多余文件。演练结束后清理临时目录。本地产出的原始安装包仍未签名。
+
+[更新器集成测试](../src-tauri/tests/release_update.rs)在无窗口的 Tauri 测试环境中模拟旧版本，通过回环地址检查更新、下载并验签，验证同版本不提示更新，篡改文件或版本号会失败。仅测试进程使用临时公钥和本机 HTTP 地址。测试不执行安装程序，也不修改正式配置。
+
+## Windows 安装验收
+
+分支手动构建和版本标签构建都会在打包后运行[安装测试](../tools/release/test-install.ps1)和更新演练。安装测试仅允许在 GitHub 托管的临时 Windows 运行器执行。发现已有安装、用户数据或启动器进程时会中止。
+
+1. 用 NSIS 静默安装到含空格和中文的独立目录，核对安装路径、版本、卸载器和注册信息。
+2. [比较程序摘要](../tools/release/verify-install.mjs)，在内存中处理 Tauri 的 NSIS 标识差异，保留构建文件原样。
+3. 在临时运行器的应用数据目录写入标记，重复安装，验证标记仍在且未自动打开启动器。
+
+首次验收应查看分支手动构建的日志和未签名产物。托管运行器可以验证干净的应用安装环境，不能覆盖缺少 WebView2 的消费版 Windows、用户已有实例迁移和真实游戏启动。正式版本还需从旧版客户端访问公开更新源，核对签名、安装后的版本、重启及实例保留情况。
+
 ## 签名与清单校验
 
 当前安装的 Tauri CLI `2.13.0` 没有 `tauri signer verify` 子命令。工作流使用同一 CLI 的 `tauri signer sign --app-version X.Y.Z` 生成 Tauri updater `.sig`，然后把 Tauri 的 base64 包装解码为 minisign 文件，并用 `src-tauri/tauri.conf.json` 中的公钥执行：
