@@ -1,5 +1,5 @@
 import { CrashDialog } from "./components/CrashDialog";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
 import { useAccounts } from "./hooks/useAccounts";
 import { loadLoadingMessages } from "./launcher-config";
@@ -12,9 +12,11 @@ import { InstancesPage } from "./pages/InstancesPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AccountPage } from "./pages/AccountPage";
-import { FriendsPage } from "./pages/FriendsPage";
+import { Spinner } from "./components/Icons";
 import type { PageId } from "./types";
 import { BOOT_MIN_DURATION_MS } from "./launcher-config";
+
+const FriendsPage = lazy(() => import("./pages/FriendsPage").then(m => ({ default: m.FriendsPage })));
 
 export default function App() {
   const controller = useLauncherState();
@@ -110,7 +112,11 @@ export default function App() {
             {page === "account" ? (
               <AccountPage controller={controller} book={accountBook} />
             ) : null}
-            {page === "friends" && <FriendsPage controller={controller} onNavigate={handleNavigate} />}
+            {page === "friends" && (
+              <Suspense fallback={<Spinner label="正在加载好友联机" />}>
+                <FriendsPage controller={controller} onNavigate={handleNavigate} />
+              </Suspense>
+            )}
             {page === "instances" ? (
               <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
             ) : null}

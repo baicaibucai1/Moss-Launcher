@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  getFriendRoom, leaveFriendRoom, startFriendRoom,
+  getFriendRoom, leaveFriendRoom, startFriendRoom, friendModPlan, installFriendMods, type FriendModPlan,
   type FriendEngine, type FriendRequest, type FriendRoom,
 } from "../api";
 import { CheckIcon, CopyIcon, PlayIcon, Spinner } from "../components/Icons";
-import { PageHeader } from "../components/Primitives";
+import { Modal, PageHeader } from "../components/Primitives";
 import type { LauncherController } from "../hooks/useLauncherState";
-import { errorMessage } from "../lib/format";
+import { errorMessage, formatBytes, LOADER_LABELS } from "../lib/format";
 import type { PageId } from "../types";
 import "./friends.css";
 
@@ -37,6 +37,123 @@ function CopyField({ label, value }: { label: string; value: string }) {
   );
 }
 
+function JoinGame({ id, instanceId, controller, running, auto, disabled, switchInstance, leave }: {
+  id: number; instanceId: string; controller: LauncherController;
+  running: boolean; auto: boolean; disabled: boolean; switchInstance: () => void; leave: () => void;
+}) {
+  const [plan, setPlan] = useState<FriendModPlan | null>();
+  const [prompt, setPrompt] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [issue, setIssue] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [requested, setRequested] = useState(false);
+  const pending = useRef(auto);
+  const alive = useRef(true);
+  const { handleLaunch } = controller;
+
+  useEffect(() => {
+    let current = true;
+    alive.current = true;
+    void friendModPlan(id, instanceId).then((next) => {
+      if (!current) return;
+      setPlan(next);
+      if (next && (!next.compatible || next.missing.length)) {
+        pending.current = false;
+        setPrompt(true);
+      }
+    }).catch((e) => {
+      if (!current) return;
+      pending.current = false;
+      setIssue(errorMessage(e));
+    });
+    return () => { current = false; alive.current = false; };
+  }, [id, instanceId, revision]);
+
+  useEffect(() => {
+    if (running) pending.current = false;
+    if (disabled || installing || plan === undefined || !pending.current || issue) return;
+    pending.current = false;
+    setRequested(true);
+    void handleLaunch(id);
+  }, [id, disabled, running, installing, plan, issue, handleLaunch]);
+
+  async function install() {
+    if (!plan?.compatible || running || installing) return;
+    setInstalling(true);
+    setIssue("");
+    try {
+      const count = await installFriendMods(id, instanceId, plan.missing.map(m => m.sha256));
+      if (!alive.current) return;
+      const next = await friendModPlan(id, instanceId);
+      if (!alive.current) return;
+      setPlan(next);
+      if (next?.compatible && next.missing.length === 0) {
+        setPrompt(false);
+        pending.current = true;
+      } else {
+        setIssue("已安装 " + count + " 个。未收录、已停用、超过 128 MiB 或有冲突的模组请在 Mod 列表中核对。");
+      }
+    } catch (e) {
+      setIssue(errorMessage(e));
+    } finally {
+      setInstalling(false);
+    }
+  }
+
+  const differences = plan && (!plan.compatible || plan.missing.length > 0);
+  const environment = plan && ("Minecraft " + plan.game + " · " + (plan.loader
+    ? LOADER_LABELS[plan.loader.kind] + " " + plan.loader.version : "原版"));
+  function launch() {
+    pending.current = false;
+    setPrompt(false);
+    setRequested(true);
+    void handleLaunch(id);
+  }
+  function recheck() {
+    setPrompt(false);
+    setIssue("");
+    setPlan(undefined);
+    pending.current = !running;
+    setRevision(n => n + 1);
+  }
+  return <>
+    {plan === undefined && !issue && <Spinner label="正在比对游戏版本与模组" />}
+    {plan === null && <p>该邀请码没有提供模组清单，请自行核对游戏版本和模组。</p>}
+    {plan && <p>{environment} · {plan.total} 个模组
+      {!plan.compatible ? " · 实例不匹配" : plan.missing.length ? " · 缺少 " + plan.missing.length + " 个" : " · 已匹配"}</p>}
+    {differences && <button className="button button-primary" onClick={() => setPrompt(true)}>
+      {plan.compatible ? "查看缺少的模组" : "查看版本差异"}</button>}
+    {!differences && !running && plan !== undefined && <button className="button button-primary" disabled={disabled} onClick={launch}>
+      <PlayIcon />{controller.phase === "idle" ? "启动并加入" : "启动中…"}</button>}
+    {(differences || issue) && <button className="button" disabled={installing} onClick={recheck}>重新检查</button>}
+    {issue && !prompt && <p className="friend-error" role="alert">{issue}</p>}
+    {requested && controller.error && <p className="friend-error" role="alert">{controller.error}</p>}
+    {plan && <Modal open={prompt} onClose={() => setPrompt(false)} closeDisabled={installing}
+      title={!plan.compatible ? "游戏版本或加载器不匹配" : "缺少 " + plan.missing.length + " 个模组"}
+      description={"房主使用 " + environment}
+      footer={<>
+        {installing ? <button className="button" onClick={leave}>取消下载并退出房间</button> :
+          <button className="button" onClick={() => setPrompt(false)}>暂不处理</button>}
+        {!plan.compatible ? <button className="button button-primary" onClick={switchInstance}>切换实例</button> :
+          !running && <>
+            <button className="button" disabled={disabled || installing} onClick={launch}>跳过并加入</button>
+            <button className="button button-primary" disabled={disabled || installing} onClick={() => void install()}>
+              {installing ? "正在下载并校验…" : "下载并加入"}
+            </button>
+          </>}
+      </>}>
+      <div className="friend-mods">
+        {!plan.compatible ? <p>请切换到匹配的实例，再回到好友联机。已建立的房间连接会保留。</p> :
+          running ? <p>请先退出游戏，再下载模组。启动器不会关闭正在运行的游戏。</p> :
+          <p>从 Modrinth 下载到「{controller.activeInstance?.name}」，共 {formatBytes(plan.missing.reduce((sum, m) => sum + m.size, 0))}。只添加校验一致的文件，不覆盖已有模组。模组会运行代码，请仅接受可信好友的邀请。</p>}
+        {plan.missing.length > 0 && <ul>{plan.missing.map(m =>
+          <li key={m.sha256}><span>{m.name} {m.version}</span><small>{formatBytes(m.size)}</small></li>)}</ul>}
+        {issue && <p className="friend-error" role="alert">{issue}</p>}
+      </div>
+    </Modal>}
+  </>;
+}
+
 export function FriendsPage({ controller, onNavigate }: {
   controller: LauncherController;
   onNavigate: (page: PageId) => void;
@@ -51,9 +168,11 @@ export function FriendsPage({ controller, onNavigate }: {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [pollError, setPollError] = useState(false);
-  const [launchRequested, setLaunchRequested] = useState(false);
+  const [guide, setGuide] = useState(false);
+  const [joinTarget, setJoinTarget] = useState<string | null>(null);
   const active = room && room.phase !== "ended";
   const disabled = working || loading || !tauriRuntime || !player;
+  useEffect(() => { setJoinTarget(null); }, [activeInstance?.id]);
 
   // The backend owns the room even while the user is on another page.
   useEffect(() => {
@@ -81,11 +200,19 @@ export function FriendsPage({ controller, onNavigate }: {
 
   async function changeRoom(request?: FriendRequest) {
     setError("");
+    if (request?.action === "host" && !gameRunning) {
+      setGuide(true);
+      return;
+    }
     setWorking(true);
-    setLaunchRequested(false);
+    setJoinTarget(null);
     try {
       if (request) {
-        setRoom(await startFriendRoom(request, player));
+        const next = await startFriendRoom(request, player);
+        setRoom(next);
+        if (request.action === "join" && phase === "idle" && activeInstance) {
+          setJoinTarget(next.id + "/" + activeInstance.id);
+        }
         setInvite("");
       } else if (room) {
         await leaveFriendRoom(room.id);
@@ -100,7 +227,7 @@ export function FriendsPage({ controller, onNavigate }: {
 
   const startDisabled = !activeInstance || !derived.javaAvailable || !player ||
     !controller.status || !!controller.busy || controller.instanceBusy || phase !== "idle" || working;
-  const gameRunning = phase === "running";
+  const gameRunning = phase === "running" || controller.pid != null;
   const usingTerracotta = room ? room.engine === "terracotta" : engine === "terracotta";
   return (
     <section className="page friends">
@@ -125,19 +252,22 @@ export function FriendsPage({ controller, onNavigate }: {
             </div>
             {room.message && <p role="status">{room.message}</p>}
             {room.invite && <>
-              <CopyField label="邀请码" value={room.invite} />
-              <p>仅分享给信任的好友。{room.engine === "iroh" && "邀请自开房起 2 小时内有效。"}离开世界后联机结束。</p>
+              {room.mossInvite && <CopyField label="Moss 邀请码" value={room.mossInvite} />}
+              <CopyField label={room.engine === "iroh" ? "Moss 邀请码" : "陶瓦码"} value={room.invite} />
+              <p>{room.engine === "terracotta" && (room.mossInvite
+                ? "陶瓦码仅供连接。"
+                : "当前陶瓦码不含模组清单。Moss 邀请需连接 Iroh 公共节点。")}
+                Moss 邀请会分享已启用的模组清单，2 小时内有效。请仅发给信任的好友。</p>
             </>}
             {room.address && <>
               <CopyField label="地址" value={room.address} />
-              <p>游戏中可在「多人游戏 → 直接连接」粘贴此地址。请使用与房主匹配的游戏版本和模组。</p>
-              {!gameRunning && <button className="button button-primary" type="button" disabled={startDisabled}
-                onClick={() => { setLaunchRequested(true); void controller.handleLaunch(room.id); }}>
-                <PlayIcon />{phase === "idle" ? "启动并加入" : "启动中…"}
-              </button>}
+              <p>游戏已运行或未自动进服时，在「多人游戏 → 直接连接」粘贴上方地址。</p>
+              {activeInstance && <JoinGame key={room.id + "/" + activeInstance.id} id={room.id}
+                instanceId={activeInstance.id} controller={controller} running={gameRunning}
+                auto={joinTarget === room.id + "/" + activeInstance.id} disabled={startDisabled}
+                switchInstance={() => onNavigate("instances")} leave={() => void changeRoom()} />}
               {(!activeInstance || !derived.javaAvailable) && !gameRunning &&
                 <p>请在实例列表中选择已安装游戏和 Java 的实例。</p>}
-              {launchRequested && controller.error && <p className="friend-error" role="alert">{controller.error}</p>}
             </>}
             <div><button type="button" className="button" disabled={working} onClick={() => void changeRoom()}>
               {!active ? "返回" : room.phase === "connecting" ? "取消" : room.host ? "关闭房间" : "退出房间"}
@@ -159,7 +289,7 @@ export function FriendsPage({ controller, onNavigate }: {
             void changeRoom({ action: "host", engine, port: engine === "iroh" && port ? Number(port) : undefined });
           }}>
             <h2>创建房间</h2>
-            <p>进入单人世界，按 Esc 选择「对局域网开放」，然后回来创建房间。</p>
+            <p>{gameRunning ? "进入单人世界，按 Esc → 对局域网开放 → 创建局域网世界。" : "没有正在运行的实例。请先从 Moss 启动游戏并开放单人世界。"}</p>
             <fieldset aria-label="联机方式" className="friend-engines">
               {(["terracotta", "iroh"] as const).map((id) => (
                 <label key={id}>
@@ -173,25 +303,37 @@ export function FriendsPage({ controller, onNavigate }: {
               <input type="number" min={1024} max={65535} value={port}
                 onChange={(e) => setPort(e.target.value)} placeholder="留空自动查找" />
             </label>}
-            <button type="submit" className="button button-primary" disabled={disabled}>创建房间</button>
+            <button type="submit" className="button button-primary" disabled={working || !tauriRuntime || (gameRunning && disabled)}>
+              {working ? "正在准备…" : gameRunning ? "创建房间" : "如何开放局域网"}
+            </button>
           </form>
           <form onSubmit={(event) => {
             event.preventDefault();
             void changeRoom({ action: "join", invite: invite.trim() });
           }}>
             <h2>加入房间</h2>
-            <p>粘贴朋友发来的邀请码，自动识别陶瓦或 Moss 联机。</p>
+            <p>粘贴邀请码后自动连接。Moss 邀请会比对模组，缺少时先询问再下载。</p>
             <label className="field">
               <span className="field-label">邀请码</span>
               <input value={invite} onChange={(e) => setInvite(e.target.value)}
                 placeholder="U/… 或 MOSS-…" spellCheck={false} autoComplete="off" maxLength={256} />
             </label>
-            <button type="submit" className="button" disabled={disabled || !invite.trim()}>加入房间</button>
+            <button type="submit" className="button" disabled={disabled || !invite.trim()}>{gameRunning ? "加入房间" : "连接并加入游戏"}</button>
           </form>
         </div>
       )}
       {pollError && <p className="friend-error" role="alert">暂时无法读取房间状态，正在重试…</p>}
       {error && <p className="friend-error" role="alert">{error}</p>}
+      <Modal open={guide && !gameRunning} title="先开放一个单人世界" size="small" onClose={() => setGuide(false)}
+        description="没有正在运行的实例。请用 Moss 启动要分享的游戏。"
+        footer={<button className="button button-primary" onClick={() => { setGuide(false); onNavigate(activeInstance ? "overview" : "instances"); }}>
+          {activeInstance ? "去首页启动游戏" : "选择实例"}</button>}>
+        <ol className="friend-steps">
+          <li>在 Minecraft 中选择「单人游戏」，进入要分享的存档。</li>
+          <li>按 Esc 选择「对局域网开放」，设置游戏模式，点击「创建局域网世界」。</li>
+          <li>聊天栏出现端口号后，保持世界打开，回到「好友联机」创建房间。</li>
+        </ol>
+      </Modal>
       <div className="friend-info">
         {!tauriRuntime ? <span>请使用桌面版创建或加入房间。</span> :
           player ? <span>联机昵称 · {player}</span> : <span>请先在账户页设置游戏昵称。</span>}

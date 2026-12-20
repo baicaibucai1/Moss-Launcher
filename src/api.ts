@@ -1052,6 +1052,7 @@ export interface LaunchRequest {
   memoryMb: number;
   server: string | null;
   friendRoomId?: number;
+  friendInstanceId?: string;
   width: number;
   height: number;
   language: string;
@@ -2650,11 +2651,28 @@ export interface FriendRoom {
   phase: "connecting" | "ready" | "ended";
   message: string;
   invite: string | null;
+  mossInvite: string | null;
   address: string | null;
   members: string[];
   hostName: string | null;
   route: "direct" | "relay" | null;
   rttMs: number | null;
+}
+
+export interface FriendModPlan {
+  game: string;
+  loader: PackLoader | null;
+  compatible: boolean;
+  total: number;
+  missing: { name: string; version: string; sha256: string; size: number }[];
+}
+
+export function friendModPlan(id: number, instanceId: string) {
+  return invoke<FriendModPlan | null>("friend_mod_plan", { id, instanceId });
+}
+
+export function installFriendMods(id: number, instanceId: string, approved: string[]) {
+  return invoke<number>("install_friend_mods", { id, instanceId, approved });
 }
 
 export function startFriendRoom(request: FriendRequest, player: string) {

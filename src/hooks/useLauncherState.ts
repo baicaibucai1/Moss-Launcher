@@ -1763,6 +1763,7 @@ export function useLauncherState(): LauncherController {
         ),
         server: friendRoomId === undefined ? activeServerAddress || null : null,
         friendRoomId,
+        friendInstanceId: friendRoomId === undefined ? undefined : activeInstance.id,
         width: launchPreferences.width,
         height: launchPreferences.height,
         language: launchPreferences.language,

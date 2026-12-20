@@ -4,7 +4,13 @@
   font-size: var(--font-sm);
   line-height: 1.65;
 }
-.friends .friend-error { color: var(--danger); }
+.friends .friend-error, .friend-mods .friend-error { color: var(--danger); }
+.friend-steps { padding-left: 20px; margin: 0; line-height: 1.75; }
+.friend-steps li + li { margin-top: 10px; }
+.friend-mods { display: grid; gap: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.friend-mods ul { margin: 0; padding: 0; max-height: 34vh; overflow-y: auto; }
+.friend-mods li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.friend-mods small { flex: none; color: var(--muted); }
 .friend-instance, .friend-room-heading {
   display: flex;
   align-items: center;

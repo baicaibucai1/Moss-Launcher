@@ -7,8 +7,8 @@ use launcher_core::{
     CancelToken, GamePaths, InstalledVersion, IsolationMode, LaunchConfig, LoaderKind, LoaderRef,
     MinecraftProfile, PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
     TaskId, TaskSnapshot, authenticate_with_device_code, find_java, http, inspect_java,
-    inspect_pack, install_loader_with_control, install_version_with_control, launch,
-    microsoft_client_id, ping_server, refresh_saved_account, saved_profile, sign_out,
+    inspect_pack, install_loader_with_control, install_version_with_control, microsoft_client_id,
+    ping_server, prepare_launch, refresh_saved_account, saved_profile, sign_out,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -80,6 +80,8 @@ pub struct LaunchRequest {
     server: Option<String>,
     #[serde(default)]
     friend_room_id: Option<u32>,
+    #[serde(default)]
+    friend_instance_id: Option<String>,
     width: u32,
     height: u32,
     #[serde(default)]
@@ -1297,6 +1299,14 @@ pub async fn launch_game(
     let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<(u32, u64)> {
         let instance = launch_state.active_instance()?;
         let launch_account = if let Some(id) = request.friend_room_id {
+            anyhow::ensure!(
+                launch_state.active_launch()?.is_none(),
+                "游戏已运行，请使用多人游戏中的直接连接"
+            );
+            anyhow::ensure!(
+                request.friend_instance_id.as_deref() == Some(instance.id.as_str()),
+                "实例已切换，请重新检查模组"
+            );
             // A room uses the player's ordinary game identity. Server-account
             // proofs are scoped to the instance's configured private server.
             launch_state
@@ -1442,7 +1452,15 @@ pub async fn launch_game(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or_default();
-        let mut child = launch(&installed, &paths, &config)?;
+        let mut prepared = prepare_launch(&installed, &paths, &config)?;
+        if let Some(id) = request.friend_room_id {
+            let address = launch_state
+                .friends
+                .game_address(id)
+                .map_err(anyhow::Error::msg)?;
+            friend_join_args(&mut prepared.game_args, &address)?;
+        }
+        let mut child = prepared.spawn()?;
         let pid = child.id();
         if let Err(error) = launch_state.set_active_launch(ActiveLaunch {
             pid,
@@ -1769,6 +1787,43 @@ where
     }
 }
 
+fn friend_join_args(args: &mut Vec<String>, address: &str) -> anyhow::Result<()> {
+    // Version metadata provides Quick Play on recent Minecraft versions.
+    // Older versions take a separate host and port. Remove stale instance
+    // overrides so they cannot redirect this launch to a different server.
+    let quick = args
+        .iter()
+        .any(|arg| arg == "--quickPlayMultiplayer" || arg == "--quickPlayPath");
+    let mut filtered = Vec::with_capacity(args.len() + 4);
+    let mut iter = args.drain(..).peekable();
+    while let Some(arg) = iter.next() {
+        let key = arg.split('=').next().unwrap_or_default();
+        if matches!(
+            key,
+            "--server"
+                | "--port"
+                | "--quickPlayMultiplayer"
+                | "--quickPlaySingleplayer"
+                | "--quickPlayRealms"
+        ) {
+            if !arg.contains('=') && iter.peek().is_some_and(|item| !item.starts_with("--")) {
+                iter.next();
+            }
+        } else {
+            filtered.push(arg);
+        }
+    }
+    drop(iter);
+    if quick {
+        filtered.extend(["--quickPlayMultiplayer".into(), address.into()]);
+    } else {
+        let (host, port) = launcher_core::parse_server_address(address)?;
+        filtered.extend(["--server".into(), host, "--port".into(), port.to_string()]);
+    }
+    *args = filtered;
+    Ok(())
+}
+
 fn recover_instance_before_launch(root: &std::path::Path) -> anyhow::Result<()> {
     launcher_core::transaction::FileTransaction::recover(root).context("恢复实例中断事务失败")?;
     Ok(())
@@ -1844,6 +1899,7 @@ mod tests {
             memory_mb: 2048,
             server: Some("  ".to_string()),
             friend_room_id: None,
+            friend_instance_id: None,
             width: 1280,
             height: 720,
             language: None,
@@ -1851,6 +1907,33 @@ mod tests {
             master_volume: None,
             client_id: None,
         }
+    }
+
+    #[test]
+    fn friend_join_replaces_stale_targets_for_quick_play_and_legacy_clients() {
+        let mut modern = vec![
+            "--quickPlayPath".into(),
+            "log".into(),
+            "--quickPlayMultiplayer".into(),
+            "old".into(),
+            "--server=stale".into(),
+        ];
+        super::friend_join_args(&mut modern, "127.0.0.1:45678").unwrap();
+        assert_eq!(
+            modern,
+            [
+                "--quickPlayPath",
+                "log",
+                "--quickPlayMultiplayer",
+                "127.0.0.1:45678"
+            ]
+        );
+        let mut legacy = vec!["--port".into(), "25565".into(), "--fullscreen".into()];
+        super::friend_join_args(&mut legacy, "127.0.0.1:45678").unwrap();
+        assert_eq!(
+            legacy,
+            ["--fullscreen", "--server", "127.0.0.1", "--port", "45678"]
+        );
     }
 
     #[test]
