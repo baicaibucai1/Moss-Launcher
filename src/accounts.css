@@ -59,7 +59,7 @@
 
 .account-entry:focus-visible, .skin-viewport:focus-visible { outline-offset: -2px; }
 .account-entry:hover, .login-methods button:hover, .account-icon:hover:not(:disabled) { background: var(--surface-soft); }
-.account-entry[aria-pressed="true"] { background: #f2f2f2; }
+.account-entry[aria-pressed="true"] { background: var(--selection); }
 .account-check { display: flex; margin-left: auto; color: var(--orange); }
 .account-check svg { width: 16px; height: 16px; stroke-width: 2.6; }
 .account-entry-copy, .player-info, .player-name-row, .account-workspace { min-width: 0; }
@@ -81,7 +81,7 @@
   background-repeat: no-repeat;
   border-radius: inherit;
 }
-.skin-face { flex: none; width: 38px; height: 38px; border-radius: 5px; background-color: #e6e6e6; }
+.skin-face { flex: none; width: 38px; height: 38px; border-radius: 5px; background-color: var(--surface-sunken); }
 .skin-face > span { width: 100%; height: 100%; }
 .account-link .skin-face { width: 28px; height: 28px; border-radius: 4px; }
 
@@ -90,11 +90,9 @@
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
-  scrollbar-width: none;
+  scrollbar-width: thin;
   padding-right: 4px;
 }
-.account-workspace::-webkit-scrollbar,
-.player-info::-webkit-scrollbar { width: 0; height: 0; }
 .player-details {
   flex: 1;
   display: grid;
@@ -202,11 +200,11 @@
 .player-info { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; overflow-wrap: anywhere; container-type: inline-size; }
 @media (min-width: 731px) {
   .player-details { min-height: 356px; grid-template-rows: minmax(0, 1fr); }
-  .player-info { max-height: 100%; overflow-y: auto; scrollbar-width: none; padding-right: 5px; }
+  .player-info { max-height: 100%; overflow-y: auto; scrollbar-width: thin; padding-right: 5px; }
   .player-info > * { flex-shrink: 0; }
 }
 .player-passport { position: relative; width: 100%; display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr); }
-.personal-seal { position: absolute; top: 0; right: 0; width: clamp(54px, 24cqw, 80px); color: #313131; }
+.personal-seal { position: absolute; top: 0; right: 0; width: clamp(54px, 24cqw, 80px); color: var(--text-soft); }
 .personal-seal text { transform-origin: center; transform: rotate(12deg); }
 .personal-seal text { font: 600 9.2px/1 Arial, sans-serif; letter-spacing: 1.15px; fill: currentColor; }
 .player-passport > :is(.player-name-row, .player-provider, .player-status) { max-width: 72%; }
@@ -256,7 +254,7 @@
   border-radius: 8px;
 }
 .cape-swatch:hover { background: var(--surface-soft); }
-.cape-swatch[aria-pressed="true"] { background: #fff7ef; border-color: #ffc497; }
+.cape-swatch[aria-pressed="true"] { background: var(--selection); border-color: var(--orange); }
 .cape-swatch svg { width: 16px; height: 16px; color: var(--orange); }
 .cape-swatch strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
 .cape-swatch small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
@@ -275,11 +273,11 @@
 .wardrobe-manage:hover { color: var(--text); }
 .wardrobe .account-icon { color: var(--text); }
 .wardrobe-rack { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: calc((100% - 24px) / 4); gap: 8px; padding-block: 6px 3px; overflow-x: auto; scrollbar-width: thin; scroll-snap-type: x proximity; }
-.outfit { display: grid; place-items: center; position: relative; aspect-ratio: .72; border-radius: 5px; border: 1px solid transparent; background: #f4f4f3; overflow: hidden; scroll-snap-align: start; }
+.outfit { display: grid; place-items: center; position: relative; aspect-ratio: .72; border-radius: 5px; border: 1px solid transparent; background: var(--surface-sunken); overflow: hidden; scroll-snap-align: start; }
 .outfit img { width: 100%; height: 100%; min-height: 0; object-fit: contain; transition: transform .18s var(--ease); }
 .outfit:hover img { transform: scale(1.08); }
 .outfit:focus-visible { outline-offset: -2px; }
-.outfit[aria-pressed="true"] { border-color: var(--orange); background: #fff4ed; }
+.outfit[aria-pressed="true"] { border-color: var(--orange); background: var(--selection); }
 .outfit svg { position: absolute; width: 14px; height: 14px; }
 .worn-mark { right: 0; bottom: 0; color: white; stroke-width: 3; background: var(--orange); border-top-left-radius: 5px; }
 .favorite-mark { left: 2px; top: 2px; color: var(--orange); fill: currentColor; }
@@ -320,7 +318,7 @@
   border-top: 1px solid var(--border);
 }
 .skin-settings h3 { font-size: 14px; font-weight: 550; }
-.account-segment { display: flex; gap: 3px; padding: 3px; background: #f1f1f1; border-radius: 7px; }
+.account-segment { display: flex; gap: 3px; padding: 3px; background: var(--surface-sunken); border-radius: 7px; }
 .account-segment button {
   flex: 1;
   min-height: 31px;
@@ -331,7 +329,7 @@
   border-radius: 5px;
 }
 .account-segment button:hover { color: var(--text); }
-.account-segment button[aria-pressed="true"] { background: white; color: var(--text); border-color: #e2e2e2; }
+.account-segment button[aria-pressed="true"] { background: var(--surface); color: var(--text); border-color: var(--border); }
 .skin-actions, .account-operations { flex-wrap: wrap; gap: 14px; }
 .upload-skin { flex: 1; min-height: 40px; font-weight: 500; }
 .account-caption { color: var(--muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
@@ -352,7 +350,7 @@
 }
 .account-add { width: 100%; min-height: 44px; padding-inline: 8px; gap: 9px; font-size: 15px; font-weight: 550; }
 .account-add svg { width: 20px; height: 20px; }
-.account-add:hover:not(:disabled) svg { color: #ff7438; }
+.account-add:hover:not(:disabled) svg { color: var(--orange); }
 
 .login-methods, .account-form { display: grid; gap: 16px; }
 .login-methods { gap: 2px; }

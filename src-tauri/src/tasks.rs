@@ -17,7 +17,7 @@ pub(crate) fn is_background_query(kind: &str) -> bool {
 pub(crate) struct AppTask {
     // Drop the run before releasing the exclusive guard, including on panic.
     run: Option<TaskRun>,
-    _busy: Option<BusyGuard>,
+    busy: Option<BusyGuard>,
 }
 
 impl AppTask {
@@ -40,7 +40,7 @@ impl AppTask {
         }
         Ok(Self {
             run: Some(state.tasks.start(kind)),
-            _busy: busy,
+            busy,
         })
     }
 
@@ -61,6 +61,12 @@ impl AppTask {
             .as_ref()
             .expect("settled task cannot expose a context")
             .context()
+    }
+
+    // A successful launch finishes its progress task, but Minecraft still
+    // owns the instance until the process watcher observes its exit.
+    pub(crate) fn take_launch_guard(&mut self) -> BusyGuard {
+        self.busy.take().expect("launch must hold the writer guard")
     }
 
     pub(crate) fn complete(mut self) -> TaskSnapshot {
@@ -115,6 +121,24 @@ mod tests {
         let accounts = ServerAccountStore::load(root.join("server-accounts.json")).unwrap();
         let state = AppState::new(install_root, root.join("java"), manager, accounts);
         (state, root)
+    }
+
+    #[test]
+    fn launch_transfers_exclusive_access_only_on_success() {
+        let (state, root) = test_state("launch-guard");
+        let cancelled = AppTask::begin(&state, "game-launch").unwrap();
+        state.tasks.cancel(&cancelled.id());
+        assert!(cancelled.context().check_cancelled().is_err());
+        cancelled.cancel();
+        let mut launch = AppTask::begin(&state, "game-launch").unwrap();
+        let guard = launch.take_launch_guard();
+        launch.complete();
+        assert!(!state.tasks.has_active_tasks());
+        assert!(AppTask::begin(&state, "game-install").is_err());
+        drop(guard);
+        AppTask::begin(&state, "game-install").unwrap().complete();
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -6,6 +6,7 @@ import {
 } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { LOADER_LABELS } from "../lib/format";
+import { gameInstallLabel } from "../lib/tasks";
 import { PostcardEditor } from "../components/PostcardEditor";
 import { InstanceThumbnail } from "../components/Homepage";
 import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
@@ -380,10 +381,10 @@ export function InstancesPage({
                       <button
                         type="button"
                         className="text-button"
-                        disabled={locked || !tauriRuntime}
+                        disabled={locked || !tauriRuntime || instance.installState === "installing"}
                         onClick={() => void handleInstallInstance(instance.id)}
                       >
-                        安装 / 修复
+                        {gameInstallLabel(instance.installState) ?? "修复游戏"}
                       </button>
                       <button type="button" className="text-button" onClick={() => setCoverTarget(instance)}>
                         编辑首页

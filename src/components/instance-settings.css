@@ -16,14 +16,14 @@
 .instance-settings fieldset { display: grid; align-content: start; min-width: 0; gap: 16px; border: none; padding: 0; margin: 0; }
 .pref-modes { background: var(--surface-sunken); border-radius: 10px; padding: 4px; }
 .pref-modes button { flex: 1; padding: 8px 0; border-radius: 7px; color: var(--muted); }
-.pref-modes button[aria-pressed=true] { background: white; box-shadow: 0 1px 4px #0002; color: var(--text); font-weight: 600; }
+.pref-modes button[aria-pressed=true] { background: var(--surface); box-shadow: 0 1px 4px #0002; color: var(--text); font-weight: 600; }
 .instance-settings input[type=range] { display: block; width: 100%; accent-color: var(--orange); cursor: pointer; margin: 6px 0 0; }
 .instance-settings .pref-scale { display: flex; justify-content: space-between; font-size: 12px; }
-.instance-settings select { min-width: 0; width: min(60%, 210px); padding: 8px; font: inherit; color: inherit; background: white; border: 1px solid var(--border-strong); border-radius: 8px; }
+.instance-settings select { min-width: 0; width: min(60%, 210px); padding: 8px; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; }
 .pref-adjust button { color: var(--muted); font-size: 13px; }
 .pref-adjust button:enabled { text-decoration: underline; }
 .instance-settings .pref-storage { text-align: left; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
-.instance-settings .pref-storage[aria-pressed=true] { border-color: var(--orange); background: #fff7f1; }
+.instance-settings .pref-storage[aria-pressed=true] { border-color: var(--orange); background: var(--selection); }
 .pref-storage svg { color: var(--orange); }
 .pref-storage:disabled { opacity: .55; }
 .instance-reset { margin-right: auto; font-size: 13px; }

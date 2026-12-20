@@ -21,7 +21,7 @@ export function InstanceModsDialog({
     <Suspense
       fallback={
         <Modal open onClose={onClose} title="模组">
-          <Spinner />
+          <div className="loading-state" role="status"><Spinner /> 正在加载模组管理…</div>
         </Modal>
       }
     >

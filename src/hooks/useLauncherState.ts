@@ -218,6 +218,7 @@ const backgroundQueries = new Set([
 ]);
 
 function taskBusyState(kind: string): BusyState {
+  if (kind === "game-launch") return "launching";
   if (kind === "java-install") {
     return "installingJava";
   }
@@ -506,9 +507,13 @@ export function useLauncherState(): LauncherController {
       }
       activeTaskIdRef.current = null;
       setActiveTask(null);
+      // The command result owns the PID and the transition out of launch.
+      // Its final snapshot can arrive first, including on cancellation.
+      if (snapshot.kind === "game-launch" && launchInFlightRef.current) return;
       if (taskBusy) {
         setBusy((current) => (current === taskBusy ? null : current));
-        setPhase((current) => (current === "checking" ? "idle" : current));
+        setPhase((current) => current === "checking" ||
+          (snapshot.kind === "game-launch" && current === "launching") ? "idle" : current);
       }
       if (snapshot.status === "failed" && snapshot.error) {
         setError(snapshot.error.message);
@@ -1003,6 +1008,17 @@ export function useLauncherState(): LauncherController {
         if (requestId !== syncRequestId.current) {
           return;
         }
+        // check_server_sync can change the active Minecraft version and loader.
+        // Re-read the corresponding local installation before enabling launch.
+        if (data.supported) {
+          const list = await getInstances();
+          if (requestId !== syncRequestId.current) return;
+          const refreshed = list.instances.find(item => item.id === list.activeId);
+          if (refreshed?.server.trim() === address) {
+            setInstanceList(current => current?.activeId === refreshed.id
+              ? withUpdatedInstance(current, refreshed) : current);
+          }
+        }
         setServerSync({
           phase: !data.supported
             ? "unsupported"
@@ -1408,7 +1424,7 @@ export function useLauncherState(): LauncherController {
 
   const handleInstallInstance = useCallback(
     async (id: string): Promise<boolean> => {
-      if (!tauriRuntime || instanceBusy) {
+      if (!tauriRuntime || instanceBusy || instanceOperationActive.current) {
         return false;
       }
       if (busy || phase !== "idle") {
@@ -1419,22 +1435,14 @@ export function useLauncherState(): LauncherController {
       setInstanceBusy(true);
       instanceOperationActive.current = true;
       setInstanceError(null);
+      setError(null);
+      setBusy("preparing");
       try {
         const next = await installInstance(id);
-        setInstanceList((current) =>
-          current
-            ? {
-                ...current,
-                instances: current.instances.map((instance) =>
-                  instance.id === next.id
-                    ? { ...instance, ...next }
-                    : instance,
-                ),
-              }
-            : current,
-        );
-        if (activeInstance?.id === next.id) {
-          await adoptInstance(next);
+        setInstanceList(current => current && withUpdatedInstance(current, next));
+        if (next.installState !== "ready") {
+          setInstanceError("游戏文件尚未就绪，请重新检查或修复。");
+          return false;
         }
         pushActivity(
           "preparing",
@@ -1443,24 +1451,25 @@ export function useLauncherState(): LauncherController {
         );
         return true;
       } catch (reason) {
-        setInstanceError(errorMessage(reason));
+        const message = errorMessage(reason);
+        setError(null);
+        if (message !== "实例安装已取消") setInstanceError(message);
         return false;
       } finally {
+        // Also refresh after cancellation or failure. Other instances may use
+        // the same runtime, and the installer records interrupted downloads.
+        try {
+          setInstanceList(await getInstances());
+        } catch (reason) {
+          setInstanceError(current => current ?? `无法刷新安装状态：${errorMessage(reason)}`);
+        }
         instanceOperationActive.current = false;
         setBusy((current) => (current === "preparing" ? null : current));
         setPhase("idle");
         setInstanceBusy(false);
       }
     },
-    [
-      activeInstance?.id,
-      adoptInstance,
-      busy,
-      instanceBusy,
-      phase,
-      pushActivity,
-      tauriRuntime,
-    ],
+    [busy, instanceBusy, phase, pushActivity, tauriRuntime],
   );
 
   const handleUpdateInstanceServer = useCallback(
@@ -1718,7 +1727,7 @@ export function useLauncherState(): LauncherController {
   // --- launch / sync / java / account --------------------------------------
   const handleLaunch = useCallback(async (friendRoomId?: number) => {
     if (
-      !activeInstance ||
+      activeInstance?.installState !== "ready" ||
       !tauriRuntime ||
       busy ||
       instanceBusy ||
@@ -1785,7 +1794,7 @@ export function useLauncherState(): LauncherController {
       activePidRef.current = result.pid;
       activeStartedAtRef.current = result.startedAt;
       setPid(result.pid);
-      setPhase((current) => (current === "checking" ? "launching" : current));
+      setPhase("running");
       pushActivity(
         "launching",
         `Minecraft 进程已创建，PID ${result.pid}`,
@@ -1795,9 +1804,13 @@ export function useLauncherState(): LauncherController {
       launchInFlightRef.current = false;
       pendingExitedRef.current = undefined;
       const message = errorMessage(reason);
-      setError(message);
       setPhase("idle");
-      pushActivity("error", message, "error");
+      if (message === "已取消启动游戏") {
+        pushActivity("ready", message, "info");
+      } else {
+        setError(message);
+        pushActivity("error", message, "error");
+      }
     } finally {
       setBusy(null);
     }
@@ -2581,7 +2594,7 @@ export function useLauncherState(): LauncherController {
       serverSync.phase === "update" ||
       serverSync.phase === "error");
   const launchDisabled =
-    !activeInstance ||
+    activeInstance?.installState !== "ready" ||
     !tauriRuntime ||
     !status ||
     !javaAvailable ||

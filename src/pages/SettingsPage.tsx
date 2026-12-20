@@ -7,6 +7,7 @@ import {
   setCurseForgeApiKey,
 } from "../api";
 import { MemorySummary } from "../components/MemorySummary";
+import { AppearanceSettings } from "../components/AppearanceSettings";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { errorMessage, formatMemoryMb } from "../lib/format";
 import { GAME_LANGUAGE_OPTIONS } from "../types";
@@ -17,6 +18,7 @@ import {
 import {
   FolderIcon,
   GearIcon,
+  LayersIcon,
   JavaIcon,
   KeyIcon,
   MemoryIcon,
@@ -35,6 +37,7 @@ import { JavaInstallProgressView } from "../components/JavaInstallProgress";
 import { Spinner } from "../components/Icons";
 
 type SettingsGroup =
+  | "appearance"
   | "server"
   | "preferences"
   | "curseforge"
@@ -53,6 +56,12 @@ const GROUPS: Array<{
     label: "服务器",
     description: "当前实例的服务器地址",
     icon: ServerIcon,
+  },
+  {
+    id: "appearance",
+    label: "外观",
+    description: "主题和背景仅保存在本机，更改立即生效。",
+    icon: LayersIcon,
   },
   {
     id: "preferences",
@@ -199,7 +208,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
       <PageHeader
         kicker="SETTINGS"
         title="设置"
-        description="更改会自动保存，并在下次启动时生效。"
+        description="更改会自动保存，游戏偏好在下次启动游戏时生效。"
       />
 
       <div className="settings-layout">
@@ -232,12 +241,13 @@ export function SettingsPage({ controller }: { controller: LauncherController })
           </ul>
         </nav>
 
-        <div className="settings-panel">
+        <div className="settings-panel" key={group}>
           <SectionCard
             title={activeGroup.label}
             description={activeGroup.description}
             icon={<activeGroup.icon />}
           >
+            {group === "appearance" && <AppearanceSettings />}
             {group === "server" ? (
               <div className="settings-section">
                 <Field

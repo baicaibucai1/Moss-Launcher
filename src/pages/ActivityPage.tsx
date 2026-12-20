@@ -118,8 +118,12 @@ export function ActivityPage({ controller }: { controller: LauncherController })
         message:
           activeTask.error?.message ??
           (activeTask.status === "cancelling"
-            ? "正在取消任务并回滚未完成的操作"
-            : "任务正在执行，完成后会保留在任务历史中"),
+            ? "正在等待当前操作结束并清理临时文件"
+            : activeTask.kind === "game-install"
+              ? "正在下载并校验游戏文件。完成后可回到首页手动启动游戏。"
+              : activeTask.kind === "game-launch"
+                ? "正在校验运行环境，准备完成后会自动启动游戏。"
+                : "任务正在执行，完成后会保留在任务历史中"),
         value: progress.value,
         detail: [progress.detail, progress.value === null ? null : Math.floor(progress.value) + "%", taskSpeed(activeTask)].filter(Boolean).join(" · "),
       };
@@ -194,7 +198,7 @@ export function ActivityPage({ controller }: { controller: LauncherController })
         actions={
           currentTask ? (
             <div className="section-actions">
-              {activeTask ? (
+              {activeTask && !(activeTask.kind === "game-launch" && activeTask.phase === "launching") ? (
                 <button
                   className="button button-secondary"
                   type="button"

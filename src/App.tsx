@@ -1,5 +1,5 @@
 import { CrashDialog } from "./components/CrashDialog";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
 import { useAccounts } from "./hooks/useAccounts";
 import { loadLoadingMessages } from "./launcher-config";
@@ -41,7 +41,8 @@ export default function App() {
     let cancelled = false;
     const completeBoot = async () => {
       const elapsed = performance.now() - bootStartedAt.current;
-      const remaining = Math.max(0, BOOT_MIN_DURATION_MS - elapsed);
+      const remaining = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? 0 : Math.max(0, BOOT_MIN_DURATION_MS - elapsed);
       if (remaining > 0) {
         await new Promise((resolve) => window.setTimeout(resolve, remaining));
       }
@@ -74,7 +75,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [bootReady]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mainRef.current?.scrollTo({ top: 0 });
   }, [page]);
 
@@ -113,7 +114,7 @@ export default function App() {
               <AccountPage controller={controller} book={accountBook} />
             ) : null}
             {page === "friends" && (
-              <Suspense fallback={<Spinner label="正在加载好友联机" />}>
+              <Suspense fallback={<div className="loading-state" role="status"><Spinner /> 正在加载好友联机…</div>}>
                 <FriendsPage controller={controller} onNavigate={handleNavigate} />
               </Suspense>
             )}

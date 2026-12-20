@@ -11,7 +11,7 @@
 .memory-summary dl > div + div { border-left: 1px solid var(--border); }
 .memory-summary dt, .memory-caption, .memory-caution { font-size: 13px; color: var(--muted); }
 .memory-summary dd { font-size: clamp(16px, 3.9vw, 24px); font-weight: 650; margin: 5px 0 0; }
-.memory-summary output { color: #cd4300; }
+.memory-summary output { color: var(--highlight); }
 .memory-caption { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; }
 .memory-caption span:last-child { margin-left: auto; }
-.memory-caution { color: #a34108; margin-top: 8px; }
+.memory-caution { color: var(--warning); margin-top: 8px; }

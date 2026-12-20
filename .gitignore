@@ -12,6 +12,7 @@
 /.edge-profile
 /.tmp
 /src/assets/migrator-elytra.png
+/src/assets/wallpapers/source/
 /default-skins/
 *.log
 *.part-*

@@ -527,7 +527,7 @@ impl TaskContext {
         let mut token = self.task.inner.cancel.clone();
         if matches!(
             self.task.inner.kind.as_str(),
-            "game-install" | "prepare-game"
+            "game-install" | "prepare-game" | "game-launch"
         ) {
             token.progress = Arc::downgrade(&self.task.inner);
         }
@@ -1122,6 +1122,30 @@ mod tests {
         assert_eq!(id, decoded);
         assert!(TaskId::from_str("../bad").is_err());
         assert!(TaskId::from_str("").is_err());
+    }
+
+    #[test]
+    fn launch_reports_shared_download_progress_and_cancels_across_workers() {
+        let registry = super::TaskRegistry::default();
+        let run = registry.start("game-launch");
+        let context = run.context();
+        let token = context.cancel_token();
+        token.begin_stage("assets", 3890);
+        let worker = token.clone();
+        worker.transferred(4096, 4096, 4096);
+        worker.finish_file();
+        let snapshot = registry.snapshot(&context.id()).unwrap();
+        assert_eq!(snapshot.phase, "assets");
+        assert_eq!((snapshot.completed_steps, snapshot.total_steps), (1, 3890));
+        assert_eq!(snapshot.completed_bytes, 4096);
+        token.begin_stage("libraries", 27);
+        let snapshot = run.task().snapshot();
+        assert_eq!((snapshot.completed_steps, snapshot.total_steps), (0, 27));
+        assert_eq!(snapshot.completed_bytes, 0);
+        registry.cancel(&context.id());
+        assert!(worker.check().is_err());
+        run.cancelled();
+        assert_eq!(context.handle().status(), super::TaskStatus::Cancelled);
     }
 
     #[test]

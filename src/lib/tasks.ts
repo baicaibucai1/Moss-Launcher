@@ -1,4 +1,5 @@
 import type {
+  GameInstance,
   TaskErrorCode,
   TaskSnapshot,
   TaskStatus,
@@ -6,6 +7,18 @@ import type {
 import { formatBytes } from "./format";
 
 export type TaskTone = "neutral" | "info" | "success" | "warning" | "danger";
+
+export function gameInstallLabel(state: GameInstance["installState"]): string | null {
+  switch (state) {
+    case "ready": return null;
+    case "missing": return "下载游戏";
+    case "interrupted": return "继续下载";
+    case "failed": return "重新下载";
+    case "needsRepair": return "修复游戏";
+    case "installing": return "正在安装";
+    default: return "检查并修复";
+  }
+}
 
 export const TASK_TITLES: Record<string, string> = {
   "content-download": "下载游戏资源",
@@ -20,6 +33,7 @@ export const TASK_TITLES: Record<string, string> = {
   "mod-recommendation": "检查推荐版本",
   "local-mod-import": "导入本地模组",
   "game-install": "安装游戏",
+  "game-launch": "启动 Minecraft",
   "java-install": "安装 Java",
   "server-sync": "更新客户端文件",
   "pack-install": "安装整合包",
@@ -39,6 +53,11 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 const TASK_PHASE_LABELS: Record<string, string> = {
+  backup: "正在备份",
+  restoring: "正在恢复",
+  copying: "正在复制",
+  "pack-upgrade": "更新整合包",
+  "creating-instance": "创建实例",
   pending: "等待开始",
   metadata: "读取版本信息",
   client: "下载游戏本体",
@@ -46,6 +65,9 @@ const TASK_PHASE_LABELS: Record<string, string> = {
   assets: "下载与校验资源",
   libraries: "准备运行库",
   checking: "检查环境",
+  authenticating: "验证游戏账户",
+  preferences: "同步游戏偏好",
+  arguments: "生成启动参数",
   detect: "检测服务器文件",
   planning: "生成安装计划",
   downloading: "下载文件",
@@ -135,11 +157,12 @@ export function taskErrorCodeLabel(code: TaskErrorCode): string {
 }
 
 export function taskSpeed(task: TaskSnapshot): string {
-  if (task.phase === "installing") return "安装器运行中";
   if (task.status === "cancelling") return "等待清理";
+  if (task.phase === "installing") return "安装器运行中";
+  const transferring = ["client", "assets", "libraries", "downloading", "asset-index"].includes(task.phase);
+  if (task.kind === "game-launch" && !transferring) return "";
   if (task.speedBps > 0) return formatBytes(task.speedBps) + "/s";
-  return ["client", "assets", "libraries", "downloading", "asset-index"].includes(task.phase)
-    ? "0 B/s" : "";
+  return transferring ? "0 B/s" : "";
 }
 
 export function taskProgress(task: TaskSnapshot): {

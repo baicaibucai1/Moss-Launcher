@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { imageStore } from "./imageStore";
 import chaosCubed from "../assets/wallpapers/chaos_cubed_drop.jpg";
 import deepFreeze from "../assets/wallpapers/deep_freeze_drop.jpg";
 import bedrockEdition from "../assets/wallpapers/minecraft_bedrock_edition.jpg";
@@ -39,20 +40,7 @@ function preset(id: string): Postcard {
 }
 
 function cardStore(id: string, change?: Postcard | null): Promise<Postcard | undefined> {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open("mossbridge-postcards", 1);
-    open.onerror = () => reject(open.error);
-    open.onupgradeneeded = () => open.result.createObjectStore("covers");
-    open.onsuccess = () => {
-      const database = open.result;
-      const transaction = database.transaction("covers", change === undefined ? "readonly" : "readwrite");
-      const store = transaction.objectStore("covers");
-      const request = change === undefined ? store.get(id) : change ? store.put(change, id) : store.delete(id);
-      transaction.oncomplete = () => resolve(change === undefined ? request.result : undefined);
-      transaction.onabort = () => reject(transaction.error);
-      database.close();
-    };
-  });
+  return imageStore<Postcard>("mossbridge-postcards", "covers", id, change);
 }
 
 export async function savePostcard(id: string, card: Postcard | null) {

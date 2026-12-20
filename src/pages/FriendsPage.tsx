@@ -7,6 +7,7 @@ import { CheckIcon, CopyIcon, PlayIcon, Spinner } from "../components/Icons";
 import { Modal, PageHeader } from "../components/Primitives";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { errorMessage, formatBytes, LOADER_LABELS } from "../lib/format";
+import { gameInstallLabel } from "../lib/tasks";
 import type { PageId } from "../types";
 import "./friends.css";
 
@@ -171,6 +172,9 @@ export function FriendsPage({ controller, onNavigate }: {
   const [guide, setGuide] = useState(false);
   const [joinTarget, setJoinTarget] = useState<string | null>(null);
   const active = room && room.phase !== "ended";
+  const installLabel = activeInstance && gameInstallLabel(activeInstance.installState);
+  const homeAction = activeInstance?.installState === "installing" || controller.activeTask?.kind === "game-install"
+    ? "去首页查看下载" : "去首页" + (installLabel ?? "启动游戏");
   const disabled = working || loading || !tauriRuntime || !player;
   useEffect(() => { setJoinTarget(null); }, [activeInstance?.id]);
 
@@ -210,7 +214,7 @@ export function FriendsPage({ controller, onNavigate }: {
       if (request) {
         const next = await startFriendRoom(request, player);
         setRoom(next);
-        if (request.action === "join" && phase === "idle" && activeInstance) {
+        if (request.action === "join" && phase === "idle" && activeInstance?.installState === "ready") {
           setJoinTarget(next.id + "/" + activeInstance.id);
         }
         setInvite("");
@@ -262,7 +266,12 @@ export function FriendsPage({ controller, onNavigate }: {
             {room.address && <>
               <CopyField label="地址" value={room.address} />
               <p>游戏已运行或未自动进服时，在「多人游戏 → 直接连接」粘贴上方地址。</p>
-              {activeInstance && <JoinGame key={room.id + "/" + activeInstance.id} id={room.id}
+              {installLabel && !gameRunning && (
+                <button type="button" className="button button-primary" onClick={() => onNavigate("overview")}>
+                  {homeAction}
+                </button>
+              )}
+              {activeInstance && (!installLabel || gameRunning) && <JoinGame key={room.id + "/" + activeInstance.id} id={room.id}
                 instanceId={activeInstance.id} controller={controller} running={gameRunning}
                 auto={joinTarget === room.id + "/" + activeInstance.id} disabled={startDisabled}
                 switchInstance={() => onNavigate("instances")} leave={() => void changeRoom()} />}
@@ -318,7 +327,7 @@ export function FriendsPage({ controller, onNavigate }: {
               <input value={invite} onChange={(e) => setInvite(e.target.value)}
                 placeholder="U/… 或 MOSS-…" spellCheck={false} autoComplete="off" maxLength={256} />
             </label>
-            <button type="submit" className="button" disabled={disabled || !invite.trim()}>{gameRunning ? "加入房间" : "连接并加入游戏"}</button>
+            <button type="submit" className="button" disabled={disabled || !invite.trim()}>{gameRunning || installLabel ? "加入房间" : "连接并加入游戏"}</button>
           </form>
         </div>
       )}
@@ -327,7 +336,7 @@ export function FriendsPage({ controller, onNavigate }: {
       <Modal open={guide && !gameRunning} title="先开放一个单人世界" size="small" onClose={() => setGuide(false)}
         description="没有正在运行的实例。请用 Moss 启动要分享的游戏。"
         footer={<button className="button button-primary" onClick={() => { setGuide(false); onNavigate(activeInstance ? "overview" : "instances"); }}>
-          {activeInstance ? "去首页启动游戏" : "选择实例"}</button>}>
+          {activeInstance ? homeAction : "选择实例"}</button>}>
         <ol className="friend-steps">
           <li>在 Minecraft 中选择「单人游戏」，进入要分享的存档。</li>
           <li>按 Esc 选择「对局域网开放」，设置游戏模式，点击「创建局域网世界」。</li>

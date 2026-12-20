@@ -5,7 +5,7 @@ import { AddAccountDialog } from "../components/AddAccountDialog";
 import type { PageId } from "../types";
 import { formatMemoryMb, LOADER_LABELS } from "../lib/format";
 import { resolveMemoryMb } from "../lib/settings";
-import { taskPhaseLabel, taskProgress } from "../lib/tasks";
+import { formatTaskDuration, gameInstallLabel, taskPhaseLabel, taskProgress, taskSpeed } from "../lib/tasks";
 import {
   CheckIcon, LayersIcon, ChevronDownIcon, DownloadIcon, EditIcon, InfoIcon, PackageIcon,
   PlusIcon, PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
@@ -36,7 +36,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
     tauriRuntime, status, activeInstance, instanceList, serverStatus, serverSync,
     phase, busy, pid, activeTask, derived, instanceBusy, serverAddressPending,
     settings, systemMemory, accountStatus, serverAccount, activeServerAddress,
-    handleLaunch, handleSync, handleSwitchInstance, refreshServerStatus,
+    handleLaunch, handleInstallInstance, handleSync, handleSwitchInstance, refreshServerStatus,
     refreshServerSync, updateSettings,
   } = controller;
   const accountId = book.current?.id;
@@ -60,7 +60,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const stats = tauriRuntime ? (hasServer ? serverStatus.data : null) : previewStats[index];
   const offline = hasServer && serverStatus.phase === "offline";
   const minecraft = serverSync.data?.minecraft ?? activeInstance?.minecraftVersion ?? status?.gameVersion;
-  const loader = serverSync.data?.loader ?? activeInstance?.loader;
+  const loader = manifest ? manifest.loader : activeInstance?.loader;
   const loaderLabel = loader ? `${LOADER_LABELS[loader.kind]} ${loader.version}` : "Vanilla";
   const autoJoin = hasServer
     ? (serverSync.data?.autoJoin ?? activeInstance?.autoJoin ?? status?.instanceAutoJoin)
@@ -73,12 +73,19 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const checking = hasServer && (serverAddressPending || serverSync.phase === "probing");
   const traveling = previewing || phase === "checking" || phase === "launching" ||
     busy === "launching" || busy === "syncing" || busy === "preparing";
-  const progress = activeTask ? taskProgress(activeTask).value : null;
-  const disabled = tauriRuntime
-    ? needsUpdate || recheck
-      ? locked || (needsUpdate && activeInstance?.isolation === "shared")
-      : derived.launchDisabled
-    : locked || !activeInstance;
+  const progress = activeTask ? taskProgress(activeTask) : null;
+  const gameTask = activeTask && !derived.isRunning &&
+    (activeTask.kind === "game-launch" || activeTask.kind === "game-install") ? activeTask : null;
+  const downloading = gameTask?.kind === "game-install";
+  const installLabel = activeInstance && gameInstallLabel(activeInstance.installState);
+  const installing = activeInstance?.installState === "installing";
+  const installerNeedsJava = activeInstance?.loader?.kind === "neoForge" || activeInstance?.loader?.kind === "forge";
+  const action = recheck ? "recheck" : installLabel ? "install" : needsUpdate ? "sync" : "launch";
+  const disabled = !tauriRuntime ? locked || !activeInstance
+    : action === "launch" ? derived.launchDisabled
+    : locked || checking || installing ||
+      (action === "sync" && activeInstance?.isolation === "shared") ||
+      (action === "install" && installerNeedsJava && !derived.javaAvailable);
 
   function switchTo(id: string) {
     if (locked) return;
@@ -89,31 +96,46 @@ export function OverviewPage({ controller, onNavigate, book }: {
   function start() {
     if (disabled) return;
     if (!tauriRuntime) setPreviewing(true);
-    else if (needsUpdate) void handleSync();
-    else if (recheck) void refreshServerSync();
-    else void handleLaunch();
+    else if (action === "recheck") void refreshServerSync();
+    else if (action === "install" && activeInstance) void handleInstallInstance(activeInstance.id);
+    else if (action === "sync") void handleSync();
+    else if (action === "launch") void handleLaunch();
   }
 
   function launchLabel() {
     if (previewing) return "启动演示中";
     if (derived.isRunning) return "游戏运行中";
+    if (gameTask) {
+      if (gameTask.status === "cancelling") return "正在取消";
+      return taskPhaseLabel(gameTask.phase);
+    }
     if (busy === "syncing") return "正在更新";
     if (busy === "installingJava") return "正在安装 Java";
-    if (traveling) return phase === "checking" ? "正在准备" : "正在启动";
+    if (traveling) return phase === "checking" || busy === "preparing" ? "正在准备" : "正在启动";
     if (instanceBusy) return "处理中";
     if (checking) return "检查同步";
-    if (!hasServer) return "启动游戏";
-    if (needsUpdate) return "更新客户端";
-    if (recheck) return "重新检查";
+    if (action === "recheck") return "重新检查";
+    if (installLabel) return installLabel;
+    if (action === "sync") return "更新客户端";
     return autoJoin === false ? "启动游戏" : "进入服务器";
   }
 
   function statusLabel() {
     if (!tauriRuntime) return previewing ? "模拟启动，不会打开游戏" : "浏览器预览";
+    if (gameTask) return `${downloading ? "下载" : "启动"}详情 · ${formatTaskDuration(gameTask)}`;
     if (activeTask) return taskPhaseLabel(activeTask.phase);
     if (derived.isRunning) return pid ? `运行中 · PID ${pid}` : "游戏运行中";
     if (traveling || checking || instanceBusy) return launchLabel();
     if (recheck) return "同步检查失败";
+    if (installLabel && installerNeedsJava && !derived.javaAvailable) return "请先安装 Java";
+    switch (activeInstance?.installState) {
+      case "missing": return "游戏尚未下载";
+      case "installing": return "游戏正在安装";
+      case "interrupted": return "下载已中断";
+      case "failed": return "上次安装失败";
+      case "needsRepair": return "游戏文件不完整";
+      case "unknown": return "安装状态未知";
+    }
     if (needsUpdate) return "客户端需要更新";
     if (!status) return "等待启动器就绪";
     if (!derived.javaAvailable) return "等待安装 Java";
@@ -122,8 +144,8 @@ export function OverviewPage({ controller, onNavigate, book }: {
     return serverSync.phase === "current" ? "客户端已同步" : "常规服务器";
   }
 
-  const working = traveling || checking || instanceBusy || busy === "installingJava";
-  const ready = tauriRuntime && !disabled && !needsUpdate && !recheck;
+  const working = traveling || checking || instanceBusy || installing || !!gameTask || busy === "installingJava";
+  const ready = tauriRuntime && !disabled && action === "launch";
   if (!activeInstance) {
     return (
       <div className="page-overview overview-empty">
@@ -179,36 +201,53 @@ export function OverviewPage({ controller, onNavigate, book }: {
             </button>
           </h1>
           {serverName && serverName !== name && <p className="world-server-name">{serverName}</p>}
-          <div className="world-meta">
-            {hasServer && !offline && !serverAddressPending && stats ? <>
-              <OnlinePlayers key={`${activeInstance?.id}:${activeServerAddress}`}
-                address={activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null}
-                serverName={serverName || name} stats={stats} checkedAt={serverStatus.checkedAt} preview={!tauriRuntime} />
-              <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
-                <SignalIcon />{stats.latencyMs} ms
+          {gameTask ? (
+            <div className="world-meta launch-detail">
+              <button type="button" title={downloading ? "查看下载详情" : "查看启动详情"} onClick={() => onNavigate("activity")}>
+                <DownloadIcon />
+                {gameTask.status === "cancelling" ? "正在等待当前操作结束" : [
+                  progress?.detail,
+                  progress?.value != null ? Math.floor(progress.value) + "%" : null,
+                  taskSpeed(gameTask),
+                ].filter(Boolean).join(" · ") || (downloading ? "查看下载详情" : "查看启动详情")}
               </button>
-            </> : (
-              <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
-                <PlayersIcon />{!hasServer ? "未绑定服务器 · 主界面" : offline ? "服务器离线" : "正在查询"}
-              </button>
-            )}
-            {tauriRuntime && hasServer && (
-              <button type="button" aria-label="刷新服务器状态与同步" title="刷新服务器状态与同步"
-                disabled={locked || checking || serverStatus.phase === "loading"}
-                onClick={() => { setHomeRefresh((value) => value + 1); void refreshServerStatus(); void refreshServerSync(); }}>
-                <RefreshIcon />
-              </button>
-            )}
-            {activeInstance && <button type="button" disabled={locked} title="编辑首页" aria-label="编辑首页" onClick={() => setDialog("cover")}>
-              <EditIcon />
-            </button>}
-          </div>
+              {gameTask.phase !== "launching" && gameTask.status !== "cancelling" && (
+                <button type="button" className="text-button"
+                  onClick={() => void controller.cancelActiveTask(gameTask.id)}>{downloading ? "取消下载" : "取消启动"}</button>
+              )}
+            </div>
+          ) : (
+            <div className="world-meta">
+              {hasServer && !offline && !serverAddressPending && stats ? <>
+                <OnlinePlayers key={`${activeInstance?.id}:${activeServerAddress}`}
+                  address={activeServerAddress} manifestUrl={manifest?.manifestUrl ?? null}
+                  serverName={serverName || name} stats={stats} checkedAt={serverStatus.checkedAt} preview={!tauriRuntime} />
+                <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
+                  <SignalIcon />{stats.latencyMs} ms
+                </button>
+              </> : (
+                <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
+                  <PlayersIcon />{!hasServer ? "未绑定服务器 · 主界面" : offline ? "服务器离线" : "正在查询"}
+                </button>
+              )}
+              {tauriRuntime && hasServer && (
+                <button type="button" aria-label="刷新服务器状态与同步" title="刷新服务器状态与同步"
+                  disabled={locked || checking || serverStatus.phase === "loading"}
+                  onClick={() => { setHomeRefresh((value) => value + 1); void refreshServerStatus(); void refreshServerSync(); }}>
+                  <RefreshIcon />
+                </button>
+              )}
+              {activeInstance && <button type="button" disabled={locked} title="编辑首页" aria-label="编辑首页" onClick={() => setDialog("cover")}>
+                <EditIcon />
+              </button>}
+            </div>
+          )}
         </div>
-        <button type="button" className="launch-button" disabled={disabled} onClick={start}
+        <button type="button" className="launch-button" disabled={disabled} aria-busy={working} onClick={start}
           title={tauriRuntime ? undefined : "浏览器预览仅演示启动动画"}>
-          {working ? <Spinner /> : needsUpdate ? <DownloadIcon /> : recheck ? <RefreshIcon /> : <PlayIcon />}
+          {working ? <Spinner /> : action === "recheck" ? <RefreshIcon /> : action === "launch" ? <PlayIcon /> : <DownloadIcon />}
           {launchLabel()}
-          {traveling && progress !== null && <span className="launch-progress" style={{ width: `${progress}%` }} />}
+          {traveling && progress?.value != null && <span className="launch-progress" style={{ width: `${progress.value}%` }} />}
         </button>
       </div>
 
@@ -271,7 +310,12 @@ export function OverviewPage({ controller, onNavigate, book }: {
         )}
         {manifest?.insecureTransport && <HttpSourceNotice />}
         <KeyValueList items={[
-          { label: "服务器版本", value: serverStatus.data?.versionName ?? "—" },
+          ...(hasServer ? [
+            { label: "服务器状态", value: offline ? "未能连接" : serverStatus.phase === "loading" ? "查询中" : stats ? "在线" : "等待查询" },
+            { label: "在线人数", value: !offline && stats ? `${stats.onlinePlayers} / ${stats.maxPlayers} · ${stats.latencyMs} ms` : "—" },
+            { label: "最近查询", value: serverStatus.checkedAt ? new Date(serverStatus.checkedAt).toLocaleTimeString("zh-CN") : "—" },
+            { label: "服务器版本", value: offline ? "—" : serverStatus.data?.versionName ?? "—" },
+          ] : []),
           { label: "启动行为", value: autoJoin === false ? "进入主界面" : "自动进入服务器" },
           { label: "运行内存", value: `${controller.launchPreferences.memoryMode === "auto" ? "自动" : "手动"} · ${formatMemoryMb(memory)}` },
           { label: "Java", value: status?.javaVersion ?? status?.javaPath ?? "—", title: status?.javaPath ?? undefined },

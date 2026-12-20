@@ -1291,12 +1291,20 @@ pub async fn launch_game(
     request: LaunchRequest,
 ) -> Result<LaunchStarted, String> {
     let request = normalize_launch_request(request)?;
-    let state = state.inner().clone();
-    let busy = BusyGuard::acquire(&state)
-        .ok_or_else(|| "已有任务正在进行，请等待当前操作结束".to_string())?;
+    let mut task = AppTask::begin(&state, "game-launch")?;
+    let handle = task.handle();
+    let context = task.context();
+    context.set_phase("checking");
+    emit_task_snapshot(&app, &handle.snapshot());
     let app_for_task = app.clone();
-    let launch_state = state.clone();
-    let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<(u32, u64)> {
+    let launch_state = state.inner().clone();
+    let launch = move |task: &mut AppTask| -> anyhow::Result<(u32, u64)> {
+        let cancel = context.cancel_token();
+        let report = |phase: &str, stage: &str, message: &str| {
+            context.set_phase(phase);
+            emit_task_stage(&app_for_task, &context, stage, message, "info");
+        };
+        cancel.check()?;
         let instance = launch_state.active_instance()?;
         let launch_account = if let Some(id) = request.friend_room_id {
             anyhow::ensure!(
@@ -1322,7 +1330,9 @@ pub async fn launch_game(
             )
             .map_err(|error| anyhow::anyhow!("读取当前实例服务器账户失败: {error:#}"))?
         };
+        report("checking", "checking", "正在检查客户端文件与 Java 运行时");
         let java = resolve_instance_java(&launch_state, &instance)?;
+        cancel.check()?;
         log::info!("launch requested with {}", java.path.display());
         log::info!(
             "instance isolation={:?}, manifest memory={} MiB, managed files revision={}",
@@ -1336,16 +1346,10 @@ pub async fn launch_game(
         let instance_name = instance.name.clone();
         let auto_join = instance.auto_join;
         let java_path = java.path;
-        emit_stage(
-            &app_for_task,
-            "checking",
-            "正在检查客户端文件与 Java 运行时",
-            "info",
-        );
         let paths = GamePaths::with_runtime_root(instance_root.clone(), runtime_root);
         let client = http::client()?;
         let mut auth = if launch_account.is_none() && saved_profile()?.is_some() {
-            emit_stage(&app_for_task, "checking", "正在刷新微软账号令牌", "info");
+            report("authenticating", "checking", "正在刷新微软账号令牌");
             let client_id = resolve_microsoft_client_id(request.client_id.as_deref())
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             let account = refresh_saved_account(&client, &client_id)?;
@@ -1356,12 +1360,7 @@ pub async fn launch_game(
         let mut launch_uuid = None;
         let environment = Vec::new();
         let username = if let Some(account) = &launch_account {
-            emit_stage(
-                &app_for_task,
-                "checking",
-                "正在验证 Moss 服务器账户",
-                "info",
-            );
+            report("authenticating", "checking", "正在验证 Moss 服务器账户");
             let verification = launcher_core::verify_account_session(
                 &account.cli_url,
                 &account.device_token,
@@ -1398,25 +1397,21 @@ pub async fn launch_game(
                 .master_volume
                 .unwrap_or(launcher_core::DEFAULT_MASTER_VOLUME),
         };
-        emit_stage(
-            &app_for_task,
-            "preparing",
-            "正在同步 Minecraft 游戏偏好",
-            "info",
-        );
+        cancel.check()?;
+        report("preferences", "preparing", "正在同步 Minecraft 游戏偏好");
         launcher_core::configure_game_options(&instance_root, &game_options)?;
-        let cancel = CancelToken::new();
         let installed = prepare_instance_runtime(
             &client,
             &paths,
             &instance,
             Some(&java_path),
             |stage, message| {
-                emit_stage(&app_for_task, stage, message, "info");
+                report(stage, stage, &message);
             },
             &cancel,
         )?;
-        emit_stage(&app_for_task, "preparing", "正在生成启动参数", "info");
+        cancel.check()?;
+        report("arguments", "preparing", "正在生成启动参数");
 
         let server = match request.friend_room_id {
             Some(id) => Some(
@@ -1442,12 +1437,6 @@ pub async fn launch_game(
             extra_jvm_args: instance.jvm_args.clone(),
             extra_game_args: instance.game_args.clone(),
         };
-        emit_stage(
-            &app_for_task,
-            "launching",
-            "正在创建 Minecraft 进程",
-            "info",
-        );
         let started_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
@@ -1460,6 +1449,8 @@ pub async fn launch_game(
                 .map_err(anyhow::Error::msg)?;
             friend_join_args(&mut prepared.game_args, &address)?;
         }
+        report("launching", "launching", "正在创建 Minecraft 进程");
+        cancel.check()?;
         let mut child = prepared.spawn()?;
         let pid = child.id();
         if let Err(error) = launch_state.set_active_launch(ActiveLaunch {
@@ -1473,13 +1464,15 @@ pub async fn launch_game(
             return Err(error.context("记录 Minecraft 启动状态失败"));
         }
 
-        emit_stage(
+        emit_stage_with_task(
             &app_for_task,
+            &context.id(),
             "running",
             format!("Minecraft 已启动，进程 PID {pid}"),
             "success",
         );
 
+        let busy = task.take_launch_guard();
         std::thread::spawn(move || {
             let _busy = busy;
             let result = child.wait();
@@ -1507,20 +1500,29 @@ pub async fn launch_game(
         });
 
         Ok((pid, started_at))
+    };
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let result = launch(&mut task);
+        (task, result)
     })
     .await;
 
-    let result = match joined {
-        Ok(result) => result,
-        Err(error) => {
-            return Err(format!("后台启动任务失败: {error}"));
+    let (snapshot, result) = match joined {
+        Ok((task, Ok((pid, started_at)))) => {
+            task.context().set_phase("completed");
+            (task.complete(), Ok(LaunchStarted { pid, started_at }))
         }
+        Ok((task, Err(error))) => {
+            if task.context().cancel_requested() || launcher_core::is_cancelled_error(&error) {
+                (task.cancel(), Err("已取消启动游戏".to_string()))
+            } else {
+                (task.fail_from_error(&error), Err(format!("{error:#}")))
+            }
+        }
+        Err(error) => (handle.snapshot(), Err(format!("后台启动任务失败: {error}"))),
     };
-
-    match result {
-        Ok((pid, started_at)) => Ok(LaunchStarted { pid, started_at }),
-        Err(error) => Err(format!("{error:#}")),
-    }
+    emit_task_snapshot(&app, &snapshot);
+    result
 }
 
 pub(crate) fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String>, level: &str) {

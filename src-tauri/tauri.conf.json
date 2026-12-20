@@ -16,14 +16,14 @@
         "title": "Moss 启动器",
         "width": 1160,
         "height": 760,
-        "minWidth": 900,
-        "minHeight": 640,
+        "minWidth": 760,
+        "minHeight": 520,
+        "preventOverflow": true,
         "center": true,
         "decorations": false,
         "shadow": true,
         "resizable": true,
-        "fullscreen": false,
-        "theme": "Light"
+        "fullscreen": false
       }
     ],
     "security": {
