@@ -69,7 +69,10 @@ export function ModIcon({
     <span
       className={className}
       aria-hidden="true"
-      style={{ background: "hsl(" + hue + " 38% 93%)", color: "hsl(" + hue + " 40% 32%)" }}
+      style={{
+        background: `color-mix(in srgb, hsl(${hue} 50% 50%) 16%, var(--surface))`,
+        color: `color-mix(in srgb, hsl(${hue} 48% 50%) 40%, var(--text))`,
+      }}
     >
       {url && !failed.includes(url) ? (
         <img
@@ -87,7 +90,27 @@ export function ModIcon({
   );
 }
 
-export function Issues({ issues, search }: { issues: ModIssue[]; search?: (query: string) => void }) {
+function fixHint(issue: ModIssue) {
+  const related = issue.relatedModName || issue.relatedModId || "对应前置";
+  const required = issue.requiredVersion ? "（需要 " + issue.requiredVersion + "）" : "";
+  switch (issue.suggestedAction) {
+    case "installDependency": return "安装 " + related + required;
+    case "enableDependency": return "在已安装列表启用 " + related;
+    case "updateDependency": return "在版本列表升级 " + related + required;
+    case "downgradeDependency": return "在版本列表回退 " + related + required;
+    case "disableMod": return "先禁用冲突的一方，再检查兼容性和依赖。";
+    case "removeDuplicate": return "保留与当前实例兼容的一份，备份后移除其余副本。";
+    case "changeLoader": return "换用与此实例加载器匹配的模组版本。";
+    case "manualReview":
+      if (issue.code === "incompatibleJavaVersion") return "在实例设置中选择匹配的 Java" + required;
+      if (issue.code === "incompatibleMinecraftVersion") return "查找适用于当前 Minecraft 的版本。";
+      return "";
+  }
+}
+
+export function Issues({ issues, search, locate }: {
+  issues: ModIssue[]; search?: (query: string) => void; locate?: (name: string) => void;
+}) {
   if (!issues.length) return null;
   const count = issues.filter((i) => i.blocking).length;
   return (
@@ -102,6 +125,13 @@ export function Issues({ issues, search }: { issues: ModIssue[]; search?: (query
           <div key={index} className={issue.blocking ? "mod-block" : ""}>
             <strong>{issue.blocking ? "阻断" : issue.severity === "warning" ? "警告" : "提示"}</strong>　
             {issue.message}
+            {fixHint(issue) && <small className="mod-fix">建议 · {fixHint(issue)}</small>}
+            {issue.affectedFiles.length > 0 && <small className="mod-fix">
+              相关文件 {issue.affectedFiles.map(file => locate ?
+                <button type="button" className="text-button" key={file}
+                  onClick={() => locate(file.split("/").pop() || file)}>{file}</button>
+                : <span key={file}>{file}　</span>)}
+            </small>}
             {search &&
               issue.relatedModId &&
               ["installDependency", "updateDependency", "downgradeDependency"].includes(

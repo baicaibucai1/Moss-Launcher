@@ -1274,6 +1274,16 @@ pub async fn install_modrinth(
                     },
                 )?;
                 ModrinthClient::authorize_install(&plan, &authorization)?;
+                if !plan.replacements.is_empty() {
+                    context_for_task.set_phase("backup");
+                    crate::backups::before_mod_update(&state_for_task, &instance, &cancel)
+                        .map_err(|error| {
+                            ModrinthInstallError::other(
+                                "创建模组回退点失败，更新已停止。",
+                                Some(format!("{error:#}")),
+                            )
+                        })?;
+                }
                 context_for_task.set_phase("downloading");
                 context_for_task.set_steps(
                     plan.download_items.len() as u64,

@@ -225,7 +225,7 @@ function taskBusyState(kind: string): BusyState {
   if (kind === "server-sync") {
     return "syncing";
   }
-  if (kind === "pack-install") {
+  if (kind === "pack-install" || kind === "instance-files") {
     return "preparing";
   }
   if (

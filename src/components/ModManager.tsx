@@ -145,6 +145,8 @@ export default function Manager({
   const [issues, setIssues] = useState<ModIssue[]>([]);
   const [updates, setUpdates] = useState<ModUpdateCheckReport>();
   const [queue, setQueue] = useState<Target[]>([]);
+  const [selection, setSelection] = useState<string[]>();
+  const [upgrade, setUpgrade] = useState<PlannedMod[]>();
   const historyId = useRef(0);
   const [loadingHistory, setLoadingHistory] = useState<string>();
   const [history, setHistory] = useState<{
@@ -316,7 +318,7 @@ export default function Manager({
   );
 
   const allowDrop =
-    desktop && tab === "installed" && !locked && !importing && !change && !history && !queue.length;
+    desktop && tab === "installed" && !locked && !importing && !change && !history && !queue.length && !selection && !upgrade;
   useEffect(() => {
     if (!allowDrop) {
       setDrag(false);
@@ -364,6 +366,9 @@ export default function Manager({
         ),
     ) ?? [];
   const target = queue[0];
+  const currentRelease = history?.versions.find(v => v.isCurrent)?.publishedAt;
+  const selectable = Array.from(new Map(candidates.map(c => [c.projectId, c])).values());
+  const selected = selectable.filter(c => selection?.includes(c.projectId));
   return (
     <>
       <Modal
@@ -385,7 +390,7 @@ export default function Manager({
           tab === "installed" &&
           desktop && (
             <>
-              <span className="muted-note" title={report?.modsDir}>
+              <span className="mods-directory" title={report?.modsDir}>
                 {report?.modsDir ?? ""}
               </span>
               <button
@@ -458,6 +463,7 @@ export default function Manager({
             <div className="mods-toolbar-actions">
               <input
                 type="search"
+                aria-label="搜索已安装模组"
                 value={query}
                 placeholder="搜索名称、文件名或模组 ID"
                 onChange={(event) => setQuery(event.target.value)}
@@ -670,16 +676,9 @@ export default function Manager({
                 <button
                   className="text-button"
                   disabled={locked}
-                  onClick={() =>
-                    setQueue(
-                      candidates.map((c) => ({
-                        versionId: c.targetVersionId,
-                        releaseType: c.releaseType,
-                      })),
-                    )
-                  }
+                  onClick={() => setSelection(selectable.slice(0, MAX_PLAN_MODS).map(c => c.projectId))}
                 >
-                  逐项更新 ({candidates.length})
+                  批量更新 ({selectable.length})
                 </button>
               )}
               <button
@@ -730,6 +729,7 @@ export default function Manager({
             )}
             <Issues
               issues={issues}
+              locate={setQuery}
               search={(value) => {
                 setSearch(value);
                 setTab("browse");
@@ -784,7 +784,7 @@ export default function Manager({
                       (i.modId === mod.modId || i.affectedFiles.includes(mod.relativePath)),
                   );
                   return (
-                    <li className="mod-row" key={mod.relativePath}>
+                    <li className="mod-row" key={mod.relativePath} data-disabled={!mod.enabled}>
                       <ModIcon
                         name={mod.name}
                         cacheKey={mod.iconCacheKey}
@@ -1001,13 +1001,42 @@ export default function Manager({
                 {v.isCurrent
                   ? "当前版本"
                   : v.installable && verified(v.compatibilityStatus)
-                    ? "安装计划"
+                    ? currentRelease && Date.parse(v.publishedAt) < Date.parse(currentRelease)
+                      ? "回退到此版" : "安装计划"
                     : "不可安装"}
               </button>
             </div>
           ))}
         </Modal>
       )}
+      {selection && <Modal open title="批量更新模组" onClose={() => setSelection(undefined)}
+        description="统一检查依赖与冲突。替换前自动保留模组回退点，可在实例维护中恢复。"
+        footer={<>
+          <button className="text-button" onClick={() => setSelection(selection.length ? [] :
+            selectable.slice(0, MAX_PLAN_MODS).map(c => c.projectId))}>{selection.length ? "取消全选" : "选择前 " + Math.min(MAX_PLAN_MODS, selectable.length) + " 项"}</button>
+          <button className="button button-primary" disabled={!selected.length || !instance.loader || !instance.minecraftVersion}
+            onClick={() => {
+              setUpgrade(selected.map(c => ({
+                projectId: c.projectId, versionId: c.targetVersionId, version: c.targetVersionNumber,
+                title: report?.mods.find(m => m.relativePath === c.relativePath)?.name ?? c.fileName,
+                gameVersion: instance.minecraftVersion!, loader: instance.loader!.kind, size: c.downloadSize,
+                includeBeta: c.releaseType === "beta", includeAlpha: c.releaseType === "alpha",
+              })));
+              setSelection(undefined);
+            }}>检查更新计划 · {selected.length}</button>
+        </>}>
+        {selectable.length > MAX_PLAN_MODS && <p>每批最多 {MAX_PLAN_MODS} 项。完成后可重新检查其余更新。</p>}
+        {selectable.map(c => <label className="mod-update-choice" key={c.projectId}>
+          <input type="checkbox" checked={selection.includes(c.projectId)}
+            disabled={selection.length >= MAX_PLAN_MODS && !selection.includes(c.projectId)}
+            onChange={e => setSelection(e.target.checked ? [...selection, c.projectId] :
+              selection.filter(id => id !== c.projectId))} />
+          <span>{c.currentFileName}<small>{c.currentVersionNumber ?? "当前版本"} → {c.targetVersionNumber} · {formatBytes(c.downloadSize)}</small></span>
+        </label>)}
+      </Modal>}
+      {upgrade && <InstallPlanDialog batch={upgrade} instance={instance} versionId={upgrade[0].versionId}
+        includeBeta={false} includeAlpha={false} onClose={() => setUpgrade(undefined)}
+        onSuccess={async text => { setUpgrade(undefined); setMessage(text); await reload(); }} />}
       {target && (
         <InstallPlanDialog
           key={target.versionId}

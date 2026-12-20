@@ -11,6 +11,7 @@ import { PostcardEditor } from "../components/PostcardEditor";
 import { InstanceThumbnail } from "../components/Homepage";
 import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
+import { InstanceLibrary } from "../components/InstanceLibrary";
 import { savePostcard } from "../lib/postcards";
 import {
   ChevronRightIcon,
@@ -57,6 +58,7 @@ export function InstancesPage({
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [modsTarget, setModsTarget] = useState<GameInstance | null>(null);
+  const [libraryTarget, setLibraryTarget] = useState<GameInstance | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [modCounts, setModCounts] = useState<Record<string, number>>({});
@@ -99,7 +101,7 @@ export function InstancesPage({
     return () => {
       cancelled = true;
     };
-  }, [instanceList?.instances.length, modsTarget, tauriRuntime]);
+  }, [instanceList?.instances.length, modsTarget, libraryTarget, tauriRuntime]);
 
   const openManage = (
     kind: "rename" | "copy" | "delete",
@@ -378,6 +380,9 @@ export function InstancesPage({
                       >
                         模组
                       </button>
+                      <button type="button" className="text-button" disabled={locked || !tauriRuntime}
+                        title="存档、快照、跨实例复制与整合包更新"
+                        onClick={() => setLibraryTarget(instance)}>实例维护</button>
                       <button
                         type="button"
                         className="text-button"
@@ -451,6 +456,8 @@ export function InstancesPage({
         controller={controller}
       />
 
+      {libraryTarget && <InstanceLibrary instance={libraryTarget} instances={instances}
+        onClose={() => setLibraryTarget(null)} />}
       <InstanceModsDialog
         instance={modsTarget}
         open={modsTarget !== null}

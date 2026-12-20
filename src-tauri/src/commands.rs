@@ -1449,6 +1449,11 @@ pub async fn launch_game(
                 .map_err(anyhow::Error::msg)?;
             friend_join_args(&mut prepared.game_args, &address)?;
         }
+        if crate::backups::auto_enabled(&launch_state, &instance)? {
+            report("backup", "preparing", "正在自动备份世界存档");
+            crate::backups::before_launch(&launch_state, &instance, &cancel)
+                .context("存档自动备份失败，请检查空间和文件占用，或在实例管理中关闭自动备份")?;
+        }
         report("launching", "launching", "正在创建 Minecraft 进程");
         cancel.check()?;
         let mut child = prepared.spawn()?;

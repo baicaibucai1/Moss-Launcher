@@ -206,6 +206,15 @@ fn install_batch_with_plan(
     })?;
     ModrinthClient::authorize_install(&plan, &authorization)
         .map_err(|error| error.with_plan(&plan))?;
+    if !plan.replacements.is_empty() {
+        context.set_phase("backup");
+        crate::backups::before_mod_update(state, &instance, &cancel).map_err(|error| {
+            ModrinthInstallError::other(
+                "创建模组回退点失败，更新已停止。",
+                Some(format!("{error:#}")),
+            )
+        })?;
+    }
     context.set_phase("downloading");
     context.set_steps(0, plan.download_items.len().max(1) as u64);
     context.set_bytes(0, plan.total_bytes);

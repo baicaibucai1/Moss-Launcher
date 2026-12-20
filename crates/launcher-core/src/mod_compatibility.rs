@@ -2821,6 +2821,36 @@ fn collect_duplicate_issues(
     loader_compatible: &[bool],
     issues: &mut Vec<ModCompatibilityIssue>,
 ) {
+    // Changing the enabled flag renames the file. Even unrelated mod IDs
+    // can occupy each other's destination, preventing that operation.
+    let enabled: BTreeMap<_, _> = snapshot
+        .files
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| (f.relative_path.to_lowercase(), f))
+        .collect();
+    for file in snapshot.files.iter().filter(|f| !f.enabled) {
+        let Ok(target) = set_relative_path_enabled(&file.relative_path, true) else {
+            continue;
+        };
+        if let Some(other) = enabled.get(&target.to_lowercase()) {
+            issues.push(base_issue(
+                ModCompatibilityIssueCode::ModConflict,
+                ModIssueSeverity::Warning,
+                false,
+                file.fallback_mod_id.clone(),
+                file.fallback_name.clone(),
+                file.fallback_version.clone(),
+                format!(
+                    "启用 {} 时会与 {} 重名。请先备份并移走其中一份，再切换启用状态。",
+                    file.relative_path, other.relative_path
+                ),
+                ModSuggestedAction::ManualReview,
+                "fileName",
+                vec![file.relative_path.clone(), other.relative_path.clone()],
+            ));
+        }
+    }
     let mut groups: BTreeMap<String, BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
         if !loader_compatible[index] || unit.embedded_path.is_some() {

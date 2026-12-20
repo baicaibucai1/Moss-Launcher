@@ -327,6 +327,8 @@ pub struct PackInstallOptions {
     /// Stable publisher/catalog identity supplied by the caller. Display names
     /// must never be used as ownership keys.
     pub owner_id: Option<String>,
+    /// Existing user-confirmed pack. Ordinary imports keep separate content identities.
+    pub update_owner: Option<String>,
     pub protect_user_data: bool,
     pub protected_prefixes: Vec<String>,
 }
@@ -337,6 +339,7 @@ impl Default for PackInstallOptions {
         Self {
             curseforge_api_key: None,
             owner_id: None,
+            update_owner: None,
             protect_user_data: options.protect_user_data,
             protected_prefixes: options.protected_prefixes,
         }
@@ -2546,7 +2549,31 @@ where
         eprintln!("{warning}");
     }
     let managed_store = managed_load.store;
-    let pack_owner = stable_pack_owner_id(&descriptor, pack_path, options.owner_id.as_deref())?;
+    let pack_owner = if let Some(existing) = &options.update_owner {
+        let mut records = managed_store
+            .files
+            .iter()
+            .filter(|r| r.owner.starts_with("pack:"))
+            .peekable();
+        let prefix = format!("{} ", descriptor.format.label());
+        if options.owner_id.is_some()
+            || records.peek().is_none()
+            || records.any(|r| r.owner != *existing || !r.source.starts_with(&prefix))
+        {
+            bail!("整合包来源或格式与原实例不一致，无法增量更新");
+        }
+        let fallback = existing.starts_with("pack:zip:")
+            || existing.starts_with("pack:source:")
+            || existing
+                .strip_prefix("pack:curseforge:")
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !fallback && stable_pack_owner_id(&descriptor, pack_path, None)? != *existing {
+            bail!("整合包项目 ID 不一致，已阻止更新");
+        }
+        existing.clone()
+    } else {
+        stable_pack_owner_id(&descriptor, pack_path, options.owner_id.as_deref())?
+    };
     let pack_source = format!(
         "{} {}",
         descriptor.format.label(),
@@ -4683,6 +4710,34 @@ mod tests {
         fs::remove_file(second_pack).expect("remove second pack");
         fs::remove_file(third_pack).expect("remove third pack");
         fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn explicit_upgrade_reuses_existing_content_owner_only_on_request() {
+        let a = temporary_pack("explicit-a");
+        let b = temporary_pack("explicit-b");
+        let root = temporary_game_root("explicit-upgrade");
+        let manifest = install_manifest();
+        write_pack(&a, &manifest, &[("overrides/mods/old.jar", b"old")]);
+        write_pack(&b, &manifest, &[("overrides/mods/new.jar", b"new")]);
+        let cancel = CancelToken::new();
+        let mut options = super::PackInstallOptions::default();
+        install_pack_with_options_controlled(&a, &root, &options, &cancel, |_| {}).unwrap();
+        options.update_owner = Some("pack:zip:wrong".into());
+        assert!(
+            install_pack_with_options_controlled(&b, &root, &options, &cancel, |_| {}).is_err()
+        );
+        assert!(root.join("mods/old.jar").is_file());
+        options.update_owner =
+            Some(stable_pack_owner_id(&inspect_pack(&a).unwrap(), &a, None).unwrap());
+        let report =
+            install_pack_with_options_controlled(&b, &root, &options, &cancel, |_| {}).unwrap();
+        assert_eq!(report.deleted_files, 1);
+        assert!(!root.join("mods/old.jar").exists());
+        assert_eq!(fs::read(root.join("mods/new.jar")).unwrap(), b"new");
+        fs::remove_file(a).unwrap();
+        fs::remove_file(b).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -2231,6 +2231,25 @@ fn provided_alias_constraints_are_intersected_before_selecting_a_provider() {
 }
 
 #[test]
+fn enabling_a_disabled_jar_warns_about_an_occupied_filename_even_for_other_ids() {
+    let temp = TestDirectory::new("toggle-name-conflict");
+    let root = temp.game_root();
+    let mods = root.join("mods");
+    fabric_jar(&mods, "twin.jar", "one_mod", "1.0.0", json!({}));
+    fabric_jar(&mods, "twin.jar.disabled", "other_mod", "2.0.0", json!({}));
+    let report =
+        analyze_instance_mods(&root, &fabric_env(), &ModCompatibilityContext::default()).unwrap();
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.code == ModCompatibilityIssueCode::ModConflict
+                && !i.blocking
+                && i.affected_files.len() == 2)
+    );
+}
+
+#[test]
 fn top_level_duplicate_mod_ids_still_block() {
     let temp = TestDirectory::new("top-level-duplicate");
     let root = temp.game_root();

@@ -1,15 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export interface ModIssue {
-  severity: "error" | "warning" | "info" | "unknown";
-  blocking: boolean;
-  modId: string;
-  relatedModId?: string;
-  relatedModName?: string;
-  suggestedAction: string;
-  message: string;
-  affectedFiles: string[];
-}
+export type ModIssue = import("../api").ModCompatibilityIssue;
 
 export interface Candidate {
   sourcePath: string;

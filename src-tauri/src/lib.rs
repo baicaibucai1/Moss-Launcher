@@ -1,3 +1,4 @@
+mod backups;
 mod commands;
 mod content;
 mod crash;
@@ -653,6 +654,8 @@ pub fn run() {
             commands::copy_instance,
             commands::delete_instance,
             library::create_game_instance,
+            backups::instance_library,
+            backups::manage_instance_files,
             library::install_instance,
             library::list_minecraft_versions,
             library::get_game_source,

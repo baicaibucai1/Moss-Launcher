@@ -37,6 +37,7 @@ export const TASK_TITLES: Record<string, string> = {
   "java-install": "安装 Java",
   "server-sync": "更新客户端文件",
   "pack-install": "安装整合包",
+  "instance-files": "实例维护",
   "pack-export": "导出整合包",
   "loader-install": "安装加载器",
   "prepare-game": "准备客户端",
