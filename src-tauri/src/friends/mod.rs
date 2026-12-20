@@ -1,4 +1,5 @@
 mod lan;
+pub(crate) mod mods;
 mod native;
 #[cfg(test)]
 mod smoke;
@@ -40,6 +41,11 @@ pub(crate) struct RoomView {
     phase: &'static str,
     message: String,
     invite: Option<String>,
+    moss_invite: Option<String>,
+    #[serde(skip)]
+    manifest: Option<Arc<mods::Manifest>>,
+    #[serde(skip)]
+    downloads: launcher_core::CancelToken,
     address: Option<String>,
     members: Vec<String>,
     host_name: Option<String>,
@@ -59,6 +65,9 @@ impl RoomView {
             phase: "connecting",
             message: "正在准备联机…".into(),
             invite: None,
+            moss_invite: None,
+            manifest: None,
+            downloads: launcher_core::CancelToken::new(),
             address: None,
             members: Vec::new(),
             host_name: None,
@@ -97,7 +106,13 @@ impl Friends {
             .ok_or_else(|| "联机已结束，请重新加入房间".into())
     }
 
-    fn start(&self, request: Request, player: String, cache: PathBuf) -> Result<RoomView, String> {
+    fn start(
+        &self,
+        request: Request,
+        player: String,
+        cache: PathBuf,
+        manifest: Option<mods::Manifest>,
+    ) -> Result<RoomView, String> {
         let player = player.trim().to_owned();
         if player.is_empty() || player.len() > 64 || player.chars().any(char::is_control) {
             return Err("请先选择有效的玩家昵称".into());
@@ -106,9 +121,13 @@ impl Friends {
             Request::Host { engine, port } => (engine, None, port),
             Request::Join { invite } => {
                 let invite = invite.trim();
-                let engine = if invite.starts_with(native::PREFIX) {
+                let engine = if invite.starts_with("MOSS-") {
                     native::validate(invite)?;
-                    Engine::Iroh
+                    if invite.starts_with(native::TERRA_PREFIX) {
+                        Engine::Terracotta
+                    } else {
+                        Engine::Iroh
+                    }
                 } else if terracotta::is_invite(invite) {
                     Engine::Terracotta
                 } else {
@@ -121,7 +140,8 @@ impl Friends {
         if active.is_some() {
             return Err("请先退出当前联机".into());
         }
-        let view = RoomView::connecting(engine, invite.is_none());
+        let mut view = RoomView::connecting(engine, invite.is_none());
+        view.manifest = manifest.map(Arc::new);
         let (updates, receiver) = watch::channel(view.clone());
         let (cancel, stopped) = oneshot::channel();
         let worker = Arc::clone(&self.terracotta);
@@ -143,6 +163,9 @@ impl Friends {
                 }
             };
             updates.send_modify(|view| {
+                view.downloads.cancel();
+                view.manifest = None;
+                view.moss_invite = None;
                 view.phase = "ended";
                 view.message = result.err().unwrap_or_else(|| "联机已结束".into());
                 view.invite = None;
@@ -167,6 +190,7 @@ impl Friends {
             active.take_if(|session| id.is_none_or(|id| session.view.borrow().id == id))
         };
         if let Some(session) = session {
+            session.view.borrow().downloads.cancel();
             let _ = session.cancel.send(());
             let _ = session.task.await;
         }
@@ -183,7 +207,23 @@ pub(crate) async fn start_friend_room(
     player: String,
 ) -> Result<RoomView, String> {
     let root = state.install_root.parent().ok_or("无法定位联机组件目录")?;
-    state.friends.start(request, player, root.join("friends"))
+    let manifest = if matches!(request, Request::Host { .. }) {
+        let state = state.inner().clone();
+        Some(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let running = state.active_launch()?.ok_or_else(|| anyhow::anyhow!(
+                "没有正在运行的实例。请从 Moss 启动游戏，进入单人世界，按 Esc → 对局域网开放 → 创建局域网世界。"
+            ))?;
+            let instance = state.instance_by_id(&running.instance_id)?;
+            let list = mods::Manifest::from_instance(&state, &instance)?;
+            anyhow::ensure!(state.active_launch()?.is_some_and(|s| s.pid == running.pid && s.started_at == running.started_at), "游戏已退出，请重新启动后创建房间");
+            Ok(list)
+        }).await.map_err(|_| "无法读取游戏环境")?.map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    state
+        .friends
+        .start(request, player, root.join("friends"), manifest)
 }
 
 #[tauri::command]

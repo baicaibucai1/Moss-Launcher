@@ -632,6 +632,8 @@ pub fn run() {
             friends::start_friend_room,
             friends::friend_room,
             friends::leave_friend_room,
+            friends::mods::friend_mod_plan,
+            friends::mods::install_friend_mods,
             commands::get_launcher_status,
             commands::get_system_memory,
             commands::get_java_match,

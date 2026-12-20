@@ -1,9 +1,10 @@
-use super::{Updates, lan, progress};
+use super::{Updates, lan, mods::Manifest, progress, terracotta};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
 };
+use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -13,7 +14,18 @@ use tokio::{
     time::{Instant, interval, sleep, timeout},
 };
 
-pub(super) const PREFIX: &str = "MOSS-1-";
+const PREFIX: &str = "MOSS-2-";
+const LEGACY: &str = "MOSS-1-";
+pub(super) const TERRA_PREFIX: &str = "MOSS-T-1-";
+const MAX_HELLO: usize = 4 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hello {
+    host: String,
+    manifest: Option<Manifest>,
+    room: Option<String>,
+}
 const ALPN: &[u8] = b"moss/minecraft/1";
 const INVALID: &str = "Moss 邀请码无效，请复制完整的邀请码";
 const UNREACHABLE: &str = "未能连接房主，请检查网络和房间状态，或让房主重新发送邀请";
@@ -34,7 +46,10 @@ fn decode(invite: &str) -> Result<(EndpointAddr, Secret), String> {
     if invite.len() > 256 {
         return Err(INVALID.into());
     }
-    let payload = invite.strip_prefix(PREFIX).ok_or(INVALID)?;
+    let payload = [PREFIX, LEGACY, TERRA_PREFIX]
+        .into_iter()
+        .find_map(|p| invite.strip_prefix(p))
+        .ok_or(INVALID)?;
     let data = URL_SAFE_NO_PAD.decode(payload).map_err(|_| INVALID)?;
     let (id, tail) = data.split_first_chunk::<32>().ok_or(INVALID)?;
     let (secret, name) = tail.split_first_chunk::<24>().ok_or(INVALID)?;
@@ -65,7 +80,7 @@ fn nickname(bytes: &[u8]) -> anyhow::Result<String> {
 async fn authenticate(
     incoming: Incoming,
     secret: Secret,
-    host: &str,
+    hello: &Hello,
 ) -> anyhow::Result<(Connection, String)> {
     let connection = incoming.await?;
     let (mut send, mut recv) = connection.accept_bi().await?;
@@ -75,7 +90,9 @@ async fn authenticate(
         .ok_or_else(|| anyhow::anyhow!("missing invite"))?;
     anyhow::ensure!(bool::from(secret.ct_eq(token)));
     let player = nickname(player)?;
-    send.write_all(host.as_bytes()).await?;
+    let reply = serde_json::to_vec(hello)?;
+    anyhow::ensure!(reply.len() <= MAX_HELLO);
+    send.write_all(&reply).await?;
     send.finish()?;
     Ok((connection, player))
 }
@@ -85,14 +102,30 @@ async fn connect(
     addr: EndpointAddr,
     secret: Secret,
     player: &str,
-) -> anyhow::Result<(Connection, String)> {
+    legacy: bool,
+) -> anyhow::Result<(Connection, Hello)> {
     let connection = endpoint.connect(addr, ALPN).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     send.write_all(&secret).await?;
     send.write_all(player.as_bytes()).await?;
     send.finish()?;
-    let host = nickname(&recv.read_to_end(MAX_NAME).await?)?;
-    Ok((connection, host))
+    let hello = if legacy {
+        Hello {
+            host: nickname(&recv.read_to_end(MAX_NAME).await?)?,
+            manifest: None,
+            room: None,
+        }
+    } else {
+        let mut hello: Hello = serde_json::from_slice(&recv.read_to_end(MAX_HELLO).await?)?;
+        hello.host = nickname(hello.host.as_bytes())?;
+        hello
+            .manifest
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing manifest"))?
+            .validate()?;
+        hello
+    };
+    Ok((connection, hello))
 }
 
 async fn bridge(mut tcp: TcpStream, send: SendStream, recv: RecvStream) -> std::io::Result<()> {
@@ -101,13 +134,37 @@ async fn bridge(mut tcp: TcpStream, send: SendStream, recv: RecvStream) -> std::
     Ok(())
 }
 
-async fn serve_peer(incoming: Incoming, secret: Secret, host: String, port: u16, updates: Updates) {
+async fn serve_peer(
+    incoming: Incoming,
+    secret: Secret,
+    host: String,
+    port: Option<u16>,
+    updates: Updates,
+) {
+    let hello = {
+        let view = updates.borrow();
+        Hello {
+            host,
+            manifest: view.manifest.as_deref().cloned(),
+            room: if port.is_none() {
+                view.invite.clone()
+            } else {
+                None
+            },
+        }
+    };
     let Ok(Ok((connection, player))) = timeout(
-        Duration::from_secs(12),
-        authenticate(incoming, secret, &host),
+        Duration::from_secs(30),
+        authenticate(incoming, secret, &hello),
     )
     .await
     else {
+        return;
+    };
+    // A Terracotta companion only delivers the room code and the manifest.
+    // It cannot open game streams or access a TCP port.
+    let Some(port) = port else {
+        let _ = timeout(Duration::from_secs(5), connection.closed()).await;
         return;
     };
     updates.send_modify(|view| view.members.push(player.clone()));
@@ -148,11 +205,13 @@ async fn wait_for_world_close(port: u16) {
 
 async fn host(
     endpoint: &Endpoint,
-    port: u16,
+    port: Option<u16>,
     player: &str,
     updates: &Updates,
 ) -> Result<(), String> {
-    progress(updates, "正在联系 Iroh 公共节点…");
+    if port.is_some() {
+        progress(updates, "正在联系 Iroh 公共节点…");
+    }
     timeout(Duration::from_secs(25), endpoint.online())
         .await
         .map_err(|_| "Iroh 公共节点连接超时，请重试或换用陶瓦联机")?;
@@ -161,12 +220,20 @@ async fn host(
     let expires = Instant::now() + INVITE_LIFETIME;
     let mut peers = JoinSet::new();
     let mut refresh = interval(Duration::from_secs(2));
-    let closed = wait_for_world_close(port);
+    let closed = async {
+        if let Some(port) = port {
+            wait_for_world_close(port).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::pin!(closed);
-    updates.send_modify(|view| {
-        view.host_name = Some(player.into());
-        view.members.push(player.into());
-    });
+    if port.is_some() {
+        updates.send_modify(|view| {
+            view.host_name = Some(player.into());
+            view.members.push(player.into());
+        });
+    }
     loop {
         tokio::select! {
             _ = &mut closed => return Err("本机世界已关闭或停止响应，联机已结束".into()),
@@ -174,6 +241,11 @@ async fn host(
                 let addr = endpoint.addr();
                 let code = addr.relay_urls().next().map(|relay| encode(endpoint.id(), &secret, relay));
                 updates.send_modify(|view| {
+                    if port.is_none() {
+                        view.moss_invite = code.filter(|_| Instant::now() < expires)
+                            .map(|v| v.replacen(PREFIX, TERRA_PREFIX, 1));
+                        return;
+                    }
                     if Instant::now() >= expires {
                         view.invite = None;
                         view.message = "邀请已过期，重新创建房间可再次邀请好友".into();
@@ -242,17 +314,23 @@ async fn guest(
     let (addr, secret) = decode(invite)?;
     let (connection, host) = timeout(
         Duration::from_secs(30),
-        connect(endpoint, addr, secret, player),
+        connect(endpoint, addr, secret, player, invite.starts_with(LEGACY)),
     )
     .await
     .map_err(|_| UNREACHABLE)?
     .map_err(|_| UNREACHABLE)?;
+    if host.room.is_some() {
+        return Err(INVALID.into());
+    }
+    let manifest = host.manifest;
+    let host = host.host;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| "无法开启本地游戏端口")?;
     let address = listener.local_addr().map_err(|_| "无法读取本地游戏端口")?;
     updates.send_modify(|view| {
         view.phase = "ready";
+        view.manifest = manifest.map(std::sync::Arc::new);
         view.message.clear();
         view.address = Some(address.to_string());
         view.host_name = Some(host.clone());
@@ -281,7 +359,7 @@ pub(super) async fn run(
             guest(&endpoint, code, player, updates).await
         } else {
             let port = lan::game_port(updates, port).await?;
-            host(&endpoint, port, player, updates).await
+            host(&endpoint, Some(port), player, updates).await
         }
     };
     let result = tokio::select! {
@@ -292,11 +370,151 @@ pub(super) async fn run(
     result
 }
 
+pub(super) async fn share_terracotta(updates: &Updates, player: &str) {
+    let mut state = updates.subscribe();
+    if state
+        .wait_for(|v| v.phase == "ready" && v.invite.is_some() && v.manifest.is_some())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Default)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+    {
+        let _ = host(&endpoint, None, player, updates).await;
+        endpoint.close().await;
+    }
+    updates.send_modify(|view| view.moss_invite = None);
+}
+
+pub(super) async fn resolve_terracotta(
+    updates: &Updates,
+    invite: &str,
+    player: &str,
+) -> Result<String, String> {
+    progress(updates, "正在获取房主的模组清单…");
+    let (addr, secret) = decode(invite)?;
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Default)
+        .bind()
+        .await
+        .map_err(|_| UNREACHABLE)?;
+    let response = timeout(
+        Duration::from_secs(30),
+        connect(&endpoint, addr, secret, player, false),
+    )
+    .await;
+    endpoint.close().await;
+    let (_, hello) = response
+        .map_err(|_| UNREACHABLE)?
+        .map_err(|_| UNREACHABLE)?;
+    let room = hello
+        .room
+        .filter(|code| terracotta::is_invite(code))
+        .ok_or(INVALID)?;
+    let manifest = hello.manifest.ok_or(INVALID)?;
+    updates.send_modify(|view| view.manifest = Some(std::sync::Arc::new(manifest)));
+    Ok(room)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::friends::{Engine, RoomView};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Use only loopback and the real encrypted streams. No multicast,
+    // public relay, Minecraft process or external helper is needed.
+    #[tokio::test]
+    async fn two_guests_can_share_a_world_and_leave_independently() {
+        timeout(Duration::from_secs(25), async {
+            let world = crate::friends::smoke::simulate_world().await;
+            let server = Endpoint::builder(presets::Minimal)
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let port = server
+                .bound_sockets()
+                .iter()
+                .find(|a| a.is_ipv4())
+                .unwrap()
+                .port();
+            let addr =
+                EndpointAddr::new(server.id()).with_ip_addr((Ipv4Addr::LOCALHOST, port).into());
+            let secret = [7; 24];
+            let (host, mut members) =
+                tokio::sync::watch::channel(RoomView::connecting(Engine::Iroh, true));
+            host.send_modify(|view| {
+                view.members.push("Host".into());
+                view.manifest = Some(std::sync::Arc::new(crate::friends::mods::fixture()));
+            });
+            let mut peers = JoinSet::new();
+            let mut guests = Vec::new();
+            for name in ["Alice", "Bob"] {
+                let client = Endpoint::bind(presets::Minimal).await.unwrap();
+                let accept = async {
+                    let incoming = server.accept().await.unwrap();
+                    peers.spawn(serve_peer(
+                        incoming,
+                        secret,
+                        "Host".into(),
+                        Some(world),
+                        host.clone(),
+                    ));
+                };
+                let (_, joined) =
+                    tokio::join!(accept, connect(&client, addr.clone(), secret, name, false));
+                let (connection, hello) = joined.unwrap();
+                assert_eq!(hello.host, "Host");
+                assert_eq!(
+                    serde_json::to_value(hello.manifest).unwrap()["mods"][0]["name"],
+                    "Example"
+                );
+                let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let local_addr = local.local_addr().unwrap();
+                let (updates, _) =
+                    tokio::sync::watch::channel(RoomView::connecting(Engine::Iroh, false));
+                let task =
+                    tokio::spawn(async move { forward_guest(local, connection, &updates).await });
+                guests.push((client, local_addr, task));
+            }
+            members.wait_for(|v| v.members.len() == 3).await.unwrap();
+            let ping = |address: std::net::SocketAddr| async move {
+                let status = tokio::task::spawn_blocking(move || {
+                    launcher_core::ping_server(&address.to_string())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(status.motd, "Moss smoke");
+            };
+            let (alice, first, left) = guests.remove(0);
+            let (bob, second, remaining) = guests.pop().unwrap();
+            tokio::join!(ping(first), ping(second));
+            alice.close().await;
+            assert!(left.await.unwrap().is_err());
+            assert!(TcpStream::connect(first).await.is_err());
+            members
+                .wait_for(|v| v.members == ["Host", "Bob"])
+                .await
+                .unwrap();
+            ping(second).await;
+            server.close().await;
+            assert!(remaining.await.unwrap().is_err());
+            assert!(TcpStream::connect(second).await.is_err());
+            bob.close().await;
+            while let Some(result) = peers.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .expect("two-guest loopback session timed out");
+    }
 
     #[tokio::test]
     async fn authenticated_tunnel_supports_separate_status_and_game_streams() {
@@ -334,9 +552,14 @@ mod tests {
                 .is_err()
             );
 
+            let hello = Hello {
+                host: "Host".into(),
+                manifest: None,
+                room: None,
+            };
             let (host, guest) = tokio::join!(
-                async { authenticate(server.accept().await.unwrap(), secret, "Host").await },
-                connect(&client, addr.clone(), [8; 24], "Guest")
+                async { authenticate(server.accept().await.unwrap(), secret, &hello).await },
+                connect(&client, addr.clone(), [8; 24], "Guest", false)
             );
             assert!(host.is_err() && guest.is_err());
             let world = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -344,19 +567,49 @@ mod tests {
             let local_addr = local.local_addr().unwrap();
             let (updates, _) =
                 tokio::sync::watch::channel(RoomView::connecting(Engine::Iroh, true));
+            updates.send_modify(|view| {
+                view.manifest = Some(std::sync::Arc::new(crate::friends::mods::fixture()));
+                view.invite = Some("U/0000-0000-0000-0000".into());
+            });
+            let companion = async {
+                serve_peer(
+                    server.accept().await.unwrap(),
+                    secret,
+                    "Host".into(),
+                    None,
+                    updates.clone(),
+                )
+                .await
+            };
+            let get_room = async {
+                let (conn, hello) = connect(&client, addr.clone(), secret, "Guest", false)
+                    .await
+                    .unwrap();
+                assert_eq!(hello.room.as_deref(), Some("U/0000-0000-0000-0000"));
+                assert!(hello.manifest.is_some());
+                conn.close(0u32.into(), b"done");
+            };
+            tokio::join!(companion, get_room);
             let host = async {
                 serve_peer(
                     server.accept().await.unwrap(),
                     secret,
                     "Host".into(),
-                    world.local_addr().unwrap().port(),
+                    Some(world.local_addr().unwrap().port()),
                     updates.clone(),
                 )
                 .await
             };
             let guest = async {
-                let (connection, name) = connect(&client, addr, secret, "Guest").await.unwrap();
-                assert_eq!(name, "Host");
+                let (connection, hello) = connect(&client, addr, secret, "Guest", false)
+                    .await
+                    .unwrap();
+                assert_eq!(hello.host, "Host");
+                assert!(hello.room.is_none());
+                assert_eq!(
+                    serde_json::to_value(hello.manifest).unwrap()["mods"][0]["name"],
+                    "Example"
+                );
                 forward_guest(local, connection, &updates).await
             };
             let play = async {

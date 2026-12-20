@@ -6,7 +6,7 @@ use tokio::{
     time::{Duration, sleep, timeout},
 };
 
-async fn simulate_world() -> u16 {
+pub(super) async fn simulate_world() -> u16 {
     let game = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = game.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -29,6 +29,10 @@ async fn simulate_world() -> u16 {
             });
         }
     });
+    port
+}
+
+fn advertise_world(port: u16) {
     tokio::spawn(async move {
         let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         socket.set_multicast_loop_v4(true).unwrap();
@@ -40,7 +44,6 @@ async fn simulate_world() -> u16 {
             sleep(Duration::from_millis(250)).await;
         }
     });
-    port
 }
 
 async fn ready(manager: &Friends) -> RoomView {
@@ -67,6 +70,7 @@ async fn session(engine: Engine) {
     let cache = tempfile::tempdir().unwrap();
     let root = cache.path().to_path_buf();
     let port = simulate_world().await;
+    advertise_world(port);
     assert!(lan::world_exists(port).await);
     let host = Friends::default();
     let guest = Friends::default();
@@ -74,6 +78,7 @@ async fn session(engine: Engine) {
         Request::Host { engine, port: None },
         "MossTestA".into(),
         root.clone(),
+        Some(mods::fixture()),
     )
     .unwrap();
     let opened = ready(&host).await;
@@ -85,6 +90,7 @@ async fn session(engine: Engine) {
             },
             "MossTestB".into(),
             root,
+            None,
         )
         .unwrap();
     let joined = ready(&guest).await;

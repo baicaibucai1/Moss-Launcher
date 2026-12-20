@@ -348,6 +348,16 @@ pub(super) async fn run(
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err("当前陶瓦组件仅支持 Windows x64".into());
     }
+    let resolved;
+    let invite = if let Some(code) = invite.filter(|s| s.starts_with(super::native::TERRA_PREFIX)) {
+        resolved = tokio::select! {
+            result = super::native::resolve_terracotta(updates, code, player) => result?,
+            _ = &mut stopped => return Ok(()),
+        };
+        Some(resolved.as_str())
+    } else {
+        invite
+    };
     let mut idle = worker.lock().await;
     let mut previous = idle.take();
     let mut service = match previous.take_if(|s| matches!(s.child.try_wait(), Ok(None))) {
@@ -368,7 +378,14 @@ pub(super) async fn run(
         .build()
         .map_err(|_| SERVICE_ERROR)?;
     let result = tokio::select! {
-        result = room(&mut service, &client, &base, updates, player, invite) => result,
+        result = async {
+            let session = room(&mut service, &client, &base, updates, player, invite);
+            tokio::pin!(session);
+            tokio::select! {
+                _ = super::native::share_terracotta(updates, player), if invite.is_none() => session.await,
+                result = &mut session => result,
+            }
+        } => result,
         result = watch_guest(updates, Duration::from_secs(4), super::lan::world_exists), if invite.is_some() => result,
         _ = stopped => Ok(()),
     };
