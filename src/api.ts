@@ -169,6 +169,7 @@ export interface InstalledMod {
   name: string;
   version: string;
   modId: string;
+  modIds?: string[];
   authors: string[];
   description: string;
   loaders: string[];
