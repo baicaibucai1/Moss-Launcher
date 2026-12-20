@@ -109,7 +109,7 @@ export function PostcardEditor({ instance, accounts = [], onClose }: { instance:
   }
 
   return (
-    <Modal open onClose={onClose} title="编辑首页" description={`${instance.name} · 仅保存在本机`} closeDisabled={busy}
+    <Modal open onClose={onClose} title="编辑首页" description={`${instance.name} · 仅保存在本机`} closeDisabled={busy} dirty={!!draft}
       footer={<>
         <button type="button" className="button" disabled={busy} onClick={onClose}>取消</button>
         <button type="button" className="button button-primary" disabled={busy || !draft || (mode === "custom" && !preview)} onClick={() => void save()}>保存首页</button>

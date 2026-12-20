@@ -4,6 +4,7 @@ import {
   useEffect,
   useId,
   useRef,
+  useState,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -222,11 +223,12 @@ export function Field({
   ]
     .filter(Boolean)
     .join(" ");
-  const control = isValidElement<{ id?: string; "aria-describedby"?: string }>(
+  const control = isValidElement<{ id?: string; "aria-describedby"?: string; "aria-invalid"?: boolean }>(
     children,
   )
     ? cloneElement(children, {
         id: children.props.id ?? fieldId,
+        ...(error ? { "aria-invalid": true } : {}),
         "aria-describedby":
           [children.props["aria-describedby"], describedBy]
             .filter(Boolean)
@@ -283,6 +285,13 @@ export function Skeleton({ rows = 3 }: { rows?: number }) {
   );
 }
 
+function updateModalStack() {
+  const dialogs = Array.from(document.querySelectorAll<HTMLElement>(".modal-backdrop"));
+  const root = document.getElementById("root");
+  if (root) root.inert = dialogs.length > 0;
+  dialogs.forEach((layer, index) => { layer.inert = index !== dialogs.length - 1; });
+}
+
 export function useModalBehaviour({
   open,
   onClose,
@@ -299,9 +308,11 @@ export function useModalBehaviour({
   const fallbackRef = useRef<HTMLDivElement>(null);
   const scopeRef = dialogRef ?? fallbackRef;
   const closeHandler = useRef(onClose);
+  const escapeEnabled = useRef(closeOnEscape);
   useEffect(() => {
     closeHandler.current = onClose;
-  }, [onClose]);
+    escapeEnabled.current = closeOnEscape;
+  }, [onClose, closeOnEscape]);
 
   useEffect(() => {
     if (!open) {
@@ -309,20 +320,21 @@ export function useModalBehaviour({
     }
 
     const previouslyFocused = document.activeElement as HTMLElement | null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    updateModalStack();
 
     const focusTarget = initialFocusRef?.current ?? scopeRef.current;
-    focusTarget?.focus();
+    if (focusTarget?.matches(":disabled")) scopeRef.current?.focus();
+    else focusTarget?.focus({ preventScroll: true });
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
       if (dialogs.length && dialogs[dialogs.length - 1] !== scopeRef.current) return;
       if (event.key === "Escape") {
-        if (!closeOnEscape) {
+        if (!escapeEnabled.current || event.isComposing || event.repeat) {
           return;
         }
         event.stopPropagation();
+        event.preventDefault();
         closeHandler.current();
         return;
       }
@@ -350,7 +362,7 @@ export function useModalBehaviour({
       if (event.shiftKey && (active === first || active === scope || !scope.contains(active))) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && active === last) {
+      } else if (!event.shiftKey && (active === last || !scope.contains(active))) {
         event.preventDefault();
         first.focus();
       }
@@ -358,11 +370,12 @@ export function useModalBehaviour({
     window.addEventListener("keydown", handleKeyDown, true);
 
     return () => {
-      document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", handleKeyDown, true);
-      previouslyFocused?.focus?.();
+      updateModalStack();
+      if (previouslyFocused?.isConnected && !previouslyFocused.closest("[inert]"))
+        previouslyFocused.focus({ preventScroll: true });
     };
-  }, [closeOnEscape, initialFocusRef, open, scopeRef]);
+  }, [initialFocusRef, open, scopeRef]);
 }
 
 export function Modal({
@@ -373,6 +386,7 @@ export function Modal({
   size = "medium",
   closeLabel = "关闭",
   closeDisabled = false,
+  dirty = false,
   children,
   footer,
 }: {
@@ -383,6 +397,7 @@ export function Modal({
   size?: "small" | "medium" | "large";
   closeLabel?: string;
   closeDisabled?: boolean;
+  dirty?: boolean;
   children: ReactNode;
   footer?: ReactNode;
 }) {
@@ -390,9 +405,32 @@ export function Modal({
   const descriptionId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const [discarding, setDiscarding] = useState(false);
+  const keepEditing = useRef<HTMLButtonElement>(null);
+  const editTarget = useRef<HTMLElement | null>(null);
+  function resumeEditing() {
+    setDiscarding(false);
+    const target = editTarget.current;
+    if (target?.isConnected && !target.matches(":disabled")) target.focus({ preventScroll: true });
+    else closeRef.current?.focus({ preventScroll: true });
+  }
+  useEffect(() => {
+    if (!open || !dirty) setDiscarding(false);
+    else if (discarding) keepEditing.current?.focus({ preventScroll: true });
+  }, [open, dirty, discarding]);
+  function requestClose() {
+    if (closeDisabled) return;
+    if (!dirty) onClose();
+    else if (discarding) resumeEditing();
+    else {
+      const focused = document.activeElement;
+      editTarget.current = focused instanceof HTMLElement && dialogRef.current?.contains(focused) ? focused : null;
+      setDiscarding(true);
+    }
+  }
   useModalBehaviour({
     open,
-    onClose,
+    onClose: requestClose,
     initialFocusRef: closeRef,
     dialogRef,
     closeOnEscape: !closeDisabled,
@@ -409,7 +447,7 @@ export function Modal({
       className="modal-backdrop"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !closeDisabled) {
-          onClose();
+          if (!discarding) requestClose();
         }
       }}
     >
@@ -433,11 +471,16 @@ export function Modal({
             type="button"
             aria-label={closeLabel}
             disabled={closeDisabled}
-            onClick={onClose}
+            onClick={requestClose}
           >
             <span aria-hidden="true">×</span>
           </button>
         </header>
+        {discarding && dirty && <div className="discard-strip" role="alert">
+          <span>还有未保存的修改</span>
+          <button className="text-button text-button-danger" type="button" disabled={closeDisabled} onClick={onClose}>放弃修改</button>
+          <button className="button button-secondary" ref={keepEditing} type="button" onClick={resumeEditing}>继续编辑</button>
+        </div>}
         <div className="modal-body">{children}</div>
         {footer ? <footer className="modal-foot">{footer}</footer> : null}
       </div>

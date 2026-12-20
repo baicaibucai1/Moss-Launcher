@@ -108,6 +108,7 @@ export function AddAccountDialog({ controller, book, onClose, onSelect, forCheck
 
   return (
     <Modal open onClose={onClose} closeDisabled={busy || !!issued} size="small"
+      dirty={!!(name.trim() || invite.trim() || accessKey.trim() || url !== controller.activeServerAddress)}
       title={issued ? "保存换绑码" : forCheckIn ? "绑定服务器账户" : title ?? "添加账户"}
       description={forCheckIn && !issued ? "签到记录保存在服务器。绑定完成后，回到首页点击签到。" : undefined}>
       {!method ? (

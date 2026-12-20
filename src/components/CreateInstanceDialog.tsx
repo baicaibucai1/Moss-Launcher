@@ -465,6 +465,7 @@ export function CreateInstanceDialog({
       title={source !== "download" ? "新建实例" : choosingGame ? "选择 Minecraft 版本" : "安装新游戏 · " + minecraftVersion}
       size="large"
       closeLabel="取消新建实例"
+      dirty={!!(name.trim() || server.trim() || customName?.trim()) && !installTarget}
       closeDisabled={locked}
       footer={
         <>
