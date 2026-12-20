@@ -414,6 +414,8 @@ manifest 损坏时会尝试保留为 `.mossbridge/instance.json.corrupt-*` 并�
 
 ## 12. Tauri 事件和前端状态模型
 
+页面职责和操作规则见[启动器交互规范](interaction.md)。`src/hooks/useWorkspace.ts` 维护窗口内的导航历史、滚动位置、临时表单和通知。`ServerBinding` 按实例 ID 共享草稿，用户提交后才调用 `handleUpdateInstanceServer`。通用对话框在 `Primitives.tsx` 中统一处理焦点、层级和未保存的修改。
+
 当前事件：
 
 - `launcher://stage`：`{ stage, message, level, taskId? }`，兼容旧 UI；阶段字符串仍由后端生成。
