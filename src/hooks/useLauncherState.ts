@@ -1,3 +1,4 @@
+import { visiblePoll } from "../lib/visiblePoll";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -478,20 +479,28 @@ export function useLauncherState(): LauncherController {
     }
     for (const snapshot of incoming) {
       if (isTerminalTask(snapshot)) {
-        terminalTaskIdsRef.current.add(snapshot.id);
+        const finished = terminalTaskIdsRef.current;
+        finished.add(snapshot.id);
+        if (finished.size > 2 * MAX_TASK_HISTORY) {
+          const oldest = finished.values().next().value;
+          if (oldest !== undefined) finished.delete(oldest);
+        }
       }
     }
     setTasks((current) => {
       const byId = new Map(current.map((task) => [task.id, task]));
       for (const snapshot of incoming) {
+      let changed = false;
         const existing = byId.get(snapshot.id);
-        if (existing && isTerminalTask(existing) && !isTerminalTask(snapshot)) {
+        if (existing && isTerminalTask(existing)) {
           continue;
         }
         byId.set(snapshot.id, snapshot);
       }
+        changed = true;
       return sortTasks([...byId.values()]).slice(0, MAX_TASK_HISTORY);
     });
+      if (!changed) return current;
   }, []);
 
   const applyTaskSnapshot = useCallback(
@@ -778,27 +787,18 @@ export function useLauncherState(): LauncherController {
   useEffect(() => {
     let cancelled = false;
 
-    const refreshSystemMemory = () => {
-      void getSystemMemory()
-        .then((next) => {
-          if (!cancelled) {
-            setSystemMemory(next);
-          }
-        })
-        .catch(() => undefined);
-    };
-    refreshSystemMemory();
-    const refreshVisibleMemory = () => {
-      if (!document.hidden) refreshSystemMemory();
-    };
-    const timer = window.setInterval(refreshVisibleMemory, 5_000);
-    document.addEventListener("visibilitychange", refreshVisibleMemory);
-
-    return () => {
-      cancelled = true;
-      document.removeEventListener("visibilitychange", refreshVisibleMemory);
-      window.clearInterval(timer);
-    };
+    const stop = visiblePoll(async () => {
+      try {
+        const next = await getSystemMemory();
+        if (!cancelled) {
+          setSystemMemory(current => current?.availableMb === next.availableMb &&
+            current.totalMb === next.totalMb && current.installedMb === next.installedMb ? current : next);
+        }
+      } catch {
+        // Keep the last measurement when the OS cannot provide a sample.
+      }
+    }, 5_000, { refreshOnShow: true });
+    return () => { cancelled = true; stop(); };
   }, []);
 
   useEffect(() => {
@@ -1014,16 +1014,12 @@ export function useLauncherState(): LauncherController {
   );
 
   useEffect(() => {
-    void refreshServerStatus();
-    if (!tauriRuntime) {
+    if (!tauriRuntime || !debouncedServerAddress) {
+      void refreshServerStatus();
       return;
     }
-
-    const timer = window.setInterval(() => {
-      void refreshServerStatus();
-    }, SERVER_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [refreshServerStatus, tauriRuntime]);
+    return visiblePoll(refreshServerStatus, SERVER_REFRESH_INTERVAL_MS);
+  }, [debouncedServerAddress, refreshServerStatus, tauriRuntime]);
 
   const refreshServerSync = useCallback(
     async (addressOverride?: string) => {
@@ -1036,6 +1032,7 @@ export function useLauncherState(): LauncherController {
       if (!address) {
         syncRequestId.current += 1;
         setServerSync({ phase: "unsupported", data: null, error: null });
+  const gameRunning = phase === "running";
         return;
       }
 
@@ -1089,16 +1086,13 @@ export function useLauncherState(): LauncherController {
   );
 
   useEffect(() => {
-    void refreshServerSync();
-    if (!tauriRuntime) {
+    if (!tauriRuntime || !debouncedServerAddress) {
+      void refreshServerSync();
       return;
     }
-
-    const timer = window.setInterval(() => {
-      void refreshServerSync();
-    }, SERVER_SYNC_REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [refreshServerSync, tauriRuntime]);
+    if (gameRunning) return;
+    return visiblePoll(refreshServerSync, SERVER_SYNC_REFRESH_INTERVAL_MS);
+  }, [debouncedServerAddress, gameRunning, refreshServerSync, tauriRuntime]);
 
   useEffect(() => {
     persistSettings(settings);
@@ -1219,7 +1213,6 @@ export function useLauncherState(): LauncherController {
     }
 
     let disposed = false;
-    let timer: number | undefined;
     const reconcile = async () => {
       if (disposed) {
         return;
@@ -1237,19 +1230,13 @@ export function useLauncherState(): LauncherController {
       } catch {
         // The event stream remains the primary path; retry on the next tick.
       }
-      if (!disposed) {
-        timer = window.setTimeout(reconcile, activeTaskIdRef.current ? 500 : 2_000);
-      }
     };
-    timer = window.setTimeout(reconcile, 2_000);
-
-    return () => {
-      disposed = true;
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-      }
-    };
-  }, [applyLaunchStatus, applyTaskList, tauriRuntime]);
+    // Events drive normal updates. Poll quickly only for active tasks; retain
+    // a slower fallback for missed launch/exit events and an immediate tray restore.
+    const delay = activeTask ? 500 : phase === "checking" || phase === "launching" ? 2_000 : 15_000;
+    const stop = visiblePoll(reconcile, delay, { initialDelay: delay, refreshOnShow: true });
+    return () => { disposed = true; stop(); };
+  }, [activeTask?.id, phase, applyLaunchStatus, applyTaskList, tauriRuntime]);
 
   // --- instance operations -------------------------------------------------
   const adoptInstance = useCallback(
@@ -1275,7 +1262,8 @@ export function useLauncherState(): LauncherController {
       setPid(null);
       setPhase("idle");
       setError(null);
-      if (server) {
+      // A changed address already triggers both polling effects.
+      if (server && server === debouncedServerAddress) {
         void refreshServerStatus(server);
         void refreshServerSync(server);
       }
@@ -1287,7 +1275,7 @@ export function useLauncherState(): LauncherController {
         setError(errorMessage(reason));
       }
     },
-    [pushActivity, refreshServerStatus, refreshServerSync],
+    [debouncedServerAddress, pushActivity, refreshServerStatus, refreshServerSync],
   );
 
   const handleSwitchInstance = useCallback(

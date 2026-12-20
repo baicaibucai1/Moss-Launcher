@@ -1,3 +1,4 @@
+import { visiblePoll } from "../lib/visiblePoll";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { getServerAnnouncement, type ServerAnnouncement } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
@@ -72,9 +73,8 @@ export function OverviewPage({ controller, onNavigate, book }: {
         // Announcements are optional and cannot block a game launch.
       }
     }
-    void load();
-    const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 60000);
-    return () => { active = false; window.clearInterval(timer); };
+    const stop = visiblePoll(load, 60000);
+    return () => { active = false; stop(); };
   }, [activeInstance?.id, homeAddress, manifestUrl, homeRefresh, tauriRuntime]);
   const cover = useInstanceCover(activeInstance?.id ?? "", homeAddress, manifest?.manifestUrl ?? null, homeRefresh);
   const serverName = manifest?.name?.trim();

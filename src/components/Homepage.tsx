@@ -1,3 +1,4 @@
+import { visiblePoll } from "../lib/visiblePoll";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getServerHomepage, isTauriRuntime, type HomeFeedback } from "../api";
 import { useCardImage, usePostcard } from "../lib/postcards";
@@ -147,9 +148,8 @@ export function useInstanceCover(id: string, address = "", manifestUrl: string |
         // Keep the current page usable during a temporary connection loss.
       }
     }
-    void load();
-    const timer = window.setInterval(load, 300_000);
-    return () => { active = false; window.clearInterval(timer); };
+    const stop = visiblePoll(load, 300000);
+    return () => { active = false; stop(); };
   }, [id, address, manifestUrl, key, card.mode, refresh]);
   const serverHtml = remote?.key === key ? remote.html : null;
   const html = card.mode === "custom" ? card.html : card.mode === "server" ? serverHtml : null;

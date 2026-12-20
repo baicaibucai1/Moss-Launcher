@@ -141,10 +141,15 @@ export function SkinPreview({ skin, name, model, onDetect, layered, onToggle, pr
   useEffect(() => {
     const view = viewer.current;
     if (!view || state !== "ready") return;
-    if (view.animation) view.animation.paused = paused;
-    view.autoRotate = spinning;
-    view.renderPaused = paused && !spinning;
-    view.render();
+    const updatePlayback = () => {
+      if (view.animation) view.animation.paused = paused || document.hidden;
+      view.autoRotate = spinning && !document.hidden;
+      view.renderPaused = document.hidden || (paused && !spinning);
+      if (!document.hidden) view.render();
+    };
+    updatePlayback();
+    document.addEventListener("visibilitychange", updatePlayback);
+    return () => document.removeEventListener("visibilitychange", updatePlayback);
   }, [state, paused, spinning, motion]);
 
   useEffect(() => {

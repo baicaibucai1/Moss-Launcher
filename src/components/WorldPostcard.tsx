@@ -1,3 +1,4 @@
+import { visiblePoll } from "../lib/visiblePoll";
 import { useEffect, useState, type ReactNode } from "react";
 import { serverCheckIn, serverHomeClick, type GameInstance, type HomeFeedback } from "../api";
 import { readPlayRecord } from "../lib/playerProfile";
@@ -117,24 +118,21 @@ function ServerHome({ instance, address, manifestUrl, page, account, refresh, on
   useEffect(() => {
     if (!account || !hasCheckIn) return;
     let active = true;
-    let timer: number;
-    async function read(id: string) {
+    const stop = visiblePoll(async () => {
       try {
-        const result = await serverCheckIn(instance.id, id, address);
+        const result = await serverCheckIn(instance.id, account, address);
         if (!active) return;
         setStatus({
           label: result.checkedIn ? "今日已签" : undefined,
           disabled: result.checkedIn,
           message: result.totalDays ? `连续 ${result.streak} 天 · 累计 ${result.totalDays} 天` : "",
         });
-        const delay = Math.min(86_401_000, Math.max(1000, result.nextResetAt * 1000 - Date.now() + 1000));
-        timer = window.setTimeout(() => void read(id), delay);
+        return Math.min(86_401_000, Math.max(1000, result.nextResetAt * 1000 - Date.now() + 1000));
       } catch {
-        if (active) timer = window.setTimeout(() => void read(id), 60_000);
+        // Retry at the default interval while visible.
       }
-    }
-    void read(account);
-    return () => { active = false; window.clearTimeout(timer); };
+    }, 60_000);
+    return () => { active = false; stop(); };
   }, [account, address, instance.id, hasCheckIn, refresh]);
 
   async function sendAction(action: string): Promise<HomeFeedback> {

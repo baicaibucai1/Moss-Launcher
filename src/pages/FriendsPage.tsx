@@ -1,3 +1,4 @@
+import { visiblePoll } from "../lib/visiblePoll";
 import { useEffect, useRef, useState } from "react";
 import {
   getFriendRoom, leaveFriendRoom, startFriendRoom, friendModPlan, installFriendMods, type FriendModPlan,
@@ -182,24 +183,22 @@ export function FriendsPage({ controller, onNavigate }: {
   useEffect(() => {
     if (!tauriRuntime || working) return;
     let current = true;
-    let timer: number | undefined;
-    async function refresh() {
+    async function refresh(): Promise<void | false> {
       try {
         const next = await getFriendRoom();
         if (!current) return;
         setPollError(false);
         setRoom(next);
-        if (!next || next.phase === "ended") return;
+        if (next?.phase === "ended") return false;
       } catch {
         if (!current) return;
         setPollError(true);
       } finally {
         if (current) setLoading(false);
       }
-      timer = window.setTimeout(refresh, 900);
     }
-    void refresh();
-    return () => { current = false; window.clearTimeout(timer); };
+    const stop = visiblePoll(refresh, 900, { refreshOnShow: true });
+    return () => { current = false; stop(); };
   }, [tauriRuntime, working]);
 
   async function changeRoom(request?: FriendRequest) {
