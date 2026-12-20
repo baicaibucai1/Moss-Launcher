@@ -4,8 +4,9 @@ import {
   getFriendRoom, leaveFriendRoom, startFriendRoom, friendModPlan, installFriendMods, type FriendModPlan,
   type FriendEngine, type FriendRequest, type FriendRoom,
 } from "../api";
-import { CheckIcon, CopyIcon, PlayIcon, Spinner } from "../components/Icons";
+import { CheckIcon, ChevronRightIcon, CopyIcon, PlayIcon, Spinner } from "../components/Icons";
 import { Modal, PageHeader } from "../components/Primitives";
+import { useViewState } from "../hooks/useWorkspace";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { errorMessage, formatBytes, LOADER_LABELS } from "../lib/format";
 import { gameInstallLabel } from "../lib/tasks";
@@ -93,7 +94,7 @@ function JoinGame({ id, instanceId, controller, running, auto, disabled, switchI
         setPrompt(false);
         pending.current = true;
       } else {
-        setIssue("已安装 " + count + " 个。未收录、已停用、超过 128 MiB 或有冲突的模组请在 Mod 列表中核对。");
+        setIssue("已安装 " + count + " 个。未收录、已停用、超过 128 MiB 或有冲突的模组请在模组管理中核对。");
       }
     } catch (e) {
       setIssue(errorMessage(e));
@@ -162,9 +163,9 @@ export function FriendsPage({ controller, onNavigate }: {
 }) {
   const { activeInstance, accountStatus, settings, tauriRuntime, derived, phase } = controller;
   const player = (accountStatus.profile?.name ?? settings.username).trim();
-  const [engine, setEngine] = useState<FriendEngine>("terracotta");
-  const [port, setPort] = useState("");
-  const [invite, setInvite] = useState("");
+  const [engine, setEngine] = useViewState<FriendEngine>("friends.engine", "terracotta");
+  const [port, setPort] = useViewState("friends.port", "");
+  const [invite, setInvite] = useViewState("friends.invite", "");
   const [room, setRoom] = useState<FriendRoom | null>(null);
   const [loading, setLoading] = useState(tauriRuntime);
   const [working, setWorking] = useState(false);
@@ -216,7 +217,7 @@ export function FriendsPage({ controller, onNavigate }: {
         if (request.action === "join" && phase === "idle" && activeInstance?.installState === "ready") {
           setJoinTarget(next.id + "/" + activeInstance.id);
         }
-        setInvite("");
+        if (request.action === "join") setInvite(current => current === invite ? "" : current);
       } else if (room) {
         await leaveFriendRoom(room.id);
         setRoom(null);
@@ -234,10 +235,12 @@ export function FriendsPage({ controller, onNavigate }: {
   const usingTerracotta = room ? room.engine === "terracotta" : engine === "terracotta";
   return (
     <section className="page friends">
-      <PageHeader title="好友联机" actions={
-        <button className="friend-instance" type="button" onClick={() => onNavigate("instances")}>
-          <span>{activeInstance?.name ?? "选择实例"}</span>
+      <PageHeader title="好友联机" description={active ? "切换页面不会断开连接。离开房间请使用下方操作。" :
+        "房主先开放单人世界，好友粘贴邀请码加入。"} actions={
+        <button className="friend-instance" type="button" title="切换联机实例" onClick={() => onNavigate("instances")}>
+          <span>{activeInstance ? "当前实例 · " + activeInstance.name : "选择实例"}</span>
           {activeInstance?.minecraftVersion && <small>{activeInstance.minecraftVersion}</small>}
+          <ChevronRightIcon />
         </button>
       } />
 
@@ -320,7 +323,7 @@ export function FriendsPage({ controller, onNavigate }: {
             void changeRoom({ action: "join", invite: invite.trim() });
           }}>
             <h2>加入房间</h2>
-            <p>粘贴邀请码后自动连接。Moss 邀请会比对模组，缺少时先询问再下载。</p>
+            <p>粘贴邀请码后点击连接。Moss 会比对模组，缺少时先询问再下载。</p>
             <label className="field">
               <span className="field-label">邀请码</span>
               <input value={invite} onChange={(e) => setInvite(e.target.value)}
@@ -330,6 +333,7 @@ export function FriendsPage({ controller, onNavigate }: {
           </form>
         </div>
       )}
+      {tauriRuntime && !player && <button type="button" className="text-button" onClick={() => onNavigate("account")}>请先选择游戏账户</button>}
       {pollError && <p className="friend-error" role="alert">暂时无法读取房间状态，正在重试…</p>}
       {error && <p className="friend-error" role="alert">{error}</p>}
       <Modal open={guide && !gameRunning} title="先开放一个单人世界" size="small" onClose={() => setGuide(false)}
@@ -344,7 +348,7 @@ export function FriendsPage({ controller, onNavigate }: {
       </Modal>
       <div className="friend-info">
         {!tauriRuntime ? <span>请使用桌面版创建或加入房间。</span> :
-          player ? <span>联机昵称 · {player}</span> : <span>请先在账户页设置游戏昵称。</span>}
+          player && <span>联机昵称 · {player}</span>}
         <span>直连时双方可见彼此的公网地址。Moss 联机使用 Iroh 公共节点辅助连接，直连失败时可能经限速中继传输。</span>
         {(usingTerracotta || !room) && <span>陶瓦联机 © Burning_TNT · Terracotta v0.4.2 · AGPL-3.0-or-later</span>}
       </div>

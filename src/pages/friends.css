@@ -16,7 +16,8 @@
   align-items: center;
   gap: 12px;
 }
-.friend-instance { min-width: 0; max-width: 44vw; padding-block: 6px; }
+.friend-instance { min-width: 0; max-width: 44vw; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; gap: 8px; }
+.friend-instance svg { width: 16px; height: 16px; flex: none; }
 .friend-instance span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .friend-instance:hover span { color: var(--orange); }
 .friend-forms, .friend-room {

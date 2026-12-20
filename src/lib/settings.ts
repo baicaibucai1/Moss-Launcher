@@ -126,10 +126,11 @@ export function loadSettings(): Settings {
   }
 }
 
-export function persistSettings(settings: Settings): void {
+export function persistSettings(settings: Settings): boolean {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    return true;
   } catch {
-    // Storage can be unavailable (private mode, quota); settings stay in memory.
+    return false;
   }
 }

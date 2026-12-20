@@ -266,6 +266,7 @@ export interface LauncherController {
   gameCrash: ExitedPayload | null;
   dismissCrash: () => void;
   settings: Settings;
+  settingsSaved: boolean;
   updateSettings: (patch: Partial<Settings>) => void;
   appVersion: string;
   updateInfo: Update | null;
@@ -362,6 +363,7 @@ export function useLauncherState(): LauncherController {
     null,
   );
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [settingsSaved, setSettingsSaved] = useState(true);
   const [appVersion, setAppVersion] = useState("0.1.4");
   const [updateInfo, setUpdateInfo] = useState<Update | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
@@ -488,19 +490,19 @@ export function useLauncherState(): LauncherController {
       }
     }
     setTasks((current) => {
+      let changed = false;
       const byId = new Map(current.map((task) => [task.id, task]));
       for (const snapshot of incoming) {
-      let changed = false;
         const existing = byId.get(snapshot.id);
         if (existing && isTerminalTask(existing)) {
           continue;
         }
+        changed = true;
         byId.set(snapshot.id, snapshot);
       }
-        changed = true;
+      if (!changed) return current;
       return sortTasks([...byId.values()]).slice(0, MAX_TASK_HISTORY);
     });
-      if (!changed) return current;
   }, []);
 
   const applyTaskSnapshot = useCallback(
@@ -891,60 +893,6 @@ export function useLauncherState(): LauncherController {
   }, []);
 
   useEffect(() => {
-    if (
-      !tauriRuntime ||
-      !activeInstance ||
-      instanceBusy ||
-      busy ||
-      phase !== "idle"
-    ) {
-      return;
-    }
-
-    const server = settings.server.trim();
-    if (server === activeInstance.server) {
-      return;
-    }
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      updateInstanceServer(activeInstance.id, server)
-        .then((updated) => {
-          if (cancelled) {
-            return;
-          }
-          setInstanceList((current) =>
-            current
-              ? {
-                  ...current,
-                  instances: current.instances.map((instance) =>
-                    instance.id === updated.id ? updated : instance,
-                  ),
-                }
-              : current,
-          );
-        })
-        .catch((reason) => {
-          if (!cancelled) {
-            setError(errorMessage(reason));
-          }
-        });
-    }, SERVER_ADDRESS_DEBOUNCE_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    activeInstance,
-    busy,
-    instanceBusy,
-    phase,
-    settings.server,
-    tauriRuntime,
-  ]);
-
-  useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedServerAddress(activeServerAddress);
     }, SERVER_ADDRESS_DEBOUNCE_MS);
@@ -1032,7 +980,6 @@ export function useLauncherState(): LauncherController {
       if (!address) {
         syncRequestId.current += 1;
         setServerSync({ phase: "unsupported", data: null, error: null });
-  const gameRunning = phase === "running";
         return;
       }
 
@@ -1085,6 +1032,7 @@ export function useLauncherState(): LauncherController {
     [debouncedServerAddress, tauriRuntime],
   );
 
+  const gameRunning = phase === "running";
   useEffect(() => {
     if (!tauriRuntime || !debouncedServerAddress) {
       void refreshServerSync();
@@ -1095,7 +1043,7 @@ export function useLauncherState(): LauncherController {
   }, [debouncedServerAddress, gameRunning, refreshServerSync, tauriRuntime]);
 
   useEffect(() => {
-    persistSettings(settings);
+    setSettingsSaved(persistSettings(settings));
   }, [settings]);
 
   // --- backend events ------------------------------------------------------
@@ -1512,7 +1460,7 @@ export function useLauncherState(): LauncherController {
       server: string,
       autoJoin?: boolean,
     ): Promise<boolean> => {
-      if (!tauriRuntime || instanceBusy) {
+      if (instanceBusy || instanceOperationActive.current || activeInstance?.id !== id) {
         return false;
       }
       if (busy || phase !== "idle") {
@@ -1554,7 +1502,6 @@ export function useLauncherState(): LauncherController {
       busy,
       instanceBusy,
       phase,
-      tauriRuntime,
     ],
   );
 
@@ -2658,6 +2605,7 @@ export function useLauncherState(): LauncherController {
       setGameCrash(null);
     },
     settings,
+    settingsSaved,
     updateSettings,
     appVersion,
     updateInfo,

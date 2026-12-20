@@ -4,7 +4,8 @@ import { getServerAnnouncement, type ServerAnnouncement } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
 import type { AccountBook } from "../hooks/useAccounts";
 import { AddAccountDialog } from "../components/AddAccountDialog";
-import type { PageId } from "../types";
+import { useWorkspace, type Navigate } from "../hooks/useWorkspace";
+import { ServerBinding } from "../components/ServerBinding";
 import { formatMemoryMb, LOADER_LABELS } from "../lib/format";
 import { resolveMemoryMb } from "../lib/settings";
 import { formatTaskDuration, gameInstallLabel, taskPhaseLabel, taskProgress, taskSpeed } from "../lib/tasks";
@@ -13,7 +14,7 @@ import {
   PlusIcon, PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
 } from "../components/Icons";
 import { CreateInstanceDialog } from "../components/CreateInstanceDialog";
-import { EmptyState, Field, KeyValueList, Modal, Notice } from "../components/Primitives";
+import { EmptyState, KeyValueList, Modal, Notice } from "../components/Primitives";
 import { HttpSourceNotice, LaunchNotices } from "../components/LaunchNotices";
 import { PostcardEditor } from "../components/PostcardEditor";
 import { CoverThumbnail, InstanceThumbnail, useInstanceCover } from "../components/Homepage";
@@ -34,16 +35,17 @@ const previewStats = [
 export function OverviewPage({ controller, onNavigate, book }: {
   book: AccountBook;
   controller: LauncherController;
-  onNavigate: (page: PageId) => void;
+  onNavigate: Navigate;
 }) {
   const {
     tauriRuntime, status, activeInstance, instanceList, serverStatus, serverSync,
     phase, busy, pid, activeTask, derived, instanceBusy, serverAddressPending,
     settings, systemMemory, accountStatus, serverAccount, activeServerAddress,
     handleLaunch, handleInstallInstance, handleSync, handleSwitchInstance, refreshServerStatus,
-    refreshServerSync, updateSettings,
+    refreshServerSync,
   } = controller;
   const accountId = book.current?.id;
+  const { notify } = useWorkspace();
   const [dialog, setDialog] = useState<"switch" | "details" | "manage" | "mods" | "downloads" | "cover" | "bind" | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -111,7 +113,10 @@ export function OverviewPage({ controller, onNavigate, book }: {
   function switchTo(id: string) {
     if (locked) return;
     setDialog(null);
-    if (id !== activeInstance?.id) void handleSwitchInstance(id);
+    if (id !== activeInstance?.id) void handleSwitchInstance(id).then(ok => {
+      if (ok) notify("已切换至「" + instances.find(i => i.id === id)?.name + "」");
+      else notify("切换失败，请在实例列表查看原因", "danger", "instances");
+    });
   }
 
   function start() {
@@ -278,10 +283,15 @@ export function OverviewPage({ controller, onNavigate, book }: {
       <footer className="world-footer">
         <nav aria-label="实例快捷操作">
           <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("manage")}><LayersIcon />实例管理</button>
-          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("mods")}><PackageIcon />Mod 列表</button>
-          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("downloads")}><DownloadIcon />下载</button>
+          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("mods")}><PackageIcon />模组管理</button>
+          <button type="button" disabled={!activeInstance || locked} onClick={() => setDialog("downloads")}><DownloadIcon />下载资源</button>
         </nav>
-        <button type="button" title="查看下载任务" onClick={() => onNavigate("activity")}>
+        <button type="button" title={!working && !derived.javaAvailable && tauriRuntime ? "检查 Java 环境" :
+          !working && missingName ? "选择账户" : "查看下载与任务"} onClick={() => {
+            if (!working && !derived.javaAvailable && tauriRuntime) onNavigate("settings", "environment");
+            else if (!working && missingName) onNavigate("account");
+            else onNavigate("activity");
+          }}>
           {ready ? <CheckIcon /> : <InfoIcon />}<span role="status">{statusLabel()}</span>
         </button>
       </footer>
@@ -318,18 +328,14 @@ export function OverviewPage({ controller, onNavigate, book }: {
         accounts={[{ id: accountId ?? "local", name: settings.username.trim() || "当前玩家" }]}
         onClose={() => setDialog(null)} />}
       <Modal open={dialog === "details"} onClose={() => setDialog(null)} title="服务器与运行环境" description={name}
-        footer={<button type="button" className="button" onClick={() => onNavigate("settings")}>全部设置</button>}>
-        <Field label="服务器地址">
-          <input value={settings.server} maxLength={255} autoComplete="off" spellCheck={false}
-            disabled={instanceBusy || !!busy || phase !== "idle" || previewing}
-            onChange={(event) => updateSettings({ server: event.target.value })} />
-        </Field>
+        footer={<button type="button" className="button" onClick={() => onNavigate("settings", "environment")}>运行环境设置</button>}>
+        <ServerBinding controller={controller} />
         {announcement && <Notice tone="info" title={"服务器公告 · " + new Date(announcement.updatedAt * 1000).toLocaleString("zh-CN")}>
           <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{announcement.text}</span>
         </Notice>}
         {!hasServer ? (
           <Notice tone="info" title="当前是单人游戏实例">
-            没有绑定服务器。启动后直接进入 Minecraft 主界面；需要服务器时可在上方填写地址。
+            启动后将进入 Minecraft 主界面。
           </Notice>
         ) : offline ? <Notice tone="warning" title="服务器离线">{serverStatus.error}</Notice> : serverStatus.data && (
           <div className="server-description">

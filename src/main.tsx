@@ -4,6 +4,7 @@ import "./styles.css";
 import "./postcards.css";
 import "./accounts.css";
 import "./appearance.css";
+import "./workspace.css";
 import { initializeAppearance } from "./lib/appearance";
 
 const root = document.getElementById("root");

@@ -36,14 +36,8 @@ import {
 import { JavaInstallProgressView } from "../components/JavaInstallProgress";
 import { Spinner } from "../components/Icons";
 
-type SettingsGroup =
-  | "appearance"
-  | "server"
-  | "preferences"
-  | "curseforge"
-  | "update"
-  | "memory"
-  | "environment";
+import { useViewState, type SettingsGroup } from "../hooks/useWorkspace";
+import { ServerBinding } from "../components/ServerBinding";
 
 const GROUPS: Array<{
   id: SettingsGroup;
@@ -51,12 +45,6 @@ const GROUPS: Array<{
   description: string;
   icon: typeof ServerIcon;
 }> = [
-  {
-    id: "server",
-    label: "服务器",
-    description: "当前实例的服务器地址",
-    icon: ServerIcon,
-  },
   {
     id: "appearance",
     label: "外观",
@@ -66,8 +54,14 @@ const GROUPS: Array<{
   {
     id: "preferences",
     label: "游戏偏好",
-    description: "语言、鼠标灵敏度与音量",
+    description: "适用于跟随全局偏好的实例",
     icon: GearIcon,
+  },
+  {
+    id: "server",
+    label: "服务器",
+    description: "只影响当前实例",
+    icon: ServerIcon,
   },
   {
     id: "curseforge",
@@ -84,7 +78,7 @@ const GROUPS: Array<{
   {
     id: "memory",
     label: "运行内存",
-    description: "分配给 Minecraft 的内存",
+    description: "实例使用的默认内存上限",
     icon: MemoryIcon,
   },
   {
@@ -109,7 +103,6 @@ export function SettingsPage({ controller }: { controller: LauncherController })
     checkUpdates,
     installUpdate,
     handleInstallJava,
-    handleUpdateInstanceServer,
     busy,
     phase,
     instanceBusy,
@@ -119,7 +112,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
     setCurseForgeConfigured,
   } = controller;
 
-  const [group, setGroup] = useState<SettingsGroup>("server");
+  const [group, setGroup] = useViewState<SettingsGroup>("settings.group", "appearance");
   const [source, setSource] = useState<GameSource>("auto");
   const [sourceBusy, setSourceBusy] = useState(tauriRuntime);
   const [sourceError, setSourceError] = useState("");
@@ -153,6 +146,19 @@ export function SettingsPage({ controller }: { controller: LauncherController })
     null,
   );
   const [curseforgeError, setCurseforgeError] = useState<string | null>(null);
+  const [leave, setLeave] = useState<(() => void) | null>(null);
+  const [clearKey, setClearKey] = useState(false);
+  useEffect(() => {
+    if (!curseforgeKey && !curseforgeBusy) { setLeave(null); return; }
+    function protect(event: Event) {
+      event.preventDefault();
+      setGroup("curseforge");
+      setLeave(() => (event as CustomEvent<() => void>).detail);
+      document.querySelector(".app-main")?.scrollTo(0, 0);
+    }
+    window.addEventListener("moss:leave", protect);
+    return () => window.removeEventListener("moss:leave", protect);
+  }, [curseforgeKey, curseforgeBusy, setGroup]);
 
   const curseforgeConfigured = status?.curseforgeKeyConfigured ?? false;
   const javaInstallLocked = busy !== null || instanceBusy || phase !== "idle";
@@ -208,9 +214,12 @@ export function SettingsPage({ controller }: { controller: LauncherController })
       <PageHeader
         kicker="SETTINGS"
         title="设置"
-        description="更改会自动保存，游戏偏好在下次启动游戏时生效。"
+        description="外观和游戏默认值自动保存。服务器地址与 API key 需要单独保存。"
       />
 
+      {!controller.settingsSaved && <Notice tone="warning" title="本机保存失败">
+        当前游戏默认值只在本次运行中有效。请检查本地存储空间，调整设置后将重新尝试保存。
+      </Notice>}
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="设置分组">
           <ul>
@@ -225,13 +234,17 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                     type="button"
                     aria-label={item.label}
                     aria-current={group === item.id ? "true" : undefined}
-                    onClick={() => setGroup(item.id)}
+                    onClick={event => {
+                      setGroup(item.id);
+                      event.currentTarget.closest("main")?.scrollTo(0, 0);
+                    }}
                   >
                     <span className="settings-nav-icon">
                       <Icon />
                     </span>
                     <span className="settings-nav-copy">
                       <strong>{item.label}</strong>
+                      {item.id === "curseforge" && curseforgeKey && <span title="密钥未保存"> ·</span>}
                       <small>{item.description}</small>
                     </span>
                   </button>
@@ -248,49 +261,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
             icon={<activeGroup.icon />}
           >
             {group === "appearance" && <AppearanceSettings />}
-            {group === "server" ? (
-              <div className="settings-section">
-                <Field
-                  label="服务器地址"
-                  hint="切换实例时会保留各自的服务器地址与游戏文件。"
-                >
-                  <input
-                    type="text"
-                    value={settings.server}
-                    maxLength={255}
-                    placeholder="play.example.com:25565"
-                    autoComplete="off"
-                    spellCheck={false}
-                    onChange={(event) =>
-                      updateSettings({ server: event.target.value })
-                    }
-                  />
-                </Field>
-                {activeInstance && settings.server.trim() ? (
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={activeInstance.autoJoin}
-                      disabled={javaInstallLocked}
-                      onChange={(event) =>
-                        void handleUpdateInstanceServer(
-                          activeInstance.id,
-                          settings.server,
-                          event.target.checked,
-                        )
-                      }
-                    />
-                    <span>启动后自动加入服务器；关闭后仅保留服务器绑定</span>
-                  </label>
-                ) : null}
-                {activeInstance ? (
-                  <Notice tone="info" title="仅影响当前实例">
-                    当前实例「{activeInstance.name}」的地址会在停止输入后自动保存；
-                    清空地址会同时关闭自动加入。
-                  </Notice>
-                ) : null}
-              </div>
-            ) : null}
+            {group === "server" && <ServerBinding controller={controller} />}
 
             {group === "preferences" ? (
               <div className="settings-section">
@@ -355,13 +326,18 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                 </Field>
 
                 <p className="muted-note">
-                  这些偏好对所有实例统一生效；不会覆盖画面、按键等其他设置。
+                  这里只更改默认值。单独设置过的实例会优先使用自己的偏好。
                 </p>
               </div>
             ) : null}
 
             {group === "curseforge" ? (
               <div className="settings-section">
+                {leave && <div className="discard-strip" role="alert">
+                  <span>{curseforgeBusy ? "正在处理密钥，请稍候" : "输入的 API key 尚未保存"}</span>
+                  {!curseforgeBusy && <button type="button" className="text-button text-button-danger" onClick={leave}>放弃并离开</button>}
+                  <button type="button" className="button" onClick={() => setLeave(null)}>留在此页</button>
+                </div>}
                 <Field
                   label="Minecraft 下载源"
                   hint="用于版本清单、游戏本体、运行库和资源文件。自动模式优先使用官方源，失败时切换到国内镜像。加载器、Java 和模组仍使用各自的下载渠道。"
@@ -405,7 +381,13 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                           : "粘贴个人 CurseForge API key"
                       }
                       disabled={curseforgeBusy !== null}
-                      onChange={(event) => setCurseforgeKey(event.target.value)}
+                      onChange={(event) => {
+                        setLeave(null);
+                        setCurseforgeKey(event.target.value);
+                        setCurseforgeMessage(null);
+                        setCurseforgeError(null);
+                        setClearKey(false);
+                      }}
                       onKeyDown={(event) => {
                         if (event.key === "Enter") {
                           event.preventDefault();
@@ -430,13 +412,19 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                       disabled={
                         curseforgeBusy !== null || !curseforgeConfigured
                       }
-                      onClick={() => void handleClearCurseForgeKey()}
+                      onClick={() => setClearKey(true)}
                     >
                       {curseforgeBusy === "clear" ? "清除中" : "清除"}
                     </button>
                   </div>
                 </Field>
 
+                {clearKey && <div className="discard-strip" role="alert">
+                  <span>从 Windows 凭据管理器移除已保存的密钥？</span>
+                  <button type="button" className="button" onClick={() => setClearKey(false)}>取消</button>
+                  <button type="button" className="text-button text-button-danger"
+                    onClick={() => { setClearKey(false); void handleClearCurseForgeKey(); }}>确认清除</button>
+                </div>}
                 {curseforgeMessage ? (
                   <Notice tone="success" title="已保存">
                     {curseforgeMessage}

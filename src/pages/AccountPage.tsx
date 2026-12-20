@@ -18,6 +18,7 @@ import type { LauncherController } from "../hooks/useLauncherState";
 import { useServerLogos } from "../hooks/useServerLogos";
 import { errorMessage } from "../lib/format";
 import { readSkin } from "../lib/skins";
+import { useViewState } from "../hooks/useWorkspace";
 
 interface AccountProps {
   book: AccountBook;
@@ -25,10 +26,10 @@ interface AccountProps {
 }
 
 export function AccountPage({ controller, book }: AccountProps) {
-  const [selectedId, select] = useState<string | null>(null);
+  const [selectedId, select] = useViewState<string | null>("account.selected", null);
   const [adding, setAdding] = useState(false);
   const [working, setWorking] = useState(false);
-  const [layered, setLayered] = useState(true);
+  const [layered, setLayered] = useViewState("account.layered", true);
   const { accounts, current, skinFor } = book;
   const logos = useServerLogos(controller.serverAccounts.accounts);
   function serverBadge({ server }: PlayerAccount) {
@@ -269,6 +270,7 @@ function PlayerDetails({ account, badge, book, controller, working, setWorking, 
         {canActivate && <button type="button" className="button button-primary activate-account" disabled={locked} onClick={activate}>
           {offline ? (controller.serverAccount || controller.accountStatus.profile ? "设为首选离线账户" : "设为当前账户") : "设为服务器首选"}
         </button>}
+        {!active && canActivate && offline && <p className="account-caption">选择账户只预览角色，点击上方按钮才会更改启动偏好。</p>}
         {server && !active && <p className="account-caption">切换至对应服务器时使用此身份。</p>}
         <div className="appearance-tabs" role="group" aria-label="角色外观">
           <button type="button" aria-pressed={!showCape} onClick={() => setShowCape(false)}>皮肤</button>
@@ -313,7 +315,7 @@ function PlayerDetails({ account, badge, book, controller, working, setWorking, 
           </button>
         </div>}
       </div>
-      <Modal open={!!dialog} closeDisabled={working} size="small" onClose={() => { clearMessages(); setDialog(null); }}
+      <Modal open={!!dialog} closeDisabled={working} dirty={dialog === "rename" && draft !== name} size="small" onClose={() => { clearMessages(); setDialog(null); }}
         title={dialog === "upload" ? "上传服务器皮肤" : dialog === "rename" ? "修改游戏名" : removeLabel}>
         <form className="account-form" onSubmit={confirm}>
           {dialog === "upload" && pending ? (

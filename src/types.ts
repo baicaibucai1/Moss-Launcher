@@ -38,7 +38,6 @@ export type PageId =
   | "account"
   | "instances"
   | "friends"
-  | "packs"
   | "activity"
   | "settings";
 

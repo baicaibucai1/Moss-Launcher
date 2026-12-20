@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useViewState } from "../hooks/useWorkspace";
 import {
   checkModUpdates,
   listCompatibleModVersions,
@@ -173,7 +174,7 @@ export default function Manager({
     setLoadingHistory(undefined);
   }, [tab, busyPath]);
   const [error, setError] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useViewState("mods.filter." + id, "");
   const deleteTarget = change?.mod;
   const analysisId = useRef(0);
   const updateId = useRef(0);
@@ -386,6 +387,7 @@ export default function Manager({
         }
         size="large"
         closeLabel="关闭模组管理"
+        closeDisabled={!!busyPath}
         footer={
           tab === "installed" &&
           desktop && (
@@ -1092,6 +1094,7 @@ export default function Manager({
       </Modal>
       <Modal
         open={!!change}
+        closeDisabled={!!busyPath}
         onClose={() => setChange(undefined)}
         title={change?.kind === "disable" ? "禁用模组" : "移除模组"}
         description={deleteTarget?.fileName}

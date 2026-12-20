@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
 import { useAccounts } from "./hooks/useAccounts";
 import { loadLoadingMessages } from "./launcher-config";
@@ -8,7 +8,8 @@ import { DeviceCodeDialog } from "./components/DeviceCodeDialog";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { OverviewPage } from "./pages/OverviewPage";
 import { Spinner } from "./components/Icons";
-import type { PageId } from "./types";
+import { pageTitles, useNavigation, WorkspaceContext } from "./hooks/useWorkspace";
+import { isTerminalTask, taskTitle } from "./lib/tasks";
 import { BOOT_MIN_DURATION_MS } from "./launcher-config";
 
 const CrashDialog = lazy(() => import("./components/CrashDialog").then(m => ({ default: m.CrashDialog })));
@@ -21,12 +22,13 @@ const FriendsPage = lazy(() => import("./pages/FriendsPage").then(m => ({ defaul
 export default function App() {
   const controller = useLauncherState();
   const accountBook = useAccounts(controller);
-  const [page, setPage] = useState<PageId>(() => location.hash === "#account" ? "account" : "overview");
+  const { page, workspace, mainRef, navigate: handleNavigate, pickingForRoom, previous, next, feedback, dismiss } =
+    useNavigation(!controller.tauriRuntime);
   const [bootReady, setBootReady] = useState(false);
   const [bootMounted, setBootMounted] = useState(true);
   const bootStartedAt = useRef(performance.now());
   const [loadingMessages] = useState(loadLoadingMessages);
-  const mainRef = useRef<HTMLElement>(null);
+  const observedTasks = useRef(new Set<string>());
 
   const {
     statusSettled,
@@ -75,27 +77,27 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [bootReady]);
 
-  useLayoutEffect(() => {
-    mainRef.current?.scrollTo({ top: 0 });
-  }, [page]);
-
-  const handleNavigate = (next: PageId) => {
-    if (!controller.tauriRuntime) {
-      const url = new URL(location.href);
-      url.hash = next === "account" ? "account" : "";
-      history.replaceState(history.state, "", url);
-    }
-    setPage(next);
-  };
+  useEffect(() => {
+    const running = observedTasks.current;
+    const ended = controller.tasks.filter(task => running.has(task.id) && isTerminalTask(task));
+    observedTasks.current = new Set(controller.tasks.filter(task => !isTerminalTask(task)).map(task => task.id));
+    if (page === "activity" || !ended.length || !controller.tauriRuntime) return;
+    const task = ended.find(item => item.status === "failed") ?? ended[0];
+    const failed = task.status === "failed";
+    const result = failed ? "失败" : task.status === "cancelled" ? "已取消" : "已完成";
+    workspace.notify(taskTitle(task.kind) + result, failed ? "danger" : "info", "activity");
+  }, [controller.tasks, controller.tauriRuntime, page, workspace]);
 
   return (
+    <WorkspaceContext.Provider value={workspace}>
     <div
       className={`app-shell${bootReady ? "" : " app-booting"}`}
       aria-busy={!bootReady || busy !== null}
     >
       <div className="app-body">
-        <LauncherHeader controller={controller} accountBook={accountBook} page={page} onNavigate={handleNavigate} />
-        <main className={`app-main${page === "overview" ? " is-home" : page === "account" ? " is-accounts" : ""}`} ref={mainRef} aria-busy={busy !== null}>
+        <LauncherHeader controller={controller} accountBook={accountBook} page={page} onNavigate={handleNavigate}
+          previous={previous} next={next} />
+        <main tabIndex={-1} aria-label={pageTitles[page]} className={`app-main${page === "overview" ? " is-home" : page === "account" ? " is-accounts" : ""}`} ref={mainRef} aria-busy={busy !== null}>
           {controller.updateInfo && !controller.updateDismissed ? (
             <UpdateBanner
               update={controller.updateInfo}
@@ -114,11 +116,13 @@ export default function App() {
               {page === "account" ? (
                 <AccountPage controller={controller} book={accountBook} />
               ) : null}
-              {page === "friends" && <FriendsPage controller={controller} onNavigate={handleNavigate} />}
+              {page === "friends" && <FriendsPage controller={controller}
+                onNavigate={target => handleNavigate(target, undefined, target === "instances")} />}
               {page === "instances" ? (
-                <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
+                <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate}
+                  onReturnToRoom={pickingForRoom && previous === "friends" ? () => handleNavigate(-1) : undefined} />
               ) : null}
-              {page === "activity" ? <ActivityPage controller={controller} /> : null}
+              {page === "activity" ? <ActivityPage controller={controller} onNavigate={handleNavigate} /> : null}
               {page === "settings" ? <SettingsPage controller={controller} /> : null}
             </Suspense>
           </div>
@@ -132,6 +136,16 @@ export default function App() {
         </main>
       </div>
 
+      {feedback && <div className={"workspace-feedback is-" + feedback.tone} role={feedback.tone === "danger" ? "alert" : "status"}>
+        <span>{feedback.text}</span>
+        {feedback.page && feedback.page !== page && <button type="button" onClick={() => {
+          if (feedback.page === "activity") workspace.values.set("tasks.filter", feedback.tone === "danger" ? "failed" : "all");
+          handleNavigate(feedback.page!);
+        }}>
+          {feedback.page === "activity" ? "查看任务" : "前往" + pageTitles[feedback.page]}
+        </button>}
+        <button type="button" onClick={dismiss} aria-label="关闭提示">×</button>
+      </div>}
       <DeviceCodeDialog
         prompt={controller.devicePrompt}
         onClose={controller.dismissDevicePrompt}
@@ -158,5 +172,6 @@ export default function App() {
         />
       ) : null}
     </div>
+    </WorkspaceContext.Provider>
   );
 }

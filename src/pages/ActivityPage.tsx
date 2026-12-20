@@ -1,4 +1,5 @@
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
+import { useViewState, type Navigate } from "../hooks/useWorkspace";
 import { RecentCrash } from "../components/CrashDialog";
 import { useMemo, useState } from "react";
 import {
@@ -23,7 +24,6 @@ import {
 import {
   ActivityIcon,
   DownloadIcon,
-  RefreshIcon,
   TrashIcon,
 } from "../components/Icons";
 import {
@@ -66,7 +66,7 @@ function taskMatchesFilter(task: TaskSnapshot, filter: TaskFilter): boolean {
   return task.status === "failed" || task.status === "cancelled";
 }
 
-export function ActivityPage({ controller }: { controller: LauncherController }) {
+export function ActivityPage({ controller, onNavigate }: { controller: LauncherController; onNavigate: Navigate }) {
   const [downloads,setDownloads] = useState(false);
   const {
     activities,
@@ -80,13 +80,10 @@ export function ActivityPage({ controller }: { controller: LauncherController })
     pid,
     javaInstallProgress,
     serverSync,
-    refreshServerSync,
-    refreshServerStatus,
-    tauriRuntime,
   } = controller;
 
-  const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
-  const [logFilter, setLogFilter] = useState<LogFilter>("all");
+  const [taskFilter, setTaskFilter] = useViewState<TaskFilter>("tasks.filter", "all");
+  const [logFilter, setLogFilter] = useViewState<LogFilter>("tasks.logs", "all");
 
   const filteredTasks = useMemo(
     () => tasks.filter((task) => taskMatchesFilter(task, taskFilter)),
@@ -185,8 +182,10 @@ export function ActivityPage({ controller }: { controller: LauncherController })
       <PageHeader
         kicker="DOWNLOADS & TASKS"
         title="下载与任务"
-        actions={<button type="button" className="button button-primary" disabled={!controller.activeInstance} onClick={()=>setDownloads(true)}><DownloadIcon />下载模组与资源</button>}
-        description="查看正在执行的下载、安装与准备任务，以及保留在后台的完成、失败和取消记录。"
+        actions={<button type="button" className="button button-primary"
+          disabled={!controller.activeInstance || controller.derived.instanceActionsLocked}
+          onClick={() => setDownloads(true)}><DownloadIcon />下载资源</button>}
+        description={controller.activeInstance ? "任务历史包含所有实例。新下载将添加到「" + controller.activeInstance.name + "」。" : "可在这里查看下载、安装和启动记录。"}
       />
 
       {downloads && controller.activeInstance && <InstanceModsDialog downloads instance={controller.activeInstance} open onClose={()=>setDownloads(false)}/>}
@@ -229,27 +228,12 @@ export function ActivityPage({ controller }: { controller: LauncherController })
             <p className="task-card-message">{currentTask.message}</p>
           </div>
         ) : (
-          <EmptyState
-            title="当前没有任务"
-            description="启动游戏、更新客户端或安装 Java 时，这里会显示实时进度。"
-            icon={<DownloadIcon />}
-            action={
-              <div className="section-actions">
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  disabled={!tauriRuntime || serverSync.phase === "probing"}
-                  onClick={() => {
-                    void refreshServerStatus();
-                    void refreshServerSync();
-                  }}
-                >
-                  <RefreshIcon />
-                  重新检查服务器
-                </button>
-              </div>
-            }
-          />
+          <div className="task-idle">
+            <span>启动、安装或同步时，这里会显示实时进度。</span>
+            <button className="text-button" type="button" onClick={() => onNavigate(controller.activeInstance ? "overview" : "instances")}>
+              {controller.activeInstance ? "返回首页" : "选择实例"}
+            </button>
+          </div>
         )}
       </SectionCard>
 
@@ -299,6 +283,7 @@ export function ActivityPage({ controller }: { controller: LauncherController })
             {filteredTasks.map((task) => (
               <TaskHistoryItem
                 task={task}
+                onNavigate={onNavigate}
                 onCancel={task.id === activeTask?.id ? undefined : () => void cancelActiveTask(task.id)}
                 javaMajor={
                   task.kind === "java-install" &&
@@ -388,7 +373,9 @@ export function ActivityPage({ controller }: { controller: LauncherController })
       </SectionCard>
 
       {serverSync.phase === "error" ? (
-        <Notice tone="danger" title="同步检查失败">
+        <Notice tone="danger" title="同步检查失败" action={
+          <button type="button" className="text-button" onClick={() => void controller.refreshServerSync()}>重新检查</button>
+        }>
           {serverSync.error}
         </Notice>
       ) : null}
@@ -398,10 +385,12 @@ export function ActivityPage({ controller }: { controller: LauncherController })
 
 function TaskHistoryItem({
   task,
+  onNavigate,
   onCancel,
   javaMajor,
 }: {
   task: TaskSnapshot;
+  onNavigate: Navigate;
   onCancel?: () => void;
   javaMajor?: number | null;
 }) {
@@ -449,6 +438,15 @@ function TaskHistoryItem({
       ) : (
         <p className="task-history-message">{taskStatusDetail(task)}</p>
       )}
+      {task.status === "failed" && <div className="task-recovery">
+        {task.kind === "java-install" ? (
+          <button type="button" className="text-button" onClick={() => onNavigate("settings", "environment")}>检查 Java 环境</button>
+        ) : task.kind === "game-launch" || task.kind === "server-sync" ? (
+          <button type="button" className="text-button" onClick={() => onNavigate("overview")}>回首页检查启动条件</button>
+        ) : (
+          <button type="button" className="text-button" onClick={() => onNavigate("instances")}>前往实例列表检查</button>
+        )}
+      </div>}
     </li>
   );
 }
