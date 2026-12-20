@@ -32,6 +32,7 @@ const MAX_TRACKED_IPS: usize = 4096;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const BEIJING_UTC_OFFSET_SECONDS: u64 = 8 * 60 * 60;
 const MAX_CHECK_IN_RANKING: usize = 30;
+const MAX_CACHED_PROFILES: usize = 4096;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +130,17 @@ pub(crate) struct CheckInRankingEntry {
     pub(crate) streak: u32,
 }
 
+// Only public responses are reusable. Authentication, account status and
+// all mutations must continue to read the authoritative file directly.
+struct PublicDirectory {
+    modified: SystemTime,
+    bytes: u64,
+    day: u64,
+    loaded: Instant,
+    profiles: HashMap<String, ServerAccountIdentity>,
+    ranking: Vec<CheckInRankingEntry>,
+}
+
 pub struct Accounts {
     dir: PathBuf,
     skins_dir: PathBuf,
@@ -137,6 +149,7 @@ pub struct Accounts {
     enrollment_requires_key: bool,
 
     rebind_limiter: Mutex<RebindLimiter>,
+    public: Mutex<Option<PublicDirectory>>,
 }
 
 impl Accounts {
@@ -211,6 +224,7 @@ impl Accounts {
             enrollment_requires_key,
 
             rebind_limiter: Mutex::new(RebindLimiter::new()),
+            public: Mutex::new(None),
         };
         if !accounts_path.exists() {
             accounts.persist(&file)?;
@@ -400,11 +414,40 @@ impl Accounts {
         &self,
         now: u64,
     ) -> std::result::Result<Vec<CheckInRankingEntry>, AccountError> {
-        let file = snapshot(&self.dir).map_err(AccountError::internal)?;
-        let today = beijing_day(now);
+        self.with_public_directory(beijing_day(now), None, |directory| {
+            directory.ranking.clone()
+        })
+        .map_err(AccountError::internal)
+    }
+
+    fn with_public_directory<T>(
+        &self,
+        today: u64,
+        requested: Option<&str>,
+        read: impl FnOnce(&PublicDirectory) -> T,
+    ) -> Result<T> {
+        // Serialize rebuilds so simultaneous skin lookups only parse one snapshot.
+        let mut cache = lock(&self.public);
+        let meta = fs::symlink_metadata(self.dir.join(ACCOUNTS_FILE))?;
+        if !meta.is_file() {
+            bail!("accounts file must be a regular file");
+        }
+        let modified = meta.modified()?;
+        if let Some(directory) = cache.as_ref()
+            && directory.modified == modified
+            && directory.bytes == meta.len()
+            && directory.day == today
+            && directory.loaded.elapsed() < Duration::from_secs(3)
+        {
+            return Ok(read(directory));
+        }
+        *cache = None;
+        let file = snapshot(&self.dir)?;
+        let cacheable = file.accounts.len() <= MAX_CACHED_PROFILES;
         let mut entries = file
             .accounts
             .iter()
+            .filter(|_| cacheable || requested.is_none())
             .filter(|account| !account.disabled && account.check_in_total_days > 0)
             .map(|account| CheckInRankingEntry {
                 player_name: account.player_name.clone(),
@@ -414,7 +457,28 @@ impl Accounts {
             .collect::<Vec<_>>();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.total_days));
         entries.truncate(MAX_CHECK_IN_RANKING);
-        Ok(entries)
+        entries.shrink_to_fit();
+        let directory = PublicDirectory {
+            modified,
+            bytes: meta.len(),
+            day: today,
+            loaded: Instant::now(),
+            profiles: file
+                .accounts
+                .iter()
+                .filter(|a| {
+                    cacheable
+                        || requested.is_some_and(|name| a.player_name.eq_ignore_ascii_case(name))
+                })
+                .map(|a| (a.player_name.to_ascii_lowercase(), a.identity()))
+                .collect(),
+            ranking: entries,
+        };
+        let result = read(&directory);
+        if cacheable {
+            *cache = Some(directory);
+        }
+        Ok(result)
     }
 
     fn check_in_status_at(
@@ -582,11 +646,13 @@ impl Accounts {
         let player_name = player_name.trim();
         validate_player_name(player_name).ok()?;
         let normalized_name = player_name.to_ascii_lowercase();
-        let file = snapshot(&self.dir).ok()?;
-        file.accounts
-            .iter()
-            .find(|account| account.player_name.to_ascii_lowercase() == normalized_name)
-            .map(AccountRecord::identity)
+        self.with_public_directory(
+            beijing_day(unix_now().ok()?),
+            Some(&normalized_name),
+            |directory| directory.profiles.get(&normalized_name).cloned(),
+        )
+        .ok()
+        .flatten()
     }
 
     pub fn verify(&self, request: &VerifySessionRequest) -> VerifySessionResponse {
@@ -724,7 +790,9 @@ impl Accounts {
 
     fn persist(&self, file: &AccountsFile) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(file).context("serialize accounts file")?;
-        atomic_write(&self.dir.join(ACCOUNTS_FILE), &bytes)
+        atomic_write(&self.dir.join(ACCOUNTS_FILE), &bytes)?;
+        *lock(&self.public) = None;
+        Ok(())
     }
 }
 
@@ -1747,6 +1815,31 @@ mod tests {
             reloaded.check_in_at(&token, now),
             Err(AccountError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn public_directory_refreshes_on_writes_file_changes_and_day_rollover() {
+        let temporary = TemporaryDirectory::new("public-directory");
+        let accounts = open_accounts(&temporary, AccountMode::Mixed);
+        let (_, token) = enroll(&accounts, "BaseUser");
+        let noon = beijing_time(30_000, 12);
+        assert!(accounts.check_in_ranking_at(noon).unwrap().is_empty());
+        accounts.check_in_at(&token, noon).unwrap();
+        assert_eq!(accounts.check_in_ranking_at(noon).unwrap()[0].streak, 1);
+        assert_eq!(
+            accounts.check_in_ranking_at(noon + 2 * 86400).unwrap()[0].streak,
+            0
+        );
+        assert!(accounts.profile("baseuser").is_some());
+        let path = accounts.dir().join("accounts.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["accounts"][0]["playerName"] = "ChangedPlayer".into();
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(accounts.profile("BaseUser").is_none());
+        assert!(accounts.profile("ChangedPlayer").is_some());
+        fs::remove_file(&path).unwrap();
+        assert!(accounts.profile("ChangedPlayer").is_none());
     }
 
     #[test]

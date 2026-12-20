@@ -12,11 +12,14 @@
 <div class="stats"><section><small>游戏服务器</small><h2 id="online"></h2></section><section><small>在线玩家</small><h2 id="count"></h2></section><section><small>客户端版本</small><h2 id="version"></h2></section></div>
 <section><div class="row"><h2>在线概况</h2><button id="verify">校验发布文件</button></div>
 <p id="motd"></p><p id="players"></p></section>
+<section><div class="row"><h2>游戏性能</h2><small id="sample-time"></small></div>
+<p id="sample"></p><p id="sample-tip"></p><div id="trend" aria-label="最近刷新时的 MSPT"></div>
+<small>点击页面顶部的「刷新」读取样本。已安装 spark 时，可在游戏内用 /spark tps 复核。</small></section>
 <section><div class="row"><h2>服务器公告</h2><small id="date"></small></div>
 <textarea rows="4" id="notice" aria-label="公告内容" maxlength="1200" placeholder="维护时间、活动安排或其他消息"></textarea>
 <div class="row"><span>纯文本 · 最多 1200 字</span><button id="clear">清除</button><button id="publish" class="primary">发布公告</button></div></section>
-<section><h2>服务端模组</h2><p>将可信新版放入项目的 incoming 目录。请先停服，核对文件和依赖。仅替换 server/mods 内选中的 JAR，保留原文件名。</p>
-<div id="mods"></div></section>
+<section><div class="row"><h2>服务端模组</h2><button id="scan">扫描模组</button></div><p>将可信新版放入项目的 incoming 目录。请先停服，核对文件和依赖。仅替换 server/mods 内选中的 JAR，保留原文件名。</p>
+<div id="mods">点击「扫描模组」读取版本和回滚记录。大型整合包可能需要一些时间。</div></section>
 <section><h2>玩家账户</h2><p>停用后将拒绝后续认证，游戏中的玩家不会被踢出。</p><div id="accounts"></div></section>
 </div>
 <dialog id="confirm"><h2 id="question"></h2><p id="detail"></p><label id="stopped"><input type="checkbox" id="stop">我已停止游戏服务器并核对模组版本</label>

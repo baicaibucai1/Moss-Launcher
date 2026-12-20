@@ -25,6 +25,8 @@ pub struct Project {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
     Dashboard,
+    Overview,
+    Inventory,
     Announce {
         text: Option<String>,
     },
@@ -279,28 +281,36 @@ fn history(root: &Path, name: &str) -> Result<PathBuf> {
     jar_name(name)?;
     folder(&folder(&folder(root, ".admin")?, "versions")?, name)
 }
+fn jar_paths(dir: PathBuf) -> Result<Vec<(String, PathBuf)>> {
+    let mut files = vec![];
+    for item in fs::read_dir(dir)? {
+        let entry = item?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("文件名必须为 UTF-8"))?;
+        if !name.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        if jar_name(&name).is_err()
+            || is_link_or_reparse(&entry.metadata()?)
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        files.push((name, entry.path()));
+    }
+    Ok(files)
+}
+
 fn inventory(root: &Path) -> Result<Value> {
     let mut installed = vec![];
     let mut incoming = vec![];
     for (dir, current) in [(mods(root)?, true), (folder(root, "incoming")?, false)] {
-        for item in fs::read_dir(dir)? {
-            let entry = item?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("文件名必须为 UTF-8"))?;
-            if !name.to_ascii_lowercase().ends_with(".jar") {
-                continue;
-            }
-            if jar_name(&name).is_err()
-                || is_link_or_reparse(&entry.metadata()?)
-                || !entry.file_type()?.is_file()
-            {
-                continue;
-            }
-            let bytes = regular(&entry.path())?.context("文件已变化")?;
-            let ids = jar_ids(&entry.path(), false).ok();
-            let digest = sha256_file(&entry.path())?;
+        for (name, path) in jar_paths(dir)? {
+            let bytes = regular(&path)?.context("文件已变化")?;
+            let ids = jar_ids(&path, false).ok();
+            let digest = sha256_file(&path)?;
             if current {
                 let mut versions = vec![];
                 for item in fs::read_dir(history(root, &name)?)? {
@@ -392,11 +402,56 @@ fn replace(
     Ok(json!({"ok":true,"name":name,"previous":old,"digest":digest}))
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sample {
+    updated_at: u64,
+    interval_ms: u64,
+    tps: f64,
+    mspt: f64,
+    heap_mb: u64,
+    max_heap_mb: u64,
+    gc_ms: u64,
+    entities: u32,
+    chunks: u32,
+    truncated: bool,
+}
+
+fn performance(root: &Path, now: u64) -> Option<Sample> {
+    let dir = root.join("server");
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || is_link_or_reparse(&meta) {
+        return None;
+    }
+    let path = dir.join("moss-performance.json");
+    if regular(&path).ok()?? > 4096 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let s: Sample = serde_json::from_slice(&bytes).ok()?;
+    (now.checked_sub(s.updated_at)? <= 30
+        && s.interval_ms > 0
+        && s.heap_mb <= s.max_heap_mb
+        && s.max_heap_mb > 0
+        && (0.0..=1000.0).contains(&s.tps)
+        && s.mspt >= 0.0)
+        .then_some(s)
+}
+
 impl Project {
     pub fn execute(&self, op: Action) -> Result<Value> {
         let root = &self.dir;
         match op {
-            Action::Dashboard => {
+            Action::Inventory => inventory(root),
+            Action::Overview | Action::Dashboard => {
                 let status = ping_server(&self.server);
                 let (game, error) = match status {
                     Ok(s) => (Some(s), None),
@@ -406,11 +461,14 @@ impl Project {
                     &folder(root, "accounts")?,
                     &["account".into(), "list".into()],
                 )?;
-                Ok(
-                    json!({"name":self.name,"server":self.server,"version":self.version,
+                let mut data = json!({"name":self.name,"server":self.server,"version":self.version,
+                    "performance":performance(root, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
                     "game":game,"error":error,"accounts":accounts,
-                    "announcement":read_announcement(&folder(root,"public")?)?,"mods":inventory(root)?}),
-                )
+                    "announcement":read_announcement(&folder(root,"public")?)?});
+                if matches!(op, Action::Dashboard) {
+                    data["mods"] = inventory(root)?;
+                }
+                Ok(data)
             }
             Action::Announce { text } => announce(root, text),
             Action::Update {
@@ -455,7 +513,11 @@ pub fn run(project: Project, command: &str, mut args: Vec<String>) -> Result<()>
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let root = &project.dir;
     let output = match (command, args.as_slice()) {
-        ("dashboard", []) => project.execute(Action::Dashboard)?,
+        ("dashboard", []) => project.execute(if json {
+            Action::Dashboard
+        } else {
+            Action::Overview
+        })?,
         ("announcement", ["show"]) => {
             json!({"announcement":read_announcement(&folder(root,"public")?)?})
         }
@@ -473,6 +535,18 @@ pub fn run(project: Project, command: &str, mut args: Vec<String>) -> Result<()>
     if json {
         println!("{output}");
     } else if command == "dashboard" {
+        if let Some(s) = output["performance"].as_object() {
+            println!(
+                "TPS {:.1} · MSPT {:.1} ms · 堆 {} / {} MiB · GC {} ms · 实体 {} · 区块 {}",
+                s["tps"].as_f64().unwrap_or_default(),
+                s["mspt"].as_f64().unwrap_or_default(),
+                s["heapMb"],
+                s["maxHeapMb"],
+                s["gcMs"],
+                s["entities"],
+                s["chunks"]
+            );
+        }
         println!(
             "{} · {} · 客户端 {}",
             project.name, project.server, project.version
@@ -494,8 +568,8 @@ pub fn run(project: Project, command: &str, mut args: Vec<String>) -> Result<()>
         println!(
             "账户 {} · 服务端模组 {} · 待更新文件 {}",
             output["accounts"].as_array().map_or(0, Vec::len),
-            output["mods"]["installed"].as_array().map_or(0, Vec::len),
-            output["mods"]["incoming"].as_array().map_or(0, Vec::len)
+            jar_paths(mods(root)?)?.len(),
+            jar_paths(folder(root, "incoming")?)?.len()
         );
     } else {
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -533,6 +607,23 @@ mod tests {
         serde_json::to_writer(&mut zip, &json!({"id":id,"version":version})).unwrap();
         zip.finish().unwrap();
     }
+    #[test]
+    fn performance_is_optional_bounded_and_expires() {
+        let dir = std::env::temp_dir().join(format!("moss-sample-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let server = folder(&dir, "server").unwrap();
+        let file = server.join("moss-performance.json");
+        assert!(performance(&dir, 100).is_none());
+        let sample = json!({"updatedAt":100,"intervalMs":10000,"tps":19.8,"mspt":27.5,
+            "heapMb":1200,"maxHeapMb":4096,"gcMs":40,"entities":200,"chunks":30,"truncated":false});
+        fs::write(&file, sample.to_string()).unwrap();
+        assert_eq!(performance(&dir, 110).unwrap().entities, 200);
+        assert!(performance(&dir, 99).is_none() && performance(&dir, 131).is_none());
+        fs::write(&file, format!("{sample}{}", " ".repeat(4096))).unwrap();
+        assert!(performance(&dir, 110).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn upgrade_rollback_and_corrupt_history_are_safe() {
         let temp = Temp::new();

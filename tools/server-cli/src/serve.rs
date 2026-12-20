@@ -50,7 +50,7 @@ const SAMPLE_RANKING: [(&str, u32, u32); 6] = [
     ("示例玩家·星火", 5, 2),
 ];
 const MAX_CONNECTIONS: usize = 64;
-static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct ServeState {
@@ -179,45 +179,59 @@ fn load_state(
 }
 
 fn serve_listener(listener: TcpListener, state: ServeState, stop: Arc<AtomicBool>) -> Result<()> {
-    listener
-        .set_nonblocking(true)
-        .context("configure publish listener")?;
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if ACTIVE_CONNECTIONS.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
-                    ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
-                    drop(stream);
-                    continue;
+    // No accept polling and no request backlog. Hand a socket directly to a
+    // waiting worker, growing only when all workers are busy (e.g. large packs).
+    let state = Arc::new(state);
+    let workers = Arc::new(AtomicUsize::new(0));
+    let (dispatch, incoming) = crossbeam_channel::bounded::<TcpStream>(0);
+    loop {
+        let (stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("accept publish request"),
+        };
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut stream = match dispatch.try_send(stream) {
+            Ok(()) => continue,
+            Err(e) => e.into_inner(),
+        };
+        if workers.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+            // A worker may still be returning from the previous request.
+            let _ = dispatch.send_timeout(stream, Duration::from_millis(1));
+            continue;
+        }
+        workers.fetch_add(1, Ordering::Relaxed);
+        let guard = WorkerGuard(Arc::clone(&workers));
+        let state = Arc::clone(&state);
+        let incoming = incoming.clone();
+        let spawned = thread::Builder::new()
+            .name("mossbridge-http".into())
+            .spawn(move || {
+                let _guard = guard;
+                loop {
+                    if let Err(error) = handle_connection(stream, &state) {
+                        eprintln!("request error: {error:#}");
+                    }
+                    match incoming.recv_timeout(WORKER_IDLE_TIMEOUT) {
+                        Ok(next) => stream = next,
+                        Err(_) => break,
+                    }
                 }
-                let state = state.clone();
-                let spawned = thread::Builder::new()
-                    .name("mossbridge-http".to_string())
-                    .spawn(move || {
-                        let _active = ConnectionGuard;
-                        if let Err(error) = handle_connection(stream, &state) {
-                            eprintln!("request error: {error:#}");
-                        }
-                    });
-                if let Err(error) = spawned {
-                    ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
-                    eprintln!("could not start request worker: {error}");
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(error).context("accept publish request"),
+            });
+        if let Err(error) = spawned {
+            eprintln!("could not start request worker: {error}");
         }
     }
-    Ok(())
 }
 
-struct ConnectionGuard;
+// Also released when spawning fails or a worker unwinds.
+struct WorkerGuard(Arc<AtomicUsize>);
 
-impl Drop for ConnectionGuard {
+impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -253,11 +267,6 @@ impl HttpRequest {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServeState) -> Result<()> {
-    // Accepted sockets on Windows inherit the listener's nonblocking mode.
-    // Each worker uses blocking reads with a deadline, including split headers.
-    stream
-        .set_nonblocking(false)
-        .context("configure request stream")?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .context("set request timeout")?;
@@ -1670,8 +1679,14 @@ mod tests {
         (address, stop, handle)
     }
 
-    fn stop_server(stop: Arc<AtomicBool>, handle: thread::JoinHandle<anyhow::Result<()>>) {
-        stop.store(true, Ordering::Relaxed);
+    fn stop_server(
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: thread::JoinHandle<anyhow::Result<()>>,
+    ) {
+        stop.store(true, Ordering::Release);
+        // Wake blocking accept without a polling timer.
+        drop(TcpStream::connect(address).unwrap());
         handle.join().unwrap().unwrap();
     }
 
@@ -1759,7 +1774,7 @@ mod tests {
         }
         assert_eq!(request(address, "/v1/packs").status, 401);
         assert_eq!(request(address, "/v1/accounts/config").status, 200);
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -1842,7 +1857,7 @@ mod tests {
         let root_response = request(address, "/");
         assert_eq!(root_response.status, 404);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -1975,7 +1990,7 @@ mod tests {
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2098,7 +2113,7 @@ mod tests {
             200
         );
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2126,7 +2141,7 @@ mod tests {
         assert_eq!(fetch().status, 415);
         fs::write(&home, vec![0; mossbridge_protocol::MAX_HOME_BYTES + 1]).unwrap();
         assert_eq!(fetch().status, 413);
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     fn padded_svg(total_bytes: usize) -> Vec<u8> {
@@ -2160,13 +2175,15 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         stream.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        // A preconnected client must not monopolize the listener.
+        assert_eq!(request(address, "/healthz").status, 200);
         thread::sleep(Duration::from_millis(120));
         stream
             .write_all(b"Host: localhost\r\nConnection: close\r\n\r\n")
             .unwrap();
         let mut result = String::new();
         stream.read_to_string(&mut result).unwrap();
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
         assert!(result.starts_with("HTTP/1.1 200 "));
     }
 
@@ -2200,7 +2217,7 @@ mod tests {
         assert_eq!(request(address, "/admin").status, 404);
         fs::write(path, b"broken").unwrap();
         assert_eq!(fetch().status, 500);
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2276,7 +2293,7 @@ mod tests {
         assert_eq!(request_json(address, "POST", LOGO_PATH, "", "").status, 405);
         assert_eq!(request(address, "/logo.svg").status, 404);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2316,7 +2333,7 @@ mod tests {
         assert_eq!(response.status, 404);
         assert_ne!(response.body, fs::read(&outside).unwrap());
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2343,7 +2360,7 @@ mod tests {
             serde_json::from_slice(&response.body).unwrap();
         assert!(catalog.packs.is_empty());
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2562,7 +2579,7 @@ mod tests {
         let deleted_skin = request(address, &skin.url);
         assert_eq!(deleted_skin.status, 404);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2655,7 +2672,7 @@ mod tests {
         let disabled_post = request_empty(address, "POST", "/v1/accounts/check-in", token);
         assert_eq!(disabled_post.status, 401);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2786,7 +2803,7 @@ mod tests {
         );
         assert_eq!(disabled.status, 401);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2849,7 +2866,7 @@ mod tests {
         fs::write(&home, oversized_template).unwrap();
         assert_eq!(request(address, "/v1/home").status, 413);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -2974,7 +2991,7 @@ mod tests {
             "<section data-view=\"player-7\" class=\"rank-detail\" hidden><strong>Seventh</strong><span>第 7 名 · 累计 5 天</span><span>连续签到 0 天</span><button data-show=\"rank-3\" data-action=\"rank-3\">返回榜单</button></section>"
         ));
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -3023,7 +3040,7 @@ mod tests {
             serde_json::from_slice(&response.body).unwrap();
         assert!(!response.allowed);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     #[test]
@@ -3056,7 +3073,7 @@ mod tests {
         );
         assert_eq!(skin_too_large.status, 413);
 
-        stop_server(stop, handle);
+        stop_server(address, stop, handle);
     }
 
     fn test_png(width: u32, height: u32) -> Vec<u8> {

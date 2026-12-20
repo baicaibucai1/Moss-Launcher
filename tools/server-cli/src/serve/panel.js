@@ -25,19 +25,25 @@ async function run(op) {
   document.querySelectorAll("button").forEach(b => b.disabled = true);
   text("status", "正在处理…");
   let done = "";
+  const scan = ["inventory", "update", "rollback"].includes(op?.action);
   try {
-    if (op) {
+    if (op && op.action !== "inventory") {
       const result = await api(op);
       done = op.action === "verify" ? "已校验 " + result.verifiedLocalFiles + " 个发布文件" : "操作完成";
       if (op.action === "announce") savedNotice = undefined;
     }
-    const data = await api({action:"dashboard"});
-    draw(data);
+    if (scan) {
+      text("mods", "正在检查模组文件…");
+      drawMods(await api({action:"inventory"}));
+    } else {
+      draw(await api({action:"overview"}));
+    }
     el("key").value = "";
     el("login").hidden = true;
     el("workspace").hidden = false;
     text("status", done);
   } catch (error) {
+    if (scan) text("mods", "请重新扫描模组。");
     text("status", (done ? done + "，刷新失败。 " : "") + error.message);
     if (!el("login").hidden) key = "";
   } finally {
@@ -63,8 +69,31 @@ function row(parent, name, info) {
   el(parent).append(line);
   return line;
 }
+const samples = [];
+function drawPerformance(s) {
+  text("sample-time", s ? date(s.updatedAt) : "暂无最近 30 秒内的样本");
+  text("sample", "");
+  text("trend", "");
+  if (!s) {
+    samples.length = 0;
+    text("sample-tip", "可选安装 Moss Performance 到游戏服务端，服务器工作目录应为项目的 server 目录。");
+    return;
+  }
+  text("sample", "TPS " + s.tps.toFixed(1) + " · MSPT " + s.mspt.toFixed(1) + " ms · 堆 " +
+    s.heapMb + " / " + s.maxHeapMb + " MiB · 近 " + Math.round(s.intervalMs / 1000) +
+    " 秒 GC " + s.gcMs + " ms · 实体 " + s.entities + (s.truncated ? "+" : "") + " · 区块 " + s.chunks);
+  text("sample-tip", s.gcMs > s.intervalMs * .1 ? "GC 耗时较高，先检查堆使用趋势、内存上限和模组分配。"
+    : s.mspt > 50 ? "刻耗时偏高，可用 spark 定位实体、机器或区块热点。"
+    : "持续观察多个样本后再调整内存或模拟距离。");
+  if (samples.at(-1)?.updatedAt !== s.updatedAt) samples.push(s);
+  if (samples.length > 12) samples.shift();
+  text("trend", "最近刷新 · MSPT (ms)   " + samples.map(v => v.mspt.toFixed(1)).join(" → ") +
+    " · 已用堆 (MiB)   " + samples.map(v => v.heapMb).join(" → "));
+}
 function draw(data) {
+  drawPerformance(data.performance);
   const game = data.game;
+  el("accounts").replaceChildren();
   text("name",data.name);
   text("address",data.server + " · " + new Date().toLocaleTimeString("zh-CN") + " 刷新");
   text("online",game ? "在线 · " + game.latencyMs + " ms" : "不可达");
@@ -84,13 +113,23 @@ function draw(data) {
     button.onclick = () => confirmOp(button.textContent + "此账户？",account.name,{action:"account",id:account.id,disabled:!account.disabled});
     line.append(button);
   }
-  text("mods", data.mods.installed.length ? "" : "尚未找到服务端模组");
-  for (const mod of data.mods.installed) {
+}
+function drawMods(mods) {
+  el("mods").replaceChildren();
+  const byIds = new Map();
+  for (const item of mods.incoming) {
+    if (!item.ids?.length) continue;
+    const id = JSON.stringify(item.ids);
+    if (!byIds.has(id)) byIds.set(id, []);
+    byIds.get(id).push(item);
+  }
+  text("mods", mods.installed.length ? "" : "尚未找到服务端模组");
+  for (const mod of mods.installed) {
     const line = row("mods",mod.name,"SHA-256 · " + mod.digest.slice(0,12) + "…");
     line.title = mod.digest;
     if (!mod.ids?.length) {line.append(create("small","无法识别模组元数据"));continue;}
     const choices = [
-      ...data.mods.incoming.filter(i => i.digest !== mod.digest && JSON.stringify(i.ids) === JSON.stringify(mod.ids)).map(i => ({action:"update",source:i.name,digest:i.digest,title:"更新 · " + i.name})),
+      ...(byIds.get(JSON.stringify(mod.ids)) ?? []).filter(i => i.digest !== mod.digest).map(i => ({action:"update",source:i.name,digest:i.digest,title:"更新 · " + i.name})),
       ...mod.versions.map(v => ({action:"rollback",digest:v.digest,title:"回滚 · " + date(v.savedAt) + " · " + v.digest.slice(0,8)}))
     ];
     if (!choices.length) {line.append(create("small","暂无可选版本"));continue;}
@@ -109,6 +148,7 @@ function draw(data) {
 el("login").onsubmit = event => {event.preventDefault(); key = el("key").value;run();};
 el("logout").onclick = () => {key = "";location.reload();};
 el("refresh").onclick = () => run();
+el("scan").onclick = () => run({action:"inventory"});
 el("verify").onclick = () => run({action:"verify"});
 el("publish").onclick = () => run({action:"announce",text:el("notice").value});
 el("clear").onclick = () => confirmOp("清除公告？","玩家将看不到此公告。",{action:"announce",text:null});
