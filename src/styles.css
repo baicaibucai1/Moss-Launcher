@@ -1105,6 +1105,11 @@ a {
   min-width: 0;
 }
 
+.secret-row button {
+  flex: none;
+  white-space: nowrap;
+}
+
 .memory-mode {
   display: inline-flex;
   width: max-content;
