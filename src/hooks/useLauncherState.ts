@@ -389,7 +389,7 @@ export function useLauncherState(): LauncherController {
   const [javaInstallError, setJavaInstallError] = useState<string | null>(null);
   const [systemMemory, setSystemMemory] = useState<SystemMemory | null>(null);
 
-  const initialSettings = useRef(loadSettings());
+  const initialSettings = useRef(settings);
   const serverRequestId = useRef(0);
   const syncRequestId = useRef(0);
   const statusAddress = useRef("");

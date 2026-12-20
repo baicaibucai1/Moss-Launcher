@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { getServerAnnouncement, type ServerAnnouncement } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
 import type { AccountBook } from "../hooks/useAccounts";
@@ -16,11 +16,13 @@ import { EmptyState, Field, KeyValueList, Modal, Notice } from "../components/Pr
 import { HttpSourceNotice, LaunchNotices } from "../components/LaunchNotices";
 import { PostcardEditor } from "../components/PostcardEditor";
 import { CoverThumbnail, InstanceThumbnail, useInstanceCover } from "../components/Homepage";
-import { InstanceSettingsDialog } from "../components/InstanceSettingsDialog";
-import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { WorldPostcard } from "../components/WorldPostcard";
 import { OnlinePlayers } from "../components/OnlinePlayers";
 import { ScrollingName } from "../components/ScrollingName";
+
+const InstanceSettingsDialog = lazy(() => import("../components/InstanceSettingsDialog").then(m => ({ default: m.InstanceSettingsDialog })));
+
+const InstanceModsDialog = lazy(() => import("../components/InstanceModsDialog").then(m => ({ default: m.InstanceModsDialog })));
 
 const previewStats = [
   { onlinePlayers: 7, maxPlayers: 20, latencyMs: 32, playerNames: ["Rowan", "Yuki", "Mika", "Kite", "Pine", "Rin", "Nova"] },
@@ -287,13 +289,15 @@ export function OverviewPage({ controller, onNavigate, book }: {
         <AddAccountDialog forCheckIn controller={controller} book={book}
           onSelect={() => setHomeRefresh(value => value + 1)} onClose={() => setDialog(null)} />
       )}
-      {dialog === "manage" && activeInstance && (
-        <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance}
-          cover={cover} onClose={() => setDialog(null)} />
-      )}
-      {(dialog === "mods" || dialog === "downloads") && activeInstance && (
-        <InstanceModsDialog downloads={dialog === "downloads"} instance={activeInstance} open onClose={() => setDialog(null)} />
-      )}
+      <Suspense fallback={<div role="status" className="loading-state">正在加载实例工具…</div>}>
+        {dialog === "manage" && activeInstance && (
+          <InstanceSettingsDialog key={activeInstance.id} controller={controller} instance={activeInstance}
+            cover={cover} onClose={() => setDialog(null)} />
+        )}
+        {(dialog === "mods" || dialog === "downloads") && activeInstance && (
+          <InstanceModsDialog downloads={dialog === "downloads"} instance={activeInstance} open onClose={() => setDialog(null)} />
+        )}
+      </Suspense>
       <Modal open={dialog === "switch"} onClose={() => setDialog(null)} title="切换实例" size="small"
         footer={<>
           {activeInstance && <button type="button" className="text-button" onClick={() => setDialog("cover")}>编辑当前首页</button>}

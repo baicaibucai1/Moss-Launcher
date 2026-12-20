@@ -1,6 +1,6 @@
 export const DEFAULT_SERVER_ADDRESS = "play.example.com:25565";
 
-export const BOOT_MIN_DURATION_MS = 1_100;
+export const BOOT_MIN_DURATION_MS = 300;
 export const SERVER_REFRESH_INTERVAL_MS = 60_000;
 export const SERVER_SYNC_REFRESH_INTERVAL_MS = 5 * 60_000;
 export const SERVER_ADDRESS_DEBOUNCE_MS = 650;

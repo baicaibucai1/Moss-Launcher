@@ -1,4 +1,3 @@
-import { CrashDialog } from "./components/CrashDialog";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
 import { useAccounts } from "./hooks/useAccounts";
@@ -8,14 +7,15 @@ import { BootScreen } from "./components/BootScreen";
 import { DeviceCodeDialog } from "./components/DeviceCodeDialog";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { OverviewPage } from "./pages/OverviewPage";
-import { InstancesPage } from "./pages/InstancesPage";
-import { ActivityPage } from "./pages/ActivityPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { AccountPage } from "./pages/AccountPage";
 import { Spinner } from "./components/Icons";
 import type { PageId } from "./types";
 import { BOOT_MIN_DURATION_MS } from "./launcher-config";
 
+const CrashDialog = lazy(() => import("./components/CrashDialog").then(m => ({ default: m.CrashDialog })));
+const InstancesPage = lazy(() => import("./pages/InstancesPage").then(m => ({ default: m.InstancesPage })));
+const ActivityPage = lazy(() => import("./pages/ActivityPage").then(m => ({ default: m.ActivityPage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then(m => ({ default: m.SettingsPage })));
+const AccountPage = lazy(() => import("./pages/AccountPage").then(m => ({ default: m.AccountPage })));
 const FriendsPage = lazy(() => import("./pages/FriendsPage").then(m => ({ default: m.FriendsPage })));
 
 export default function App() {
@@ -25,7 +25,7 @@ export default function App() {
   const [bootReady, setBootReady] = useState(false);
   const [bootMounted, setBootMounted] = useState(true);
   const bootStartedAt = useRef(performance.now());
-  const loadingMessages = useRef(loadLoadingMessages());
+  const [loadingMessages] = useState(loadLoadingMessages);
   const mainRef = useRef<HTMLElement>(null);
 
   const {
@@ -110,19 +110,17 @@ export default function App() {
             {page === "overview" ? (
               <OverviewPage book={accountBook} controller={controller} onNavigate={handleNavigate} />
             ) : null}
-            {page === "account" ? (
-              <AccountPage controller={controller} book={accountBook} />
-            ) : null}
-            {page === "friends" && (
-              <Suspense fallback={<div className="loading-state" role="status"><Spinner /> 正在加载好友联机…</div>}>
-                <FriendsPage controller={controller} onNavigate={handleNavigate} />
-              </Suspense>
-            )}
-            {page === "instances" ? (
-              <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
-            ) : null}
-            {page === "activity" ? <ActivityPage controller={controller} /> : null}
-            {page === "settings" ? <SettingsPage controller={controller} /> : null}
+            <Suspense fallback={<div className="loading-state" role="status"><Spinner /> 正在加载页面…</div>}>
+              {page === "account" ? (
+                <AccountPage controller={controller} book={accountBook} />
+              ) : null}
+              {page === "friends" && <FriendsPage controller={controller} onNavigate={handleNavigate} />}
+              {page === "instances" ? (
+                <InstancesPage accountId={accountBook.current?.id} controller={controller} onNavigate={handleNavigate} />
+              ) : null}
+              {page === "activity" ? <ActivityPage controller={controller} /> : null}
+              {page === "settings" ? <SettingsPage controller={controller} /> : null}
+            </Suspense>
           </div>
 
           {page !== "overview" && (
@@ -139,18 +137,22 @@ export default function App() {
         onClose={controller.dismissDevicePrompt}
       />
 
-      {controller.gameCrash && <CrashDialog
-        key={controller.gameCrash.startedAt}
-        name={controller.gameCrash.instanceName}
-        instance={controller.instanceList?.instances.find(i => i.id === controller.gameCrash?.instanceId)}
-        report={controller.gameCrash.crash}
-        code={controller.gameCrash.code}
-        onClose={controller.dismissCrash}
-      />}
+      {controller.gameCrash && (
+        <Suspense fallback={<div role="status">正在加载崩溃报告…</div>}>
+          <CrashDialog
+            key={controller.gameCrash.startedAt}
+            name={controller.gameCrash.instanceName}
+            instance={controller.instanceList?.instances.find(i => i.id === controller.gameCrash?.instanceId)}
+            report={controller.gameCrash.crash}
+            code={controller.gameCrash.code}
+            onClose={controller.dismissCrash}
+          />
+        </Suspense>
+      )}
 
       {bootMounted ? (
         <BootScreen
-          messages={loadingMessages.current}
+          messages={loadingMessages}
           settled={statusSettled}
           leaving={bootReady}
         />
