@@ -294,6 +294,28 @@ pub fn apply_server_sync_with_context<F>(
 where
     F: FnMut(ServerSyncProgress) + Send + 'static,
 {
+    apply_with_checkpoint(
+        server,
+        game_root,
+        manifest_override,
+        context,
+        || Ok(()),
+        progress,
+    )
+}
+
+/// Run the checkpoint after recovery and planning, before any mod is replaced.
+pub fn apply_with_checkpoint<F>(
+    server: &str,
+    game_root: &Path,
+    manifest_override: Option<&str>,
+    context: &TaskContext,
+    before_mod_change: impl FnOnce() -> Result<()>,
+    progress: F,
+) -> Result<ServerSyncApplied>
+where
+    F: FnMut(ServerSyncProgress) + Send + 'static,
+{
     let Some((manifest, manifest_url)) = resolve_manifest(server, manifest_override)? else {
         bail!("server does not advertise a Moss update manifest");
     };
@@ -362,6 +384,20 @@ where
         .try_fold(0_u64, |total, (file, _, _)| total.checked_add(file.size))
         .context("server sync byte count overflow")?;
     context.set_bytes(0, total_bytes);
+
+    if update_plan.entries.iter().any(|e| {
+        matches!(
+            e.change,
+            UpdateChange::Added | UpdateChange::Changed | UpdateChange::Deleted
+        ) && e
+            .relative_path
+            .split('/')
+            .next()
+            .is_some_and(|p| p.eq_ignore_ascii_case("mods"))
+    }) {
+        before_mod_change()?;
+        context.check_cancelled()?;
+    }
 
     let transaction = Arc::new(Mutex::new(Some(FileTransaction::new(
         &game_root,
@@ -1607,6 +1643,37 @@ mod tests {
         fs::write(&path, b"user").unwrap();
         assert_eq!(apply().unwrap().protected_files, 1);
         assert_eq!(fs::read(&path).unwrap(), b"user");
+        assert_no_transaction_workspaces(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_failure_blocks_sync_before_writing_mods() {
+        let root = temporary_root("sync-checkpoint");
+        fs::create_dir_all(&root).unwrap();
+        let server = TestServer::start_with(|address| {
+            HashMap::from([(
+                "/manifest.json".into(),
+                serde_json::to_vec(&sync_manifest(address, b"new jar")).unwrap(),
+            )])
+        });
+        let registry = TaskRegistry::new(8);
+        let task = registry.start("server-sync");
+        let result = super::apply_with_checkpoint(
+            &server.address,
+            &root,
+            Some(&server.manifest_url()),
+            &task.context(),
+            || anyhow::bail!("checkpoint failed"),
+            |_| {},
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("checkpoint failed")
+        );
+        assert!(!root.join("mods/example.jar").exists());
         assert_no_transaction_workspaces(&root);
         fs::remove_dir_all(root).unwrap();
     }

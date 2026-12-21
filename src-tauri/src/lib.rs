@@ -662,6 +662,7 @@ pub fn run() {
             commands::delete_instance,
             library::create_game_instance,
             backups::instance_library,
+            backups::incremental::preview_snapshot,
             backups::manage_instance_files,
             library::install_instance,
             library::list_minecraft_versions,

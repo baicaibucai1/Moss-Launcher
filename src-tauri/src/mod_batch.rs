@@ -206,7 +206,15 @@ fn install_batch_with_plan(
     })?;
     ModrinthClient::authorize_install(&plan, &authorization)
         .map_err(|error| error.with_plan(&plan))?;
-    if !plan.replacements.is_empty() {
+    if plan
+        .replacements
+        .iter()
+        .any(|r| r.installed_relative_path.starts_with("mods/"))
+        || plan
+            .download_items
+            .iter()
+            .any(|d| d.relative_path.starts_with("mods/"))
+    {
         context.set_phase("backup");
         crate::backups::before_mod_update(state, &instance, &cancel).map_err(|error| {
             ModrinthInstallError::other(

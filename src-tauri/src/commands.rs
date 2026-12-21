@@ -1012,7 +1012,7 @@ pub async fn apply_server_sync(
         emit_task_snapshot(&app, &snapshot);
         return Err(message);
     }
-    let game_root = instance.game_root;
+    let game_root = instance.game_root.clone();
     context.set_phase("checking");
     emit_task_stage(
         &app,
@@ -1027,11 +1027,20 @@ pub async fn apply_server_sync(
     let app_for_task = app.clone();
     let task_handle = task.handle();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let result = launcher_core::apply_server_sync_with_context(
+        let result = launcher_core::server_sync::apply_with_checkpoint(
             &address_for_task,
             &game_root,
             None,
             &context_for_task,
+            || {
+                context_for_task.set_phase("backup");
+                crate::backups::before_mod_update(
+                    &state,
+                    &instance,
+                    &context_for_task.cancel_token(),
+                )
+                .context("同步前保留模组回退点失败")
+            },
             move |progress| {
                 emit_task_stage(
                     &app_for_task,

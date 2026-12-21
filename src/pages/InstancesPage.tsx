@@ -504,6 +504,12 @@ export function InstancesPage({
       />
 
       {libraryTarget && <InstanceLibrary instance={libraryTarget} instances={instances}
+        onPreferences={async () => {
+          if (libraryTarget.id === activeInstance?.id) {
+            const result = await controller.refreshInstanceState(libraryTarget.id);
+            if (!result.ok) throw Error("偏好已恢复，刷新失败。请重新打开实例。");
+          }
+        }}
         onClose={() => setLibraryTarget(null)} />}
       <InstanceModsDialog
         instance={modsTarget}

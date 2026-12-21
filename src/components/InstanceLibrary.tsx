@@ -4,6 +4,7 @@ import { choosePackFile, inspectPack, type GameInstance, type PackInspection } f
 import { errorMessage, formatBytes, LOADER_LABELS } from "../lib/format";
 import { Modal, Notice } from "./Primitives";
 import { Spinner } from "./Icons";
+import { readPreferencesSnapshot, writePreferences, type InstancePreferences } from "../lib/instancePreferences";
 import "./instance-library.css";
 
 interface Backup {
@@ -12,8 +13,20 @@ interface Backup {
   kind: "world" | "snapshot" | "mods";
   reason: "manual" | "restore" | "auto" | "update";
   bytes: number;
+  reused?: number;
+  preferences?: InstancePreferences;
   created: number;
 }
+
+const partNames = { all: "全部快照文件", mods: "模组", config: "配置与脚本", graphics: "画质六项", resources: "资源包与光影", launch: "启动偏好" };
+type Part = keyof typeof partNames;
+interface Difference {
+  token: string | null;
+  groups: { part: Exclude<Part, "all" | "launch">; add: number; remove: number; change: number; examples: string[]; fields: string[] }[];
+  launch: string[];
+  ownership: boolean;
+}
+interface Preview { id: string; compare: string; data: Difference }
 
 interface Library {
   warnings: string[];
@@ -26,25 +39,28 @@ interface Library {
 
 type Operation =
   | { type: "backup"; world: string }
-  | { type: "snapshot" }
+  | { type: "snapshot"; preferences?: InstancePreferences }
   | { type: "automatic"; enabled: boolean }
   | { type: "copy"; target: string; mods: boolean; config: boolean }
-  | { type: "update"; path: string }
-  | { type: "restore" | "delete"; id: string };
+  | { type: "update"; path: string; preferences?: InstancePreferences }
+  | { type: "restore" | "delete"; id: string; selection?: { part: Part; token: string; preferences: InstancePreferences } };
 
 const labels = { manual: "手动", restore: "恢复前", auto: "自动", update: "更新前" };
 const tabs = ["世界存档", "快照与回退", "跨实例复制", "整合包更新"];
 
-export function InstanceLibrary({ instance, instances, onClose }: {
+export function InstanceLibrary({ instance, instances, onClose, onPreferences }: {
   instance: GameInstance;
   instances: GameInstance[];
   onClose: () => void;
+  onPreferences: () => Promise<void>;
 }) {
   const [tab, setTab] = useState(0);
   const [data, setData] = useState<Library>();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [preview, setPreview] = useState<Preview>();
+  const [part, setPart] = useState<Part>("all");
   const [confirmation, setConfirmation] = useState<{ type: "restore" | "delete"; id: string }>();
   const [target, setTarget] = useState("");
   const [mods, setMods] = useState(true);
@@ -70,8 +86,20 @@ export function InstanceLibrary({ instance, instances, onClose }: {
     setError("");
     setMessage("");
     setConfirmation(undefined);
+    setPreview(undefined);
     try {
+      if (operation.type === "snapshot" || operation.type === "update") {
+        operation.preferences = readPreferencesSnapshot(instanceId).preferences;
+      }
+      const launch = operation.type === "restore" && operation.selection?.part === "launch" ?
+        data?.backups.find(b => b.id === operation.id)?.preferences : undefined;
+      const initial = launch && readPreferencesSnapshot(instanceId).raw;
       const result = await invoke<string>("manage_instance_files", { instanceId, operation });
+      if (launch) {
+        if (readPreferencesSnapshot(instanceId).raw !== initial) throw Error("启动偏好已变化，已停止写入。请重新预览。");
+        writePreferences(instanceId, launch);
+        await onPreferences();
+      }
       setMessage(result);
       if (operation.type === "update") setPack(undefined);
       setData(await load());
@@ -79,6 +107,28 @@ export function InstanceLibrary({ instance, instances, onClose }: {
       setError(errorMessage(e));
       await load().then(setData).catch(() => undefined);
     } finally { setBusy(""); }
+  }
+
+  async function showPreview(backup: Backup, compare = "") {
+    setBusy("正在校验并比较文件");
+    setConfirmation(undefined);
+    setError("");
+    setMessage("");
+    try {
+      const data = await invoke<Difference>("preview_snapshot", {
+        instanceId, id: backup.id, compare: compare || null, preferences: readPreferencesSnapshot(instanceId).preferences,
+      });
+      setPreview({ id: backup.id, compare, data });
+      setPart(backup.kind === "mods" ? "mods" : "all");
+    } catch (e) { setPreview(undefined); setError(errorMessage(e)); }
+    finally { setBusy(""); }
+  }
+
+  function restorePart(b: Backup, token: string) {
+    try {
+      void run({ type: "restore", id: b.id, selection: { part, token, preferences: readPreferencesSnapshot(instanceId).preferences } },
+        "正在保留当前内容并恢复" + partNames[part]);
+    } catch (e) { setError(errorMessage(e)); }
   }
 
   async function choose() {
@@ -104,7 +154,7 @@ export function InstanceLibrary({ instance, instances, onClose }: {
       <div className="library-tabs" role="group" aria-label="维护项目">
         {tabs.map((name, index) => <button key={name} type="button" aria-pressed={tab === index}
           disabled={!!busy} onClick={() => {
-            setTab(index); setMessage(""); setError(""); setConfirmation(undefined);
+            setTab(index); setMessage(""); setError(""); setConfirmation(undefined); setPreview(undefined);
           }}>{name}</button>)}
       </div>
       {data && <fieldset className="library-body" disabled={!!busy}>
@@ -126,18 +176,50 @@ export function InstanceLibrary({ instance, instances, onClose }: {
           <div className="library-row"><strong>实例快照</strong>
             <button className="button button-primary button-compact"
               onClick={() => void run({ type: "snapshot" }, "正在创建实例快照")}>创建快照</button></div>
-          <p>保存模组、配置、脚本、资源包、光影和游戏选项。世界存档单独备份。替换模组和更新整合包前会分别保留最近 5 份回退点。</p>
+          <p>相同文件可复用近期快照的内容。模组变更和整合包更新前各保留最近 5 份回退点。世界存档独立备份。</p>
         </>}
         {tab < 2 && <>
-          <strong>备份记录 · {backups.length} 份 · {formatBytes(backups.reduce((n,b) => n + b.bytes, 0))}</strong>
+          <strong>备份记录 · {backups.length} 份 · 逻辑大小 {formatBytes(backups.reduce((n,b) => n + b.bytes, 0))}</strong>
           {!!data.invalid && <Notice tone="warning">有 {data.invalid} 条备份记录损坏，已跳过。</Notice>}
           {backups.map(b => <div key={b.id} className="library-record">
             <div className="library-row">
               <div><strong>{b.world ?? (b.kind === "mods" ? "仅模组" : "实例快照")} · {labels[b.reason]}</strong>
-                <p>{new Date(b.created).toLocaleString("zh-CN")} · {formatBytes(b.bytes)}</p></div>
-              <button className="text-button" onClick={() => setConfirmation({ type: "restore", id: b.id })}>恢复</button>
-              <button className="text-button text-button-danger" onClick={() => setConfirmation({ type: "delete", id: b.id })}>删除</button>
+                <p>{new Date(b.created).toLocaleString("zh-CN")} · {formatBytes(b.bytes)}
+                  {!!b.reused && " · 创建时复用 " + formatBytes(b.reused)}</p></div>
+              {b.kind === "world" ? <button className="text-button" onClick={() => setConfirmation({ type: "restore", id: b.id })}>恢复</button>
+                : <button className="text-button" aria-expanded={preview?.id === b.id} onClick={() =>
+                  preview?.id === b.id ? setPreview(undefined) : void showPreview(b)}>{preview?.id === b.id ? "收起" : "比较与恢复"}</button>}
+              <button className="text-button text-button-danger" onClick={() => { setPreview(undefined); setConfirmation({ type: "delete", id: b.id }); }}>删除</button>
             </div>
+            {preview?.id === b.id && <div className="snapshot-diff">
+              <label>对比基准<select aria-label="对比基准" value={preview.compare} onChange={e => void showPreview(b, e.target.value)}>
+                <option value="">当前实例</option>
+                {backups.filter(other => other.id !== b.id && other.kind === b.kind).map(other =>
+                  <option key={other.id} value={other.id}>{new Date(other.created).toLocaleString("zh-CN")} · {labels[other.reason]} · {other.id.slice(0,6)}</option>)}
+              </select></label>
+              <p>以下变化从对比基准指向所选快照。展开分类可检查文件路径，每类最多显示 60 条。</p>
+              {preview.data.groups.map(g => <details key={g.part}>
+                <summary>{g.part === "graphics" ? "游戏选项" : partNames[g.part]} · 补回 {g.add} · 替换 {g.change} · 移除 {g.remove}</summary>
+                <div>{[...g.examples, ...g.fields].map(text => <p key={text}>{text}</p>)}
+                  {!g.examples.length && <p>文件内容一致</p>}</div>
+              </details>)}
+              {preview.data.ownership && <p>文件管理记录有变化。恢复文件时会同步所选范围的归属记录。</p>}
+              {!!preview.data.launch.length && <details><summary>启动偏好 · {preview.data.launch.length} 项变化</summary>
+                {preview.data.launch.map(v => <p key={v}>{v}</p>)}</details>}
+              {preview.data.token ? <>
+                <label>恢复范围<select aria-label="恢复范围" value={part} onChange={e => setPart(e.target.value as Part)}>
+                  {b.kind === "snapshot" && <option value="all">全部快照文件</option>}
+                  {preview.data.groups.map(g => <option key={g.part} value={g.part}>{partNames[g.part]}</option>)}
+                  {b.preferences && <option value="launch">启动偏好</option>}
+                </select></label>
+                <p>{part === "graphics" ? "只恢复视距、模拟距离、帧率、图像品质、粒子与阴影。保留键位和音量。" :
+                  part === "launch" ? "只恢复实例的内存、窗口、语言、音量和鼠标偏好。未覆盖的设置随全局默认值。" :
+                  "将替换所选范围并移除新增文件。" + (part === "all" ? "包括整个 options.txt。启动偏好需单独恢复。" : "")}
+                  恢复前保留回退点，世界存档不受影响。</p>
+                <button className="button button-primary button-compact" onClick={() => restorePart(b, preview.data.token!)}>
+                  确认恢复{partNames[part]}</button>
+              </> : <p>正在比较两份快照。切回「当前实例」后才能恢复。</p>}
+            </div>}
             {confirmation?.id === b.id && <div className="library-row library-confirm">
               <span>{confirmation.type === "delete" ? "永久删除这份备份？" :
                 "将替换" + (b.world ? "这个世界的当前进度" : b.kind === "mods" ? "全部模组" : "快照范围内的全部文件") + "，新增文件也会移除。继续？"}</span>

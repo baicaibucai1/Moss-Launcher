@@ -44,6 +44,11 @@
 .library-result { overflow-wrap: anywhere; max-height: 18vh; overflow: auto; width: 100%; }
 .library-result > * { flex-shrink: 0; max-width: 100%; }
 .library-body select { width: 100%; }
+.snapshot-diff { display: grid; gap: 10px; margin-top: 12px; padding: 14px; border-radius: 10px; background: var(--surface-soft); }
+.snapshot-diff label { display: grid; grid-template-columns: 80px minmax(0, 1fr); align-items: center; font-size: 14px; }
+.snapshot-diff summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.snapshot-diff details > div { padding: 8px; max-height: 160px; overflow: auto; }
+.snapshot-diff button { justify-self: end; }
 @media (min-width: 1091px) {
   .instance-row-tools { max-width: 53%; justify-content: flex-end; }
 }

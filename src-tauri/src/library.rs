@@ -493,6 +493,8 @@ pub async fn set_instance_mod_enabled(
         let instance = state
             .instance_by_id(&instance_id)
             .map_err(|error| format!("读取实例失败: {error:#}"))?;
+        crate::backups::before_mod_update(&state, &instance, &launcher_core::CancelToken::new())
+            .map_err(|e| format!("保留模组回退点失败，已停止操作。{e:#}"))?;
         set_mod_enabled(&instance.game_root, &relative_path, enabled)
             .map_err(|error| format!("更新模组启用状态失败: {error:#}"))
     })
@@ -515,6 +517,8 @@ pub async fn delete_instance_mod(
         let instance = state
             .instance_by_id(&instance_id)
             .map_err(|error| format!("读取实例失败: {error:#}"))?;
+        crate::backups::before_mod_update(&state, &instance, &launcher_core::CancelToken::new())
+            .map_err(|e| format!("保留模组回退点失败，已停止操作。{e:#}"))?;
         delete_mod_with_options(
             &instance.game_root,
             &relative_path,
@@ -543,6 +547,8 @@ pub async fn add_instance_mod(
         let cache_dir =
             mod_cache_dir(&state).map_err(|error| format!("读取模组缓存目录失败: {error:#}"))?;
         let mut cache = ModCache::new(cache_dir);
+        crate::backups::before_mod_update(&state, &instance, &launcher_core::CancelToken::new())
+            .map_err(|e| format!("保留模组回退点失败，已停止操作。{e:#}"))?;
         let report = import_local_mod_files(
             &instance.game_root,
             &mut cache,
@@ -626,6 +632,12 @@ pub async fn import_local_mods(
                     replace_existing: replace_existing.unwrap_or(false),
                     replace_paths: replace_paths.unwrap_or_default(),
                 };
+                context_for_task.set_phase("backup");
+                crate::backups::before_mod_update(
+                    &state_for_task,
+                    &instance,
+                    &context_for_task.cancel_token(),
+                )?;
                 context_for_task.set_phase("importing");
                 emit_task_stage(
                     &app_for_task,
@@ -1279,7 +1291,15 @@ pub async fn install_modrinth(
                     },
                 )?;
                 ModrinthClient::authorize_install(&plan, &authorization)?;
-                if !plan.replacements.is_empty() {
+                if plan
+                    .replacements
+                    .iter()
+                    .any(|r| r.installed_relative_path.starts_with("mods/"))
+                    || plan
+                        .download_items
+                        .iter()
+                        .any(|d| d.relative_path.starts_with("mods/"))
+                {
                     context_for_task.set_phase("backup");
                     crate::backups::before_mod_update(&state_for_task, &instance, &cancel)
                         .map_err(|error| {

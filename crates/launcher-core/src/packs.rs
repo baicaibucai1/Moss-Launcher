@@ -4730,6 +4730,34 @@ mod tests {
         assert!(root.join("mods/old.jar").is_file());
         options.update_owner =
             Some(stable_pack_owner_id(&inspect_pack(&a).unwrap(), &a, None).unwrap());
+        let ledger = root.join(".mossbridge/managed-files.json");
+        let original = fs::read(&ledger).unwrap();
+        let old = fs::read(root.join("mods/old.jar")).unwrap();
+        let world = root.join("saves/keep");
+        fs::create_dir_all(&world).unwrap();
+        fs::write(world.join("level.dat"), b"world").unwrap();
+        let error = install_pack_with_options_controlled_with_commit(
+            &b,
+            &root,
+            &options,
+            &cancel,
+            |_| {
+                assert!(!root.join("mods/old.jar").exists());
+                assert!(root.join("mods/new.jar").exists());
+                anyhow::bail!("simulated upgrade commit failure")
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("simulated upgrade commit failure")
+        );
+        assert_eq!(fs::read(&ledger).unwrap(), original);
+        assert_eq!(fs::read(root.join("mods/old.jar")).unwrap(), old);
+        assert!(!root.join("mods/new.jar").exists());
+        assert_eq!(fs::read(world.join("level.dat")).unwrap(), b"world");
         let report =
             install_pack_with_options_controlled(&b, &root, &options, &cancel, |_| {}).unwrap();
         assert_eq!(report.deleted_files, 1);

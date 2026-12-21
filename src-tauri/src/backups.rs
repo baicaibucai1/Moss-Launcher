@@ -1,3 +1,4 @@
+pub(crate) mod incremental;
 use crate::{
     AppState,
     commands::{emit_task_snapshot, pack_install_blocker},
@@ -5,6 +6,7 @@ use crate::{
     tasks::AppTask,
 };
 use anyhow::{Context, Result, ensure};
+use incremental::{Index, Preferences};
 use launcher_core::{
     CancelToken, IsolationMode,
     ownership::ManagedFileStore,
@@ -59,6 +61,12 @@ struct Backup {
     files: u64,
     environment: serde_json::Value,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<String>,
+    #[serde(default)]
+    reused: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferences: Option<Preferences>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +180,9 @@ fn roots(kind: &Kind, world: Option<&str>) -> Result<Vec<String>> {
 // Traversal always starts at hard-coded roots, never paths provided by a manifest.
 #[derive(Default)]
 struct Tree {
+    index: Option<Index>,
+    pool: Option<incremental::Pool>,
+    reused: u64,
     last_digest: [u8; 32],
     hash: Sha256,
     files: u64,
@@ -195,12 +206,23 @@ impl Tree {
         self.hash.update(relative.as_bytes());
         self.hash.update([meta.is_dir() as u8]);
         if meta.is_dir() {
+            if let Some(index) = &mut self.index {
+                index.insert(relative.to_owned(), String::new());
+            }
             if let Some(dest) = to {
                 safe_directory(dest, relative)?;
             }
             for child in names(&path)? {
                 self.visit(from, to, &format!("{relative}/{child}"), cancel)?;
             }
+        } else if let (Some(pool), Some(dest)) = (&mut self.pool, to)
+            && let Some(digest) = pool.link(from, dest, relative, meta.len(), cancel)?
+        {
+            self.last_digest = digest;
+            self.hash.update(digest);
+            self.bytes += meta.len();
+            self.reused += meta.len();
+            self.files += 1;
         } else {
             let mut source =
                 fs::File::open(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
@@ -229,9 +251,17 @@ impl Tree {
                 "备份期间文件发生变化：{relative}"
             );
             self.last_digest = hash.finalize().into();
+            if let (Some(pool), Some(dest)) = (&mut self.pool, to) {
+                pool.remember(self.last_digest, size, dest.join(relative));
+            }
             self.hash.update(self.last_digest);
             self.bytes += size;
             self.files += 1;
+        }
+        if meta.is_file()
+            && let Some(index) = &mut self.index
+        {
+            index.insert(relative.to_owned(), hex::encode(self.last_digest));
         }
         Ok(())
     }
@@ -322,10 +352,25 @@ fn capture(
     reason: &str,
     cancel: &CancelToken,
 ) -> Result<()> {
+    capture_with(dir, i, kind, world, reason, cancel, None)
+}
+fn capture_with(
+    dir: &Path,
+    i: &ActiveInstance,
+    kind: Kind,
+    world: Option<&str>,
+    reason: &str,
+    cancel: &CancelToken,
+    preferences: Option<Preferences>,
+) -> Result<()> {
     let scope = roots(&kind, world)?;
     let tmp = tempfile::tempdir_in(dir)?;
     let dest = tmp.path();
     let mut tree = Tree::default();
+    if kind != Kind::World {
+        tree.index = Some(Index::new());
+        tree.pool = Some(incremental::Pool::load(dir, i, cancel)?);
+    }
     for root in &scope {
         tree.visit(&i.game_root, Some(dest), root, cancel)?;
     }
@@ -340,7 +385,15 @@ fn capture(
             "找不到存档数据"
         );
     }
+    let index = tree
+        .index
+        .take()
+        .map(|entries| incremental::save_index(dest, &entries))
+        .transpose()?;
     let backup = Backup {
+        index,
+        reused: tree.reused,
+        preferences,
         id: String::new(),
         instance: i.id.clone(),
         kind,
@@ -352,11 +405,32 @@ fn capture(
         environment: environment(i),
         digest: tree.digest(),
     };
+    // A retry that has changed nothing must not evict a distinct rollback point.
+    if reason == "update"
+        && let Some(last) = list(dir, i)?
+            .0
+            .into_iter()
+            .find(|v| v.kind == backup.kind && v.reason == reason)
+        && last.environment == backup.environment
+        && last.digest == backup.digest
+        && last.preferences == backup.preferences
+        && incremental::verified(dir, &last, cancel).is_ok()
+    {
+        return cancel.check();
+    }
+    cancel.check()?;
     let data = serde_json::to_vec(&backup)?;
+    ensure!(data.len() < 65536, "备份记录过大，未继续修改实例");
     let id = hex::encode(Sha256::digest(&data));
     atomic_write_file(&dest.join("backup.json"), &data)?;
     cancel.check()?;
-    fs::rename(dest, dir.join(&id))?;
+    if !dir.join(&id).exists() {
+        fs::rename(dest, dir.join(&id))?;
+    } else {
+        // Identical captures within the same millisecond can share one record.
+        let existing = read_backup(dir, &id, i)?;
+        incremental::verified(dir, &existing, cancel)?;
+    }
     if matches!(reason, "auto" | "update") {
         let (all, _) = list(dir, i)?;
         for old in all
@@ -372,25 +446,37 @@ fn capture(
     Ok(())
 }
 
+#[cfg(test)]
 fn restore(dir: &Path, i: &ActiveInstance, id: &str, cancel: &CancelToken) -> Result<()> {
+    restore_selected(dir, i, id, cancel, None)
+}
+fn restore_selected(
+    dir: &Path,
+    i: &ActiveInstance,
+    id: &str,
+    cancel: &CancelToken,
+    request: Option<&incremental::Selection>,
+) -> Result<()> {
     let b = read_backup(dir, id, i)?;
     ensure!(
         b.environment == environment(i),
         "游戏版本、加载器或隔离方式已变化，不能恢复此备份"
     );
-    let scope = roots(&b.kind, b.world.as_deref())?;
+    let all = roots(&b.kind, b.world.as_deref())?;
+    let scope = incremental::selected(&b, request)?;
     let src = dir.join(id);
-    let mut tree = Tree::default();
-    for root in &scope {
-        tree.visit(&src, None, root, cancel)?;
-    }
+    let source = incremental::verified(dir, &b, cancel)?;
     let mut store = None;
     if b.kind != Kind::World {
-        tree.visit(&src, None, "ownership.json", cancel)?;
-        let old: ManagedFileStore = serde_json::from_slice(&fs::read(src.join("ownership.json"))?)?;
+        let bytes = fs::read(src.join("ownership.json"))?;
+        ensure!(
+            source.get("ownership.json") == Some(&hex::encode(Sha256::digest(&bytes))),
+            "备份管理记录发生变化"
+        );
+        let old: ManagedFileStore = serde_json::from_slice(&bytes)?;
         old.validate()?;
         ensure!(
-            old.files.iter().all(|r| scoped(&r.relative_path, &scope)),
+            old.files.iter().all(|r| scoped(&r.relative_path, &all)),
             "备份范围不一致"
         );
         store = Some(old);
@@ -400,15 +486,36 @@ fn restore(dir: &Path, i: &ActiveInstance, id: &str, cancel: &CancelToken) -> Re
             "缺少存档目录"
         );
     }
-    ensure!(tree.digest() == b.digest, "备份已损坏，未改动当前实例");
     let mut tx = FileTransaction::new(&i.game_root, "restore")?;
-    if b.kind != Kind::World || metadata(&inspect(&i.game_root, &scope[0])?)?.is_some() {
-        capture(dir, i, b.kind, b.world.as_deref(), "restore", cancel)?;
+    if let Some(request) = request {
+        incremental::check_current(i, &b, request, cancel)?;
     }
-    let mut copied = Tree::default();
+    if b.kind != Kind::World || metadata(&inspect(&i.game_root, &scope[0])?)?.is_some() {
+        capture_with(
+            dir,
+            i,
+            b.kind.clone(),
+            b.world.as_deref(),
+            "restore",
+            cancel,
+            request.and_then(|r| r.preferences.clone()),
+        )?;
+    }
+    if request.is_some_and(|r| r.part == incremental::Part::Launch) {
+        return tx.commit();
+    }
+    let mut copied = Tree {
+        index: (b.kind != Kind::World).then(Index::new),
+        ..Default::default()
+    };
     for root in &scope {
         cancel.check()?;
         let target = inspect(&i.game_root, root)?;
+        if request.is_some_and(|r| r.part == incremental::Part::Graphics) {
+            incremental::graphics(&i.game_root, &src, &source, &mut tx)?;
+            cancel.check()?;
+            return tx.commit();
+        }
         tx.prepare_path(&target)?;
         copied.visit(&src, Some(&i.game_root), root, cancel)?;
     }
@@ -416,11 +523,24 @@ fn restore(dir: &Path, i: &ActiveInstance, id: &str, cancel: &CancelToken) -> Re
         copied.visit(&src, None, "ownership.json", cancel)?;
         let mut current = ManagedFileStore::snapshot(&i.game_root)?;
         current.files.retain(|r| !scoped(&r.relative_path, &scope));
-        current.files.extend(old.files);
+        current.files.extend(
+            old.files
+                .into_iter()
+                .filter(|r| scoped(&r.relative_path, &scope)),
+        );
         current.validate()?;
         current.persist_in_transaction(&i.game_root, &mut tx)?;
     }
-    ensure!(copied.digest() == b.digest, "恢复期间备份发生变化，已撤销");
+    let mut expected = source;
+    expected.retain(|p, _| p == "ownership.json" || scoped(p, &scope));
+    if b.kind == Kind::World {
+        ensure!(copied.digest() == b.digest, "恢复期间存档发生变化，已撤销");
+    } else {
+        ensure!(
+            copied.index.as_ref() == Some(&expected),
+            "恢复期间备份发生变化，已撤销"
+        );
+    }
     cancel.check()?;
     tx.commit()
 }
@@ -628,12 +748,15 @@ pub enum Operation {
     Backup {
         world: String,
     },
-    Snapshot,
+    Snapshot {
+        preferences: Option<Preferences>,
+    },
     Automatic {
         enabled: bool,
     },
     Restore {
         id: String,
+        selection: Option<incremental::Selection>,
     },
     Delete {
         id: String,
@@ -645,6 +768,7 @@ pub enum Operation {
     },
     Update {
         path: PathBuf,
+        preferences: Option<Preferences>,
     },
 }
 
@@ -675,8 +799,16 @@ fn execute(
             capture(&dir, i, Kind::World, Some(&world), "manual", &cancel)?;
             Ok("已备份世界存档".into())
         }
-        Operation::Snapshot => {
-            capture(&dir, i, Kind::Snapshot, None, "manual", &cancel)?;
+        Operation::Snapshot { preferences } => {
+            capture_with(
+                &dir,
+                i,
+                Kind::Snapshot,
+                None,
+                "manual",
+                &cancel,
+                preferences,
+            )?;
             Ok("已创建实例快照".into())
         }
         Operation::Delete { id } => {
@@ -684,9 +816,13 @@ fn execute(
             fs::remove_dir_all(dir.join(id))?;
             Ok("已删除所选备份".into())
         }
-        Operation::Restore { id } => {
+        Operation::Restore { id, selection } => {
             context.set_phase("restoring");
-            restore(&dir, i, &id, &cancel)?;
+            ensure!(
+                selection.is_some() || read_backup(&dir, &id, i)?.kind == Kind::World,
+                "恢复快照前请预览差异"
+            );
+            restore_selected(&dir, i, &id, &cancel, selection.as_ref())?;
             Ok("恢复完成".into())
         }
         Operation::Copy {
@@ -695,9 +831,13 @@ fn execute(
             config,
         } => {
             context.set_phase("copying");
-            copy_between(i, &state.instance_by_id(&target)?, mods, config, &cancel)
+            let target = state.instance_by_id(&target)?;
+            if mods {
+                before_mod_update(state, &target, &cancel)?;
+            }
+            copy_between(i, &target, mods, config, &cancel)
         }
-        Operation::Update { path } => {
+        Operation::Update { path, preferences } => {
             ensure!(
                 i.isolation != IsolationMode::Shared && i.game_root != state.install_root,
                 "共享目录不支持增量更新"
@@ -725,7 +865,15 @@ fn execute(
                         .context("请先配置 CurseForge API key")?,
                 );
             }
-            capture(&dir, i, Kind::Snapshot, None, "update", &cancel)?;
+            capture_with(
+                &dir,
+                i,
+                Kind::Snapshot,
+                None,
+                "update",
+                &cancel,
+                preferences,
+            )?;
             context.set_phase("pack-upgrade");
             let r = launcher_core::packs::install_pack_with_options_controlled(
                 &path,
@@ -735,7 +883,8 @@ fn execute(
                 |p| {
                     context.set_steps(p.current as u64, p.total as u64);
                 },
-            )?;
+            )
+            .context("整合包更新未完成。已保留更新前快照，可在「快照与回退」检查差异并恢复")?;
             Ok(format!(
                 "增量更新完成，安装 {}，覆盖文件 {}，跳过 {}，移除 {}，保护 {}，冲突 {}",
                 r.installed_files,
@@ -801,6 +950,152 @@ mod tests {
             isolation: IsolationMode::Modded,
             managed_files_version: 0,
         }
+    }
+    #[test]
+    fn incremental_storage_reuses_content_across_names_and_survives_rotation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let i = fixture(temp.path(), "one");
+        let dir = storage(&i.game_root, &i)?;
+        let cancel = CancelToken::new();
+        let path = safe_directory(&i.game_root, "mods")?.join("a.jar");
+        fs::write(&path, b"old bytes")?;
+        capture(&dir, &i, Kind::Mods, None, "update", &cancel)?;
+        let first = list(&dir, &i)?.0.remove(0);
+        capture(&dir, &i, Kind::Mods, None, "update", &cancel)?;
+        assert_eq!(list(&dir, &i)?.0.len(), 1);
+        let other = path.with_file_name("b.jar");
+        fs::rename(&path, &other)?;
+        capture(&dir, &i, Kind::Snapshot, None, "manual", &cancel)?;
+        let next = list(&dir, &i)?
+            .0
+            .into_iter()
+            .find(|b| b.kind == Kind::Snapshot)
+            .unwrap();
+        if fs::hard_link(&other, temp.path().join("probe")).is_ok() {
+            assert_eq!(next.reused, 9);
+        }
+        fs::remove_dir_all(dir.join(first.id))?;
+        fs::write(&other, b"new bytes")?;
+        assert_eq!(
+            fs::read(dir.join(&next.id).join("mods/b.jar"))?,
+            b"old bytes"
+        );
+        restore(&dir, &i, &next.id, &cancel)?;
+        fs::write(&other, b"changed")?;
+        assert_eq!(
+            fs::read(dir.join(&next.id).join("mods/b.jar"))?,
+            b"old bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn old_snapshot_without_index_and_damaged_reuse_candidate_are_safe() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let i = fixture(tmp.path(), "legacy");
+        let dir = storage(&i.game_root, &i)?;
+        let cancel = CancelToken::new();
+        let jar = safe_directory(&i.game_root, "mods")?.join("original.jar");
+        fs::write(&jar, b"correct")?;
+        capture(&dir, &i, Kind::Snapshot, None, "manual", &cancel)?;
+        let record = list(&dir, &i)?.0.remove(0);
+        fs::write(dir.join(&record.id).join("mods/original.jar"), b"damaged")?;
+        capture(&dir, &i, Kind::Mods, None, "update", &cancel)?;
+        let mut next = list(&dir, &i)?
+            .0
+            .into_iter()
+            .find(|v| v.kind == Kind::Mods)
+            .unwrap();
+        let folder = dir.join(&next.id);
+        assert_eq!(next.reused, 0);
+        assert_eq!(fs::read(folder.join("mods/original.jar"))?, b"correct");
+        fs::remove_file(folder.join("tree.json"))?;
+        next.id.clear();
+        let mut old = serde_json::to_value(&next)?;
+        for key in ["reused", "index", "preferences"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let data = serde_json::to_vec(&old)?;
+        let legacy_id = hex::encode(Sha256::digest(&data));
+        fs::write(folder.join("backup.json"), data)?;
+        fs::rename(folder, dir.join(&legacy_id))?;
+        fs::write(&jar, b"user changed")?;
+        let compared = incremental::preview(&dir, &i, &legacy_id, None, None, &cancel)?;
+        assert_eq!(compared["groups"][0]["change"], 1);
+        restore(&dir, &i, &legacy_id, &cancel)?;
+        assert_eq!(fs::read(&jar)?, b"correct");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_binds_current_state_and_partial_restore_preserves_other_groups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let i = fixture(temp.path(), "one");
+        let dir = storage(&i.game_root, &i)?;
+        let cancel = CancelToken::new();
+        let path = safe_directory(&i.game_root, "mods")?.join("a.jar");
+        let config = safe_directory(&i.game_root, "config")?.join("test.toml");
+        let options = i.game_root.join("options.txt");
+        fs::write(&path, b"a")?;
+        fs::write(&config, b"config")?;
+        fs::write(&options, "renderDistance:8\nkey_jump:A\n")?;
+        let prefs = serde_json::from_str(r#"{"memoryMode":"manual","memoryMb":4096}"#)?;
+        capture_with(
+            &dir,
+            &i,
+            Kind::Snapshot,
+            None,
+            "manual",
+            &cancel,
+            Some(prefs),
+        )?;
+        let b = list(&dir, &i)?.0.remove(0);
+        fs::write(&path, b"b")?;
+        fs::write(&config, b"config-new")?;
+        fs::write(&options, "renderDistance:16\nkey_jump:B\n")?;
+        let now: Preferences = serde_json::from_str("{}")?;
+        let inspect = || incremental::preview(&dir, &i, &b.id, None, Some(&now), &cancel);
+        let plan = |part: &str| -> Result<incremental::Selection> {
+            Ok(serde_json::from_value(
+                serde_json::json!({"part":part,"token":inspect()?["token"],"preferences":now}),
+            )?)
+        };
+        let apply =
+            |p: &incremental::Selection| restore_selected(&dir, &i, &b.id, &cancel, Some(p));
+        assert_eq!(inspect()?["groups"][0]["change"], 1);
+        assert_eq!(inspect()?["launch"].as_array().unwrap().len(), 2);
+        let stale = plan("mods")?;
+        fs::write(&path, b"c")?;
+        assert!(apply(&stale).is_err());
+        assert_eq!(fs::read(&path)?, b"c");
+        apply(&plan("graphics")?)?;
+        assert_eq!(
+            fs::read_to_string(&options)?,
+            "renderDistance:8\nkey_jump:B\n"
+        );
+        assert_eq!(fs::read(&path)?, b"c");
+        apply(&plan("mods")?)?;
+        assert_eq!(fs::read(&path)?, b"a");
+        assert_eq!(fs::read(&config)?, b"config-new");
+        let undo = list(&dir, &i)?
+            .0
+            .into_iter()
+            .find(|v| v.reason == "restore")
+            .unwrap();
+        let diff = incremental::preview(&dir, &i, &b.id, Some(&undo.id), None, &cancel)?;
+        assert!(diff["token"].is_null());
+        assert_eq!(diff["groups"][0]["change"], 1);
+        apply(&plan("config")?)?;
+        assert_eq!(fs::read(&config)?, b"config");
+        apply(&plan("launch")?)?;
+        assert_eq!(
+            fs::read_to_string(&options)?,
+            "renderDistance:8\nkey_jump:B\n"
+        );
+        fs::write(dir.join(&b.id).join("tree.json"), "{}")?;
+        assert!(inspect().is_err());
+        assert_eq!(fs::read(&path)?, b"a");
+        Ok(())
     }
     #[test]
     fn snapshot_restores_exact_tree_and_keeps_world_progress() {

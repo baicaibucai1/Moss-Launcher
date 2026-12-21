@@ -282,6 +282,9 @@ fn install(
         );
         files.push(path.to_string_lossy().into_owned());
     }
+    if !files.is_empty() {
+        crate::backups::before_mod_update(state, &instance, &cancel)?;
+    }
     import_verified(&instance, &mut cache, &missing, &files, &cancel, || {
         environment(&state.friends, id)?;
         target(state, instance_id)?;
