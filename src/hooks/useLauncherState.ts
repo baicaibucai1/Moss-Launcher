@@ -379,6 +379,7 @@ export function useLauncherState(): LauncherController {
   const [activeTask, setActiveTask] = useState<TaskSnapshot | null>(null);
   const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
   const [phase, setPhase] = useState<GamePhase>("idle");
+  const lightweight = phase === "running" && settings.lightweight;
   const [gameCrash, setGameCrash] = useState<ExitedPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pid, setPid] = useState<number | null>(null);
@@ -793,6 +794,7 @@ export function useLauncherState(): LauncherController {
   useEffect(() => {
     let cancelled = false;
 
+    if (lightweight) return;
     const stop = visiblePoll(async () => {
       try {
         const next = await getSystemMemory();
@@ -805,7 +807,7 @@ export function useLauncherState(): LauncherController {
       }
     }, 5_000, { refreshOnShow: true });
     return () => { cancelled = true; stop(); };
-  }, []);
+  }, [lightweight]);
 
   useEffect(() => {
     let cancelled = false;
@@ -966,12 +968,13 @@ export function useLauncherState(): LauncherController {
   );
 
   useEffect(() => {
+    if (lightweight) return;
     if (!tauriRuntime || !debouncedServerAddress) {
       void refreshServerStatus();
       return;
     }
     return visiblePoll(refreshServerStatus, SERVER_REFRESH_INTERVAL_MS);
-  }, [debouncedServerAddress, refreshServerStatus, tauriRuntime]);
+  }, [debouncedServerAddress, refreshServerStatus, tauriRuntime, lightweight]);
 
   const refreshServerSync = useCallback(
     async (addressOverride?: string) => {

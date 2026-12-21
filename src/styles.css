@@ -3516,6 +3516,12 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
 @media (max-width: 620px) {
   .mod-row .mod-actions { flex-direction: column; gap: 2px; }
 }
+.compact-game { margin: clamp(32px, 12vh, 140px) auto; max-width: 620px; padding: 24px; }
+.compact-game h1 { margin-block: 10px; overflow-wrap: anywhere; }
+.compact-game p, .mod-pages { color: var(--muted); font-size: 14px; }
+.compact-game > div, .mod-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.compact-game > div { margin-top: 24px; }
+.mod-pages span { margin-right: auto; }
 .mods-list {
   list-style: none;
   margin: 0;

@@ -23,6 +23,7 @@ export type MemoryMode = "auto" | "manual";
 export const DEFAULT_SETTINGS = {
   username: "Player",
   memoryMode: "auto" as MemoryMode,
+  lightweight: true,
   memoryMb: 2048,
   server: DEFAULT_SERVER_ADDRESS,
   oauthClientId: "",

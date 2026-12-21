@@ -138,7 +138,10 @@ export function useInstanceCover(id: string, address = "", manifestUrl: string |
   const [remote, setRemote] = useState<{ key: string; html: string | null }>();
   const key = JSON.stringify([id, address, manifestUrl]);
   useEffect(() => {
-    if (!id || !address || card.mode !== "server" || !isTauriRuntime()) return;
+    if (!id || !address || card.mode !== "server" || !isTauriRuntime()) {
+      setRemote(undefined);
+      return;
+    }
     let active = true;
     async function load() {
       try {

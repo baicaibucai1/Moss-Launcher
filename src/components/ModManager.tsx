@@ -252,6 +252,10 @@ export default function Manager({
         mod.authors.some((author) => author.toLowerCase().includes(needle)),
     );
   }, [query, report]);
+  const [cursor, setCursor] = useState({ query, page: 0 });
+  useEffect(() => { setCursor({ query, page: 0 }); }, [query]);
+  const pages = Math.ceil(filtered.length / 50);
+  const page = cursor.query === query ? Math.max(0, Math.min(cursor.page, pages - 1)) : 0;
 
   const enabledCount = report?.mods.filter((mod) => mod.enabled).length ?? 0;
   const installedProjectIds = useMemo(
@@ -773,11 +777,17 @@ export default function Manager({
                 }
               />
             ) : (
-              <ul className="mods-list">
+              <>
+              {pages > 1 && <nav className="mod-pages" aria-label="已安装模组分页">
+                <span aria-live="polite">共 {filtered.length} 项 · 第 {page + 1} / {pages} 页</span>
+                <button className="text-button" disabled={!page} onClick={() => setCursor({ query, page: page - 1 })}>上一页</button>
+                <button className="text-button" disabled={page + 1 >= pages} onClick={() => setCursor({ query, page: page + 1 })}>下一页</button>
+              </nav>}
+              <ul className="mods-list" key={query + ":" + page}>
                 {!filtered.length && !!report?.mods.length && (
                   <li className="muted-note">没有匹配的模组</li>
                 )}
-                {filtered.map((mod) => {
+                {filtered.slice(page * 50, page * 50 + 50).map((mod) => {
                   const result = results.get(mod.relativePath);
                   const candidate = candidates.find((item) => item.relativePath === mod.relativePath);
                   const problems = issues.filter(
@@ -933,6 +943,7 @@ export default function Manager({
                   );
                 })}
               </ul>
+              </>
             )}
             {report && report.truncated ? (
               <p className="muted-note">模组数量超过扫描上限，仅显示前 {report.mods.length} 个条目。</p>

@@ -50,6 +50,9 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const [createOpen, setCreateOpen] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [homeRefresh, setHomeRefresh] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const compact = phase === "running" && settings.lightweight && !expanded && !dialog && !createOpen;
+  useEffect(() => { if (phase !== "running") setExpanded(false); }, [phase]);
   useEffect(() => {
     if (!previewing) return;
     const timer = window.setTimeout(() => setPreviewing(false), 3600);
@@ -60,7 +63,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const index = instances.findIndex((instance) => instance.id === activeInstance?.id);
   const hasServer = activeServerAddress.length > 0;
   const manifest = hasServer && !serverAddressPending && serverSync.data?.supported ? serverSync.data : null;
-  const homeAddress = serverAddressPending ? "" : activeServerAddress;
+  const homeAddress = compact || serverAddressPending ? "" : activeServerAddress;
   const [announcement, setAnnouncement] = useState<ServerAnnouncement | null>(null);
   const manifestUrl = manifest?.manifestUrl ?? null;
   useEffect(() => {
@@ -78,7 +81,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
     const stop = visiblePoll(load, 60000);
     return () => { active = false; stop(); };
   }, [activeInstance?.id, homeAddress, manifestUrl, homeRefresh, tauriRuntime]);
-  const cover = useInstanceCover(activeInstance?.id ?? "", homeAddress, manifest?.manifestUrl ?? null, homeRefresh);
+  const cover = useInstanceCover(compact ? "" : activeInstance?.id ?? "", homeAddress, manifest?.manifestUrl ?? null, homeRefresh);
   const serverName = manifest?.name?.trim();
   const stats = tauriRuntime ? (hasServer ? serverStatus.data : null) : previewStats[index];
   const offline = hasServer && serverStatus.phase === "offline";
@@ -177,6 +180,16 @@ export function OverviewPage({ controller, onNavigate, book }: {
 
   const working = traveling || checking || instanceBusy || installing || !!gameTask || busy === "installingJava" || busy === "updating";
   const ready = tauriRuntime && !disabled && action === "launch";
+  if (compact) return <section className="compact-game">
+    <p role="status">游戏运行中{pid ? " · PID " + pid : ""}</p>
+    <h1>{activeInstance?.name ?? "Minecraft"}</h1>
+    <p>轻量模式已启用，好友联机和进程监控仍在运行。退出游戏后自动恢复首页。</p>
+    <div>
+      <button className="button button-primary" onClick={() => onNavigate("friends")}>好友联机</button>
+      <button className="button button-secondary" onClick={() => onNavigate("activity")}>查看任务</button>
+      <button className="text-button" onClick={() => setExpanded(true)}>展开完整首页</button>
+    </div>
+  </section>;
   if (!activeInstance) {
     return (
       <div className="page-overview overview-empty">

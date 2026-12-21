@@ -265,6 +265,13 @@ export function SettingsPage({ controller }: { controller: LauncherController })
 
             {group === "preferences" ? (
               <div className="settings-section">
+                <Field label="游戏运行时轻量模式" hint="对所有实例生效。收起首页海报，暂停内存和服务器状态轮询。联机与游戏监控继续运行。">
+                  <select aria-label="游戏运行时轻量模式" value={settings.lightweight ? "on" : "off"}
+                    onChange={event => updateSettings({ lightweight: event.target.value === "on" })}>
+                    <option value="on">自动启用</option>
+                    <option value="off">关闭</option>
+                  </select>
+                </Field>
                 <Field
                   label="Minecraft 显示语言"
                   hint="启动时同步到当前实例的 options.txt"

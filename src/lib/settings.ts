@@ -93,6 +93,7 @@ export function loadSettings(): Settings {
         typeof saved.username === "string"
           ? saved.username.slice(0, 16)
           : DEFAULT_SETTINGS.username,
+      lightweight: saved.lightweight !== false,
       memoryMode:
         saved.memoryMode === "manual" || saved.memoryMode === "auto"
           ? saved.memoryMode
