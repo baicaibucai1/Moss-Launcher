@@ -1474,7 +1474,7 @@ struct JarJarEntry {
 #[derive(Clone, Debug, Deserialize)]
 struct JarJarIdentifier {
     #[serde(default)]
-    group: String,
+    group: Option<String>,
     #[serde(default)]
     artifact: String,
 }
@@ -1485,6 +1485,34 @@ struct JarJarVersion {
     range: Option<String>,
     #[serde(default, rename = "artifactVersion")]
     artifact_version: Option<String>,
+}
+
+// ModDevGradle represents local file dependencies with an empty group,
+// a Java module name and an exact, content-derived version.
+fn is_local_jarjar_dependency(entry: &JarJarEntry) -> bool {
+    let Some(version) = &entry.version else {
+        return false;
+    };
+    let Some(hash) = version.artifact_version.as_deref() else {
+        return false;
+    };
+    entry.identifier.group.as_deref() == Some("")
+        && entry.identifier.artifact.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '$'))
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+        })
+        && hash.len() == 32
+        && hash.bytes().all(|c| c.is_ascii_hexdigit())
+        && version.range.as_deref() == Some(format!("[{hash}]").as_str())
+        && entry
+            .path
+            .as_deref()
+            .and_then(|p| p.strip_prefix("META-INF/jarjar/"))
+            .and_then(|p| p.strip_suffix(".jar"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains(['/', '\\', ':']))
 }
 
 fn parse_jarjar_metadata<R: Read + Seek>(
@@ -1518,9 +1546,15 @@ fn parse_jarjar_metadata<R: Read + Seek>(
     }
 
     for entry in document.jars {
-        let group = entry.identifier.group.trim().to_string();
+        let group = entry
+            .identifier
+            .group
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let artifact = entry.identifier.artifact.trim().to_string();
-        if group.is_empty() || artifact.is_empty() {
+        if artifact.is_empty() || (group.is_empty() && !is_local_jarjar_dependency(&entry)) {
             metadata.diagnostics.push(diagnostic(
                 MetadataDiagnosticCode::InvalidMetadata,
                 JARJAR_METADATA_PATH,
@@ -2508,6 +2542,28 @@ fn evaluate_maven_expression(expression: &str, actual_raw: &str) -> VersionEvalu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_jarjar_requires_an_explicit_empty_group_and_exact_file_version() {
+        let entry: JarJarEntry = serde_json::from_value(serde_json::json!({
+            "identifier":{"group":"","artifact":"org.lwjgl.vma"},
+            "version":{"range":"[4d205a13a4184ca328db634092fdc194]","artifactVersion":"4d205a13a4184ca328db634092fdc194"},
+            "path":"META-INF/jarjar/lwjgl-vma-3.3.4-merged.jar"
+        })).unwrap();
+        assert!(is_local_jarjar_dependency(&entry));
+        let mut bad = entry.clone();
+        bad.identifier.group = None;
+        assert!(!is_local_jarjar_dependency(&bad));
+        let mut bad = entry.clone();
+        bad.identifier.artifact.clear();
+        assert!(!is_local_jarjar_dependency(&bad));
+        let mut bad = entry.clone();
+        bad.path = Some("META-INF/jarjar/../foo.jar".into());
+        assert!(!is_local_jarjar_dependency(&bad));
+        let mut bad = entry;
+        bad.version.as_mut().unwrap().range = Some("[0,)".into());
+        assert!(!is_local_jarjar_dependency(&bad));
+    }
 
     fn fabric(raw: &str, actual: &str) -> VersionMatch {
         evaluate_version_constraint(

@@ -36,7 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MOD_RECOMMENDATION_CACHE_SCHEMA_VERSION: u32 = 3;
-pub const MOD_RECOMMENDATION_METADATA_PARSER_VERSION: u32 = 2;
+pub const MOD_RECOMMENDATION_METADATA_PARSER_VERSION: u32 = 3;
 pub const MOD_RECOMMENDATION_CACHE_FILE: &str = "mod-recommendation-cache.json";
 pub const MOD_RECOMMENDATION_RESULT_TTL_SECONDS: u64 = 6 * 60 * 60;
 pub const MOD_RECOMMENDATION_METADATA_TTL_SECONDS: u64 = 24 * 60 * 60;
@@ -2294,6 +2294,24 @@ fn dependency_view(
     }
 }
 
+// Some releases cover both 1.x and 1.x.y and prefix the mod version with
+// the former. Only recognize it when the release explicitly lists both.
+fn artifact_version_label<'a>(official: &'a ModrinthVersion, game: Option<&str>) -> &'a str {
+    let label = official.version_number.as_str();
+    if let Some(game) = game
+        && let Some((base, patch)) = game.rsplit_once('.')
+        && base.contains('.')
+        && patch.parse::<u32>().is_ok()
+        && let Some(rest) = label.strip_prefix(base).and_then(|s| s.strip_prefix('-'))
+        && rest.starts_with(|c: char| c.is_ascii_digit())
+        && official.game_versions.iter().any(|v| v == base)
+        && official.game_versions.iter().any(|v| v == game)
+    {
+        return rest;
+    }
+    label
+}
+
 fn metadata_conflicts_for_artifact(
     artifact: &ArtifactInfo,
     official: &ModrinthVersion,
@@ -2305,7 +2323,8 @@ fn metadata_conflicts_for_artifact(
     let raw_version = selected_metadata
         .and_then(|metadata| metadata.version.as_deref())
         .or(artifact.raw_version.as_deref());
-    let official_core = normalized_mod_version_core(&official.version_number, minecraft_version);
+    let label = artifact_version_label(official, minecraft_version);
+    let official_core = normalized_mod_version_core(label, minecraft_version);
     let raw_core = raw_version.and_then(|raw| normalized_mod_version_core(raw, minecraft_version));
     let mut core_mismatch_reported = false;
     match (&official_core, &raw_core) {
@@ -2348,8 +2367,7 @@ fn metadata_conflicts_for_artifact(
     }
     if !core_mismatch_reported {
         let loader = loader_slug(environment.loader.as_ref());
-        let official_comparable =
-            normalized_comparable_version(&official.version_number, minecraft_version, loader);
+        let official_comparable = normalized_comparable_version(label, minecraft_version, loader);
         let raw_comparable = raw_version
             .and_then(|raw| normalized_comparable_version(raw, minecraft_version, loader));
         if let (Some(official_comparable), Some(raw_comparable)) =
@@ -4130,7 +4148,13 @@ fn evaluate_root_candidate(
             &plan,
             &blocking_issues,
             &metadata_conflicts,
-            budget_warning.as_deref(),
+            budget_warning.as_deref().or_else(|| {
+                final_preview
+                    .introduced_issues
+                    .iter()
+                    .find(|issue| issue.severity == ModIssueSeverity::Unknown)
+                    .map(|issue| issue.message.as_str())
+            }),
         ),
         confidence,
         requires_confirmation,
@@ -6710,6 +6734,25 @@ mod tests {
             "dependencies": []
         }))
         .expect("construct official version")
+    }
+
+    #[test]
+    fn multiversion_label_keeps_the_mod_prerelease_number() {
+        let label = "1.21-0.9.3-alpha.2+gl-neo";
+        let mut v = official_version("p", "v", label);
+        v.game_versions = vec!["1.21.1".into()];
+        assert_eq!(super::artifact_version_label(&v, Some("1.21.1")), label);
+        v.game_versions.push("1.21".into());
+        assert_eq!(
+            super::artifact_version_label(&v, Some("1.21.1")),
+            "0.9.3-alpha.2+gl-neo"
+        );
+        assert_eq!(super::artifact_version_label(&v, Some("1.21.2")), label);
+        v.version_number = "1.21-beta.3".into();
+        assert_eq!(
+            super::artifact_version_label(&v, Some("1.21.1")),
+            "1.21-beta.3"
+        );
     }
 
     #[test]

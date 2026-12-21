@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MOD_CACHE_SCHEMA_VERSION: u32 = 1;
-pub const MOD_CACHE_PARSER_VERSION: u32 = 1;
+pub const MOD_CACHE_PARSER_VERSION: u32 = 2;
 pub const DEFAULT_MOD_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MOD_CACHE_METADATA_ENTRIES: usize = 2048;
 pub const DEFAULT_MOD_CACHE_ICON_ENTRIES: usize = 512;
