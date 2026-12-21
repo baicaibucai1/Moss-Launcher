@@ -1524,6 +1524,7 @@ pub async fn launch_game(
                     game_clock.elapsed(),
                     started_at,
                     &tuning,
+                    success && crash.is_none(),
                 );
             }
             if let Err(error) = &result {

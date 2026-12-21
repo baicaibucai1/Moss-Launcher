@@ -643,6 +643,7 @@ pub fn run() {
             commands::get_system_memory,
             performance::performance_overview,
             performance::change_performance,
+            performance::experiment::change_distance_trial,
             commands::get_java_match,
             commands::list_tasks,
             commands::get_task,

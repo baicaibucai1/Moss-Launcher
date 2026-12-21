@@ -26,7 +26,8 @@ const sections = [
   ["storage", "实例隔离", LayersIcon],
   ["performance", "性能优化", ActivityIcon],
   ["mods", "性能模组", PackageIcon],
-  ["report", "上次报告", SignalIcon],
+  ["graphics", "超分与插帧", LayersIcon],
+  ["report", "游戏报告", SignalIcon],
 ] as const;
 
 type Section = (typeof sections)[number][0];
@@ -259,7 +260,7 @@ export function InstanceSettingsDialog({
     }
   }
 
-  const tool = section === "performance" || section === "mods" || section === "report" ? section : null;
+  const tool = section === "performance" || section === "mods" || section === "report" || section === "graphics" ? section : null;
   const title = sections.find(([id]) => id === section)?.[1];
   const pending = {
     memory: draft.memoryMode !== instancePreferences.memoryMode || draft.memoryMb !== instancePreferences.memoryMb,
@@ -267,10 +268,10 @@ export function InstanceSettingsDialog({
       draft.masterVolume !== instancePreferences.masterVolume || draft.mouseSensitivity !== instancePreferences.mouseSensitivity,
     storage: mode !== instance.isolation,
     performance: performanceDirty,
-    mods: false, report: false,
+    mods: false, graphics: false, report: false,
   };
   function navigate(id: Section) {
-    if (id === "performance" || id === "mods" || id === "report") setToolsLoaded(true);
+    if (id === "performance" || id === "mods" || id === "report" || id === "graphics") setToolsLoaded(true);
     setSection(id);
   }
 

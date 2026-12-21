@@ -8,12 +8,29 @@
 .performance p, .performance small, .perf-note { color: var(--muted); font-size: 13px; }
 .performance small { display: block; line-height: 1.45; margin-top: 3px; }
 .performance .pref-modes button { white-space: nowrap; font-size: 14px; }
+.report-picker, .report-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 12px; }
+.report-picker label { display: grid; gap: 6px; color: var(--muted); font-size: 13px; min-width: 0; }
+.report-picker select { width: 100%; min-width: 0; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); padding: 7px; border-radius: 7px; }
+.report-summary { grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); }
+.report-summary > div { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+.report-summary strong { font-size: 21px; font-variant-numeric: tabular-nums; color: var(--text); }
+.report-findings { display: grid; gap: 6px; border-left: 3px solid var(--highlight); padding: 8px 14px 12px; background: var(--surface-soft); }
+.report-findings p { color: var(--text); }
+.report-changes summary { cursor: pointer; font-weight: 600; }
+.report-table { border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.report-table :is(th, td) { padding: 8px 4px; text-align: right; border-bottom: 1px solid var(--border); }
+.report-table th:first-child { text-align: left; }
+.report-table thead { color: var(--muted); }
+.report-gain { color: var(--success); font-weight: 600; }
 .perf-grid, .perf-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 212px), 1fr)); gap: 8px; }
 .perf-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; }
 .perf-actions, .perf-item, .perf-hardware, .perf-options label { display: flex; align-items: center; gap: 10px; }
 .perf-actions, .perf-hardware { flex-wrap: wrap; }
 .perf-item, .perf-stat, .perf-hardware { padding: 12px; border-radius: 10px; background: var(--surface-soft); border: 1px solid var(--border); }
 .perf-hardware { justify-content: space-between; line-height: 1.6; }
+.perf-devices { flex: 1 0 100%; min-width: 0; font-size: 13px; }
+.perf-devices summary { cursor: pointer; }
+.trial-summary { display: grid; justify-items: start; gap: 6px; }
 .perf-stat strong { display: block; font-size: 18px; margin-top: 5px; }
 .perf-startup { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .perf-startup .perf-item { align-items: flex-start; gap: 8px; }
