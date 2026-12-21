@@ -2969,8 +2969,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "toml",
  "url",
+ "windows-sys 0.61.2",
  "zip 4.6.1",
 ]
 

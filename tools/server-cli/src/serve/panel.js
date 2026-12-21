@@ -81,8 +81,12 @@ function drawPerformance(s) {
   }
   text("sample", "TPS " + s.tps.toFixed(1) + " · MSPT " + s.mspt.toFixed(1) + " ms · 堆 " +
     s.heapMb + " / " + s.maxHeapMb + " MiB · 近 " + Math.round(s.intervalMs / 1000) +
-    " 秒 GC " + s.gcMs + " ms · 实体 " + s.entities + (s.truncated ? "+" : "") + " · 区块 " + s.chunks);
-  text("sample-tip", s.gcMs > s.intervalMs * .1 ? "GC 耗时较高，先检查堆使用趋势、内存上限和模组分配。"
+    " 秒 GC " + s.gcMs + " ms · 实体 " + (s.detailed === false ? "未采样" : s.entities + (s.truncated ? "+" : "")) +
+    " · 区块 " + s.chunks + (s.peakMs == null ? "" : " · 慢刻 " + s.slowTicks + " 次 · 峰值 " + s.peakMs.toFixed(1) + " ms"));
+  text("sample-tip", s.detailed ? "采样中实体最多 " + (s.entityLevel || "无") + " (" + s.levelEntities +
+    ") · 区块最多 " + (s.chunkLevel || "无") + " (" + s.levelChunks + ")" + (s.truncated ? "，实体统计已截断" : "")
+    : s.gcMs > s.intervalMs * .1 ? "GC 耗时较高，先检查堆使用趋势、内存上限和模组分配。"
+    : s.slowTicks > 0 ? "检测到慢刻，运行 diagnose --dir <项目目录> 开启一分钟实体与区块采样。"
     : s.mspt > 50 ? "刻耗时偏高，可用 spark 定位实体、机器或区块热点。"
     : "持续观察多个样本后再调整内存或模拟距离。");
   if (samples.at(-1)?.updatedAt !== s.updatedAt) samples.push(s);

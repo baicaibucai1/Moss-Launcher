@@ -24,6 +24,7 @@ use std::thread;
 use std::time::Duration;
 
 pub(crate) mod panel;
+pub(crate) mod traffic;
 
 const MANIFEST_NAME: &str = "manifest.json";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -54,6 +55,7 @@ const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct ServeState {
+    traffic: Arc<traffic::Traffic>,
     root: PathBuf,
     discovery: Option<Arc<ServerDescriptor>>,
     catalog: Arc<PackCatalog>,
@@ -78,7 +80,7 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
     let listener = TcpListener::bind((options.bind.as_str(), options.port))
         .with_context(|| format!("bind {}:{}", options.bind, options.port))?;
     let address = listener.local_addr().context("read server address")?;
-    let state = load_state(
+    let mut state = load_state(
         root,
         options.packs.as_ref(),
         options.access_key.clone(),
@@ -87,6 +89,7 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
         options.account_mode,
         descriptor,
     )?;
+    state.traffic = Arc::new(traffic::Traffic::new(options.limits)?);
     println!(
         "serving {} {} on http://{address}",
         manifest.name, manifest.pack_version
@@ -168,6 +171,7 @@ fn load_state(
     )
     .context("initialize server accounts")?;
     Ok(ServeState {
+        traffic: Arc::new(traffic::Traffic::new(Default::default())?),
         root,
         discovery: discovery.map(Arc::new),
         catalog: Arc::new(catalog),
@@ -756,7 +760,7 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         let Some(pack_path) = resolve_pack_file(state, pack_path) else {
             return send_error(stream, 404, "not found", include_body);
         };
-        return send_file(
+        return state.traffic.download(
             stream,
             &pack_path,
             "application/zip",
@@ -781,18 +785,25 @@ fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpReque
         return send_error(stream, 404, "not found", include_body);
     };
 
-    let cache_control = if relative == MANIFEST_NAME {
-        "no-cache"
-    } else if relative.starts_with("files/") {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-store"
-    };
+    if relative == MANIFEST_NAME {
+        return state
+            .traffic
+            .manifest(stream, &file_path, &request.header, include_body);
+    }
+    if relative.starts_with("files/") {
+        return state.traffic.download(
+            stream,
+            &file_path,
+            content_type(&file_path),
+            "public, max-age=31536000, immutable",
+            include_body,
+        );
+    }
     send_file(
         stream,
         &file_path,
         content_type(&file_path),
-        cache_control,
+        "no-store",
         include_body,
     )
 }
@@ -1839,6 +1850,18 @@ mod tests {
         let manifest = request(address, "/manifest.json");
         assert_eq!(manifest.status, 200);
         assert_eq!(manifest.header("cache-control"), Some("no-cache"));
+        let tag = manifest.header("etag").unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /manifest.json HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\n\r\n"
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        let again = parse_response(&bytes);
+        assert_eq!(again.status, 304);
+        assert!(again.body.is_empty());
 
         let content_response = request(address, &format!("/files/{digest}/mods/example.jar"));
         assert_eq!(content_response.status, 200);

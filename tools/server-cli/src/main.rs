@@ -1,7 +1,9 @@
 mod accounts;
 mod admin;
 mod args;
+mod backup;
 mod builder;
+mod index;
 mod menu;
 mod ops;
 mod pack;
@@ -33,6 +35,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
         && (matches!(
             cmd.as_str(),
             "init"
+                | "backup"
                 | "publish"
                 | "verify"
                 | "status"
@@ -40,6 +43,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
                 | "account"
                 | "invite"
                 | "dashboard"
+                | "diagnose"
                 | "announcement"
                 | "mods"
                 | "panel"

@@ -14,6 +14,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Project {
+    #[serde(default)]
+    limits: serve::traffic::Limits,
     name: String,
     server: String,
     server_id: String,
@@ -45,6 +47,7 @@ fn init(dir: &Path, server: String) -> Result<()> {
     random[8] = (random[8] & 63) | 128;
     let h = hex::encode(random);
     let project = Project {
+        limits: Default::default(),
         name: "Moss Server".into(),
         server,
         server_id: format!(
@@ -153,13 +156,21 @@ fn load(dir: &Path) -> Result<Project> {
         builder::validate_metadata("loader version", &project.loader_version, 64)?;
     }
     ensure!(project.port != 0, "port must be nonzero");
+    project.limits.validate()?;
     Ok(project)
 }
 
 pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
     let base = take(&mut args, "--dir")?;
     let dir = PathBuf::from(base.as_deref().unwrap_or("."));
-    if matches!(command, "dashboard" | "announcement" | "mods" | "panel") {
+    if command == "backup" {
+        load(&dir)?;
+        return crate::backup::run(&dir.canonicalize()?, args);
+    }
+    if matches!(
+        command,
+        "dashboard" | "diagnose" | "announcement" | "mods" | "panel"
+    ) {
         let p = load(&dir)?;
         let project = crate::admin::Project {
             dir: dir.canonicalize()?,
@@ -210,27 +221,37 @@ pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
         ensure!(args.is_empty() && base.is_none(), "use --addr or --dir");
         return health(address.parse().context("expected IP:port")?);
     }
-    ensure!(args.is_empty(), "unexpected {command} option");
+    let full = command == "publish" && args == ["--full"];
+    ensure!(full || args.is_empty(), "unexpected {command} option");
     let p = load(&dir)?;
     let root = dir.join("public");
     let accounts_dir = dir.join("accounts");
     let packs_dir = dir.join("packs");
     match command {
         "publish" => {
-            builder::build(&args::BuildOptions {
-                root: dir.join("client"),
-                out: root.clone(),
-                name: p.name,
-                pack_version: p.pack_version,
-                minecraft: p.minecraft,
-                loader_kind: p.loader_kind,
-                loader_version: p.loader_version,
-                server: p.server,
-                auto_join: p.auto_join,
-                links: None,
-                exclude: p.exclude,
-            })?;
-            verify_output(&root, false)
+            let _guard = crate::admin::locked(&dir)?;
+            let index_path = dir.join(".admin/publish-v1.json");
+            let mut index = crate::index::Index::load(&index_path, full)?;
+            builder::publish(
+                &args::BuildOptions {
+                    root: dir.join("client"),
+                    out: root.clone(),
+                    name: p.name,
+                    pack_version: p.pack_version,
+                    minecraft: p.minecraft,
+                    loader_kind: p.loader_kind,
+                    loader_version: p.loader_version,
+                    server: p.server,
+                    auto_join: p.auto_join,
+                    links: None,
+                    exclude: p.exclude,
+                },
+                &mut index,
+            )?;
+            let count = verify::check_indexed(&root, Some(&mut index))?;
+            index.save(&index_path)?;
+            println!("Verified manifest and {count} local file(s).");
+            Ok(())
         }
         "status" => health(SocketAddr::new(
             if p.bind.is_unspecified() {
@@ -290,6 +311,7 @@ pub fn run(command: &str, mut args: Vec<String>) -> Result<()> {
                 Ok(())
             } else {
                 serve::serve(&args::ServeOptions {
+                    limits: p.limits,
                     root,
                     server_id: Some(p.server_id),
                     bind: p.bind.to_string(),

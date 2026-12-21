@@ -41,6 +41,7 @@ pub struct PackSource {
 
 #[derive(Clone, Debug)]
 pub struct ServeOptions {
+    pub limits: crate::serve::traffic::Limits,
     pub root: PathBuf,
     pub server_id: Option<String>,
     pub bind: String,
@@ -243,6 +244,7 @@ fn parse_inspect(arguments: &[String]) -> Result<Command> {
 }
 
 fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
+    let mut limits = crate::serve::traffic::Limits::default();
     let mut root = None;
     let mut server_id = None;
     let mut bind = "0.0.0.0".to_string();
@@ -256,6 +258,12 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         match arguments[index].as_str() {
             "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
             "--bind" => bind = value(arguments, &mut index, "--bind")?,
+            "--max-downloads" => {
+                limits.max_downloads = value(arguments, &mut index, "--max-downloads")?.parse()?
+            }
+            "--bandwidth-kib" => {
+                limits.bandwidth_kib = value(arguments, &mut index, "--bandwidth-kib")?.parse()?
+            }
             "--server-id" => {
                 if server_id.is_some() {
                     bail!("--server-id may only be specified once");
@@ -298,6 +306,7 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         );
     }
     Ok(ServeOptions {
+        limits,
         root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
         server_id,
         bind,
@@ -363,10 +372,12 @@ pub fn help() -> &'static str {
 Project commands (default directory is current directory):
   menu [--dir <dir>]            Chinese interactive project management menu
   init --server <host:port> [--dir <dir>]
-  publish | doctor | serve --dir <dir>
+  publish [--full] | doctor | serve --dir <dir>
+  backup --dir <dir> [--keep 7] [--every-minutes 60] [--world-stopped <name>]
   verify [--root <publish-dir> | --dir <dir>] [--json]
   status [--dir <dir> | --addr <IP:port>]
   dashboard [--dir <dir>] [--json]    Live game, release, announcement and server mods
+  diagnose [--dir <dir>]              Request 60 seconds of entity and chunk sampling
   announcement show | set <text> | clear [--dir <dir>] [--json]
   mods list [--dir <dir>] [--json]
   mods update <installed.jar> <incoming.jar> --stopped [--dir <dir>] [--json]
@@ -401,6 +412,8 @@ Pack options:
 
 Serve options:
   --server-id <uuid>            Enable public GET /v2/server with a stable, nonzero lowercase UUID
+  --max-downloads <1..48>       Concurrent file/pack downloads (default 8)
+  --bandwidth-kib <rate>        Shared KiB/s, 0 for unlimited (default) or at least 64
   --packs-dir <dir>             Publish top-level .mrpack files as an authenticated catalog
   --access-key <key>            Bearer token for the pack catalog and account enrollment; or MOSSBRIDGE_ACCESS_KEY
   --accounts-dir <dir>          Account data directory outside the publish root, default .mossbridge-accounts

@@ -13,6 +13,9 @@ const MANIFEST_NAME: &str = "manifest.json";
 const MANIFEST_BASE_URL: &str = "https://manifest.invalid/manifest.json";
 
 pub fn check(root: &Path) -> Result<usize> {
+    check_indexed(root, None)
+}
+pub fn check_indexed(root: &Path, mut index: Option<&mut crate::index::Index>) -> Result<usize> {
     let root = fs::canonicalize(root)
         .with_context(|| format!("publish directory does not exist: {}", root.display()))?;
     if !root.is_dir() {
@@ -61,7 +64,17 @@ pub fn check(root: &Path) -> Result<usize> {
         }
         if is_local_url(file) {
             let path = checked_local_file_path(&root, file)?;
-            verify_local_file(&path, file)?;
+            if let Some(cache) = index.as_deref_mut() {
+                let (size, digest) =
+                    cache.digest(&path, &format!("files/{}/{}", file.sha256, file.path))?;
+                anyhow::ensure!(
+                    size == file.size && digest == file.sha256,
+                    "published file changed: {}",
+                    file.path
+                );
+            } else {
+                verify_local_file(&path, file)?;
+            }
             verified_local_files = verified_local_files
                 .checked_add(1)
                 .context("verified local file count overflow")?;

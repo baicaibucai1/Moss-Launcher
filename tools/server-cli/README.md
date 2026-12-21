@@ -10,6 +10,34 @@ Moss 启动器项目的正式服务端组件。它把一份客户端文件目录
 
 验证服务发现、邀请注册和游戏登录时，参见[隔离联调步骤](../../docs/server-integration.md)。
 
+## 增量发布和流量设置
+
+`mossbridge-server publish --dir ./realm` 遍历当前文件列表，使用 `.admin/publish-v1.json` 中的大小、修改时间与系统变更信息复用 SHA-256，核对发布副本并只写入缺失或损坏的内容。输出中的命中数包含发布后校验。文件删除后会从新清单移除，旧版内容仍保留，避免中断进行中的下载。索引仅用于可信的本地项目，不能替代完整校验。使用时间精度较低的共享盘、迁移文件或怀疑索引有误时，使用 `publish --dir ./realm --full` 重算。独立的 `verify` 和 `doctor` 仍完整读取发布文件。
+
+客户端按 ETag 重新验证清单，未变化时服务端返回 304。多个请求共享同一份清单数据。更新文件和整合包使用同一组下载名额，默认最多并发 8 个、带宽不限。超出名额返回 503 和 `Retry-After: 2`。清单、健康检查、账户请求和 HEAD 不使用下载名额。总连接上限仍为 64。
+
+在项目 `mossbridge.json` 的顶层加入以下字段后，下一次启动更新服务生效。示例为 4 个并发下载共享 2 MiB/s。
+
+```json
+"limits": { "maxDownloads": 4, "bandwidthKib": 2048 }
+```
+
+`maxDownloads` 可设 1–48，`bandwidthKib` 为 0 或至少 64，单位 KiB/s。独立目录模式使用 `serve --root ./public --max-downloads 4 --bandwidth-kib 2048`。
+
+### 定时备份和恢复
+
+```bash
+mossbridge-server backup --dir ./realm --keep 7
+mossbridge-server backup --dir ./realm --every-minutes 60 --keep 7
+mossbridge-server backup --dir ./realm --world-stopped world --keep 3
+```
+
+第一行执行一次。第二行是单独的常驻命令，立即执行后每隔指定分钟再检查，间隔可设 5–43200 分钟。在同一次定时进程中，源文件和上次备份均未变化时跳过。备份范围为 `server/` 中的 mods、config、defaultconfigs、kubejs、scripts、server.properties、白名单、管理员及封禁列表。不包含游戏世界、启动器账户库或皮肤。
+
+第三行仅在确认 Minecraft 服务端已停止后执行。把 `world` 替换成含 level.dat 的存档目录名。最近还有采样时会拒绝执行，没有采样也不能证明已停服。世界备份不能定时执行。
+
+文件位于私有的 `.admin/backups/`，可能包含密钥和玩家信息，不应放入公开目录。ZIP 使用存储模式以降低 CPU 消耗。写完会读回校验，成功后才清理同一类别下超出保留数的 Moss 备份，默认 7 份，可设 1–365 份。不同世界分别计数。恢复前先停服、备份现状，再将 ZIP 解压至独立目录，检查其中的 `server/` 内容后替换相应目录。
+
 ## 运行概览、公告和模组管理
 
 以下示例使用已初始化的项目。中文菜单的 13、14、15 分别打开运行概览、模组清单和本机面板。
@@ -26,7 +54,9 @@ mossbridge-server mods list --dir ./realm --json
 
 ### 可选的游戏性能采样
 
-使用 Minecraft 1.21.1 和 NeoForge 21.1.268 起的 21.1 版本时，可在停服后将 `moss-performance-1.21.1-neoforge-1.2.0.jar` 放入项目的 `server/mods/`，以 `server/` 为工作目录启动游戏服务端。该模组独立于登录桥，玩家无需安装。
+使用 Minecraft 1.21.1 和 NeoForge 21.1.268 起的 21.1 版本时，可在停服后将 `moss-performance-1.21.1-neoforge-1.3.0.jar` 放入项目的 `server/mods/`，以 `server/` 为工作目录启动游戏服务端。该模组独立于登录桥，玩家无需安装。
+
+默认记录每个采样窗口内从刻开始事件到结束事件超过 50 ms 的次数、峰值和已加载区块数，跳过实体扫描。运行 `mossbridge-server diagnose --dir ./realm` 请求 60 秒详细采样，约 20 秒后刷新概览。按维度显示样本中实体最多和区块最多的维度，实体遍历总上限 20,000，截断时数字仅为下限。统计用于缩小排查范围，不能直接确定卡顿原因。
 
 每约 10 秒覆盖 `server/moss-performance.json`。使用 `mossbridge-server dashboard --dir ./realm` 查看概览，或在本机面板点击「刷新」。面板最多保留最近 12 次不同样本的 MSPT 和堆占用趋势。超过 30 秒、超过 4096 字节或格式异常的样本会被忽略。面板不轮询，未安装时仍可使用其他管理功能。
 

@@ -64,6 +64,10 @@ pub(crate) struct CollectedFile {
 }
 
 pub fn build(options: &BuildOptions) -> Result<()> {
+    publish(options, &mut crate::index::Index::default())
+}
+
+pub fn publish(options: &BuildOptions, index: &mut crate::index::Index) -> Result<()> {
     let name = validate_metadata("name", &options.name, 200)?;
     let pack_version = validate_metadata("pack version", &options.pack_version, 128)?;
     let minecraft = validate_metadata("Minecraft version", &options.minecraft, 64)?;
@@ -98,7 +102,7 @@ pub fn build(options: &BuildOptions) -> Result<()> {
         bail!("source and output directories must not contain each other");
     }
 
-    let collected = collect_files(&source_root, &options.exclude)?;
+    let collected = collect_indexed(&source_root, &options.exclude, index)?;
     if collected.len() > MAX_MANIFEST_FILES {
         bail!(
             "source directory contains {} files; the limit is {}",
@@ -163,8 +167,23 @@ pub fn build(options: &BuildOptions) -> Result<()> {
         files,
     };
 
-    copy_content_files(&output_root, &collected, &external_links)?;
-    write_manifest(&output_root, &manifest)?;
+    copy_content_files(&output_root, &collected, &external_links, index)?;
+    let path = output_root.join(MANIFEST_NAME);
+    let unchanged = crate::admin::regular(&path)?.is_some_and(|size| size <= 2 * 1024 * 1024)
+        && fs::read(&path).ok().is_some_and(|bytes| {
+            let Ok(old) = serde_json::from_slice::<ServerManifest>(&bytes) else {
+                return false;
+            };
+            let mut expected = manifest.clone();
+            expected.generated_at = old.generated_at;
+            serde_json::to_vec_pretty(&expected).is_ok_and(|mut canonical| {
+                canonical.push(b'\n');
+                bytes == canonical
+            })
+        });
+    if !unchanged {
+        write_manifest(&output_root, &manifest)?;
+    }
 
     println!("source:   {}", source_root.display());
     println!("output:   {}", output_root.display());
@@ -212,8 +231,16 @@ pub fn inspect(root: &Path, json: bool) -> Result<()> {
 }
 
 pub(crate) fn collect_files(root: &Path, patterns: &[String]) -> Result<Vec<CollectedFile>> {
+    collect_indexed(root, patterns, &mut crate::index::Index::default())
+}
+
+fn collect_indexed(
+    root: &Path,
+    patterns: &[String],
+    index: &mut crate::index::Index,
+) -> Result<Vec<CollectedFile>> {
     let mut collected = Vec::new();
-    walk_directory(root, root, patterns, &mut collected)?;
+    walk_directory(root, root, patterns, &mut collected, index)?;
     collected.sort_by_key(|file| file.relative.to_lowercase());
     Ok(collected)
 }
@@ -223,6 +250,7 @@ fn walk_directory(
     current: &Path,
     patterns: &[String],
     collected: &mut Vec<CollectedFile>,
+    index: &mut crate::index::Index,
 ) -> Result<()> {
     let mut entries = fs::read_dir(current)
         .with_context(|| format!("read directory {}", current.display()))?
@@ -240,7 +268,7 @@ fn walk_directory(
         let file_type = entry
             .file_type()
             .with_context(|| format!("inspect {}", path.display()))?;
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || crate::serve::is_link_or_reparse(&entry.metadata()?) {
             bail!("symlinks are not supported: {}", path.display());
         }
         if current == root && RESERVED_ROOTS.iter().any(|r| name.eq_ignore_ascii_case(r)) {
@@ -253,7 +281,7 @@ fn walk_directory(
             {
                 continue;
             }
-            walk_directory(root, &path, patterns, collected)?;
+            walk_directory(root, &path, patterns, collected, index)?;
             continue;
         }
         if !file_type.is_file() {
@@ -278,7 +306,7 @@ fn walk_directory(
         }
         validate_relative_path(&relative, "client file path", false)
             .with_context(|| format!("invalid client file {}", path.display()))?;
-        let (size, sha256) = hash_file(&path)?;
+        let (size, sha256) = index.digest(&path, &format!("client/{relative}"))?;
         collected.push(CollectedFile {
             relative,
             source: path,
@@ -330,7 +358,7 @@ fn is_disabled_mod(relative: &str) -> bool {
     })
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String)> {
+pub(crate) fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let metadata = file
         .metadata()
@@ -339,7 +367,7 @@ fn hash_file(path: &Path) -> Result<(u64, String)> {
         bail!("not a regular file: {}", path.display());
     }
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = [0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
         let read = file
@@ -390,6 +418,7 @@ fn copy_content_files(
     output_root: &Path,
     collected: &[CollectedFile],
     external_links: &BTreeMap<String, String>,
+    index: &mut crate::index::Index,
 ) -> Result<()> {
     for source in collected {
         if external_links.contains_key(&source.relative) {
@@ -399,15 +428,32 @@ fn copy_content_files(
             .join("files")
             .join(&source.sha256)
             .join(Path::new(&source.relative));
-        if destination.is_file()
+        let mut parent = output_root.to_owned();
+        for part in destination
+            .parent()
+            .unwrap()
+            .strip_prefix(output_root)?
+            .iter()
+        {
+            parent.push(part);
+            match fs::symlink_metadata(&parent) {
+                Ok(meta) if meta.is_dir() && !crate::serve::is_link_or_reparse(&meta) => {}
+                Ok(_) => bail!("invalid content directory {}", parent.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&parent)?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if crate::admin::regular(&destination)?.is_some()
             && destination.metadata()?.len() == source.size
-            && hash_file(&destination)?.1 == source.sha256
+            && index
+                .digest(
+                    &destination,
+                    &format!("files/{}/{}", source.sha256, source.relative),
+                )?
+                .1
+                == source.sha256
         {
             continue;
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create directory {}", parent.display()))?;
         }
         let temporary = unique_temp_path(
             destination.parent().unwrap_or(output_root),
@@ -862,6 +908,45 @@ mod tests {
                 .join("mods/example.jar")
                 .exists()
         );
+    }
+
+    #[test]
+    fn indexed_publish_tracks_changes_and_repairs_same_size_damage() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (source, output) = fixture(dir.path());
+        let opts = options(source.clone(), output.clone());
+        let cache = dir.path().join("index.json");
+        let run = || -> anyhow::Result<_> {
+            let mut idx = crate::index::Index::load(&cache, false)?;
+            super::publish(&opts, &mut idx)?;
+            crate::verify::check_indexed(&output, Some(&mut idx))?;
+            idx.save(&cache)?;
+            Ok(read_manifest(&output))
+        };
+        let first = run()?;
+        let stamp = fs::metadata(output.join("manifest.json"))?.modified()?;
+        assert_eq!(first.revision, run()?.revision);
+        assert_eq!(
+            stamp,
+            fs::metadata(output.join("manifest.json"))?.modified()?
+        );
+        let item = first
+            .files
+            .iter()
+            .find(|f| f.path == "mods/example.jar")
+            .unwrap();
+        let published = output.join(&item.url);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&published, vec![0; item.size as usize])?;
+        assert!(crate::verify::check(&output).is_err());
+        assert_eq!(run()?.revision, first.revision);
+        assert_eq!(fs::read(&published)?, b"example mod");
+        fs::remove_file(source.join("mods/example.jar"))?;
+        let next = run()?;
+        assert_ne!(first.revision, next.revision);
+        assert_eq!(first.files.len(), next.files.len() + 1);
+        assert!(published.is_file());
+        Ok(())
     }
 
     #[test]

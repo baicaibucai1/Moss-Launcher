@@ -50,7 +50,7 @@ pub enum Action {
     Verify,
 }
 
-fn regular(path: &Path) -> Result<Option<u64>> {
+pub(crate) fn regular(path: &Path) -> Result<Option<u64>> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             ensure!(
@@ -64,7 +64,7 @@ fn regular(path: &Path) -> Result<Option<u64>> {
         Err(e) => Err(e.into()),
     }
 }
-fn folder(root: &Path, part: &str) -> Result<PathBuf> {
+pub(crate) fn folder(root: &Path, part: &str) -> Result<PathBuf> {
     let path = root.join(part);
     match fs::create_dir(&path) {
         Ok(()) => {}
@@ -79,7 +79,7 @@ fn folder(root: &Path, part: &str) -> Result<PathBuf> {
     );
     Ok(path)
 }
-fn locked(root: &Path) -> Result<File> {
+pub(crate) fn locked(root: &Path) -> Result<File> {
     let path = folder(root, ".admin")?.join("writer.lock");
     regular(&path)?;
     let file = File::options()
@@ -91,7 +91,7 @@ fn locked(root: &Path) -> Result<File> {
     file.try_lock().context("另一项管理操作正在执行")?;
     Ok(file)
 }
-fn atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     regular(path)?;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -415,6 +415,20 @@ struct Sample {
     entities: u32,
     chunks: u32,
     truncated: bool,
+    #[serde(default)]
+    detailed: Option<bool>,
+    #[serde(default)]
+    peak_ms: Option<f64>,
+    #[serde(default)]
+    slow_ticks: Option<u32>,
+    #[serde(default)]
+    entity_level: String,
+    #[serde(default)]
+    level_entities: u32,
+    #[serde(default)]
+    chunk_level: String,
+    #[serde(default)]
+    level_chunks: u32,
 }
 
 fn performance(root: &Path, now: u64) -> Option<Sample> {
@@ -442,8 +456,14 @@ fn performance(root: &Path, now: u64) -> Option<Sample> {
         && s.heap_mb <= s.max_heap_mb
         && s.max_heap_mb > 0
         && (0.0..=1000.0).contains(&s.tps)
-        && s.mspt >= 0.0)
-        .then_some(s)
+        && s.mspt >= 0.0
+        && s.peak_ms.is_none_or(|v| v >= 0.0)
+        && s.level_entities <= s.entities
+        && s.level_chunks <= s.chunks
+        && [&s.entity_level, &s.chunk_level]
+            .iter()
+            .all(|name| name.len() <= 256 && !name.chars().any(char::is_control)))
+    .then_some(s)
 }
 
 impl Project {
@@ -499,6 +519,20 @@ impl Project {
     }
 }
 pub fn run(project: Project, command: &str, mut args: Vec<String>) -> Result<()> {
+    if command == "diagnose" {
+        ensure!(args.is_empty(), "diagnose --dir <dir>");
+        let path = project.dir.join("server");
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            meta.is_dir() && !is_link_or_reparse(&meta),
+            "server 必须是普通目录"
+        );
+        atomic(&path.join(".moss-diagnose"), |_| Ok(()))?;
+        println!(
+            "已请求 60 秒详细采样。需要 Moss Performance 1.3.0，约 20 秒后请刷新面板或运行 dashboard。"
+        );
+        return Ok(());
+    }
     if command == "panel" {
         let port = ops::take(&mut args, "--port")?
             .unwrap_or_else(|| "38481".into())
@@ -543,9 +577,26 @@ pub fn run(project: Project, command: &str, mut args: Vec<String>) -> Result<()>
                 s["heapMb"],
                 s["maxHeapMb"],
                 s["gcMs"],
-                s["entities"],
+                if s["detailed"] == false {
+                    "未采样".into()
+                } else {
+                    format!(
+                        "{}{}",
+                        s["entities"],
+                        if s["truncated"] == true { "+" } else { "" }
+                    )
+                },
                 s["chunks"]
             );
+            if let Some(peak) = s["peakMs"].as_f64() {
+                println!("慢刻 (>50ms) {} 次 · 峰值 {peak:.1} ms", s["slowTicks"]);
+                if s["detailed"] == true {
+                    println!(
+                        "样本中实体最多 {} ({}) · 区块最多 {} ({})",
+                        s["entityLevel"], s["levelEntities"], s["chunkLevel"], s["levelChunks"]
+                    );
+                }
+            }
         }
         println!(
             "{} · {} · 客户端 {}",
@@ -618,6 +669,18 @@ mod tests {
             "heapMb":1200,"maxHeapMb":4096,"gcMs":40,"entities":200,"chunks":30,"truncated":false});
         fs::write(&file, sample.to_string()).unwrap();
         assert_eq!(performance(&dir, 110).unwrap().entities, 200);
+        assert!(performance(&dir, 110).unwrap().detailed.is_none());
+        let mut diagnostic = sample.clone();
+        diagnostic["detailed"] = json!(true);
+        diagnostic["levelEntities"] = json!(150);
+        diagnostic["slowTicks"] = json!(4);
+        diagnostic["peakMs"] = json!(72);
+        fs::write(&file, diagnostic.to_string()).unwrap();
+        assert_eq!(performance(&dir, 110).unwrap().slow_ticks, Some(4));
+        diagnostic["levelEntities"] = json!(201);
+        fs::write(&file, diagnostic.to_string()).unwrap();
+        assert!(performance(&dir, 110).is_none());
+        fs::write(&file, sample.to_string()).unwrap();
         assert!(performance(&dir, 99).is_none() && performance(&dir, 131).is_none());
         fs::write(&file, format!("{sample}{}", " ".repeat(4096))).unwrap();
         assert!(performance(&dir, 110).is_none());
