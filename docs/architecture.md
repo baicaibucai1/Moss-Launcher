@@ -15,7 +15,7 @@ Moss 启动器是一个 Minecraft Java 版桌面启动器。常规启动器能�
 
 服务器功能必须复用通用启动器的实例、下载、安装、完整性和任务基础设施，不能把桌面端收缩成“只能运行某个私服的发行器”，也不能让服务器专用逻辑污染通用启动路径。
 
-[好友联机](friends-p2p.md) 由桌面端 `src-tauri/src/friends` 管理陶瓦和 Iroh 两种会话。加入地址只供本次游戏启动使用。房间与私服账户、清单同步及服务端 CLI 相互独立。
+[好友联机](friends-p2p.md) 由桌面端 `src-tauri/src/friends` 管理陶瓦和 Iroh。`routing.rs` 负责开房选路、双通道合并、访客探测和换线。退房使用整个会话的 `sessionId`，下载确认与启动使用当前线路的 `id`。线路变化后旧请求失效，原下载令牌取消。只有通过世界状态查询的本机回环地址可用于本次游戏启动。房间与私服账户、清单同步及服务端 CLI 相互独立。
 
 ## 2. 仓库结构与职责
 
@@ -224,10 +224,12 @@ Pending ──start──> Running ──complete──> Completed
 
 下载行为：
 
-- 按调用方提供的候选 URL 顺序回退；每个来源按重试次数尝试。当前没有独立的全局镜像路由策略，来源顺序由 Java、服务器同步或整合包调用方决定。
+- Minecraft 通过 `game_sources/health.rs` 在进程内按资源类别记录耗时、吞吐量、失败率。自动模式分配不同文件给官方源和 BMCLAPI。首次失败冷却 5 秒，连续失败或摘要错误冷却 45 秒。冷却期后用实际下载请求探测恢复。仅官方模式跳过镜像。Java、服务器同步或整合包由各调用方提供候选 URL。
 - 4xx（除 408/429）视为永久失败，不重试；5xx、408、429 可重试。重试等待期间可取消。
 - 目标文件已存在时会先做大小与摘要校验；校验过程同样响应取消。0 字节文件可以正常下载、缓存重用并通过 SHA-256 校验。
-- 响应流式写入同目录临时文件，完成后校验大小和摘要，再用备份替换目标文件；失败/取消删除临时文件并保留旧目标。
+- 响应流式写入同目录临时文件，完成后校验大小和摘要，再用备份替换目标文件。原文件在新文件验证前不变。
+- `download/resume.rs` 只为显式启用、有摘要、无自定义请求头、来源均为官方或镜像的文件保留断点。已知大小低于 1 MiB 时不启用。断网、超时或取消后，下次按摘要查找并锁定可用前缀。校验 206 的偏移、结束位置与总长度，合并后重新计算完整摘要。200 按完整文件接收，416、范围不符或合并后摘要错误会回退完整请求。
+- `src-tauri/src/library/recovery.rs` 为可恢复的游戏安装错误提供一次额外重试。实例持久化安装状态，重启后由用户确认继续。任务快照的 `recovery` 记录换源成功次数、续传复用字节和损坏文件替换数。
 - 重定向按跳校验：任一跳从 `https://` 降级到 `http://`、目标带凭据或不是 HTTP(S) 都会被拒绝；默认客户端和服务器整合包下载客户端都使用该策略。
 - 返回 `DownloadReport` 或 `DownloadFailureReport`，记录每个 URL 的来源、尝试次数、耗时、字节数、失败类别和错误。
 - 取消、超时、网络、HTTP 状态、大小、哈希、I/O、安全错误都有独立分类。
@@ -320,6 +322,7 @@ Pending ──start──> Running ──complete──> Completed
 - Vanilla：Mojang version JSON、client jar、libraries、assets、arguments。
 - Fabric/Quilt：官方 meta profile，再复用本地版本准备。
 - NeoForge/Forge：官方 installer 的 headless `--installClient`；安装器必须取得并校验 SHA-256，获取失败时不回退到 SHA-1。版本目录和 `launcher_profiles.json` 纳入事务。
+- NeoForge 从安装清单和启动清单中提取支持的依赖。针对 [LegacyInstaller 的映射缓存](https://github.com/neoforged/LegacyInstaller/blob/main/src/main/java/net/minecraftforge/installer/actions/PostProcessors.java)，将 Mojang 清单校验通过的映射放入单独的临时 ZIP，以类路径资源方式提供。安装器可跳过 `DOWNLOAD_MOJMAPS` 的重复网络请求，原安装器保持不变。
 
 当前没有 `LoaderProvider` trait。规划中的 trait 必须建立在现有具体函数和 `InstalledVersion` 上，而不是虚构已存在的统一接口。
 
@@ -330,6 +333,10 @@ Pending ──start──> Running ──complete──> Completed
 Tauri 启动前会验证服务器账户/设备证明、刷新微软令牌、同步 `options.txt` 游戏偏好，并生成 `--quickPlayMultiplayer` 或服务器参数。`BusyGuard` 会随 `Child` 移入进程等待线程，游戏退出后才释放 busy；随后发送带 `pid` 和 `startedAt` 的 `launcher://exited`。
 
 ### 9.4 版本目录、模组与 Modrinth
+
+桌面启动前通过 `diagnosis::inspect_launch_mods` 读取当前实例的启用文件与兼容性报告。缓存仅保留最近一次检查，键包含实例、环境、模组路径、大小与修改时间。任务页手动检查强制重新扫描。原实例退出码正常、无崩溃证据且清单未变化时，原子更新实例状态目录下的 `.mossbridge/last-clean-mods.json`。清单只保存文件路径、模组 ID、版本、摘要和环境标识。
+
+副本预览与启动都使用同一份 `LaunchIndex` 计算新增阻断项。后端只接受当前清单中的文件，复制时检查路径、链接、文件变化与摘要。排查副本使用临时游戏目录，保留运行库引用，跳过服务器账户、自动进服、原存档备份和性能历史写入。子进程退出后先分析副本日志，再清理目录。出现新存档或无法确认存档目录为空时保留副本。副本提供文件隔离，不是操作系统沙箱。
 
 创建普通实例时，`CreateInstanceDialog.tsx` 通过 Tauri 命令读取真实目录，而不是使用硬编码版本列表：
 
