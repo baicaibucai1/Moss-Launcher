@@ -142,7 +142,7 @@ async function check(width, height, dark) {
   console.log("PASS", width, height, dark ? "dark" : "light");
 }
 
-async function checkDesktopEvents() {
+async function checkDesktopEvents(benchmark = false) {
   const page = await isolatedPage(900, 640);
   await page.addInitScript(() => {
     const instance = {
@@ -152,6 +152,8 @@ async function checkDesktopEvents() {
       memoryMb: 4096, jvmArgs: [], gameArgs: [], isolation: "full", managedFilesVersion: 0,
       installState: "ready", installedVersionId: "neoforge-21.1.268",
     };
+    const failedInstance = { ...instance, id: "retry-target", name: "另一个实例", active: false,
+      installState: "failed", installedVersionId: null };
     const callbacks = [];
     const events = {};
     window.writes = 0;
@@ -170,27 +172,226 @@ async function checkDesktopEvents() {
           case "get_launcher_status":
             return { launcherVersion: "0.1.4", dataRoot: "test", installRoot: "test",
               instanceId: instance.id, instanceName: instance.name, instanceServer: instance.server,
-              instanceAutoJoin: false, javaVersion: "21", javaRequiredMajor: 21, gameVersion: "1.21.1" };
-          case "get_instances": return { activeId: instance.id, installRoot: "test", instances: [instance] };
+              instanceAutoJoin: false, javaPath: "test-java", javaVersion: "21", javaRequiredMajor: 21, gameVersion: "1.21.1" };
+          case "inspect_launch_mods":
+            return { key: "mod-key", files: ["first", "second", "api", "other"].map(id =>
+              ({ path: "mods/" + id + ".jar", ids: [id], version: "1", sha256: id })),
+              issues: [], rendering: window.clean ? [] : [["mods/first.jar", "mods/second.jar"]],
+              baseline: 1700000000000, added: ["mods/first.jar"], changed: [], removed: ["mods/old.jar"] };
+          case "preview_mod_trial":
+            return args.disabled.includes("mods/api.jar") ?
+              [{ modId: "other", relatedModId: "api", message: "缺少前置 api" }] : [];
+          case "launch_game":
+            window.launched = args.request;
+            return { pid: 2000, startedAt: ++window.launchNumber };
+          case "friend_room": return window.mockRoom ?? null;
+          case "start_friend_room":
+            window.roomStarted = (window.roomStarted || 0) + 1;
+            window.mockRoom = {
+              id: window.roomStarted, sessionId: window.roomStarted, phase: "ready", engine: "iroh",
+              host: false, hostName: "Alex", members: ["Alex", "Guest"], address: "127.0.0.1:30001",
+              message: "", route: "direct", rttMs: 15, pingMs: 39, probes: 3, missed: 0, retries: 0,
+            };
+            if (window.roomStarted === 2) {
+              window.mockRoom = { ...window.mockRoom, id: 3, engine: "terracotta", fallback: true, route: null, rttMs: null };
+            }
+            return window.mockRoom;
+          case "friend_mod_plan":
+            if (window.mockRoom.fallback) return null;
+            return { game: "1.21.1", loader: instance.loader, compatible: true, missing: [],
+              extras: args.instanceId === "temp-id" ? [] : ["Other 1.0"], total: 1 };
+          case "leave_friend_room":
+            window.leftSession = args.id;
+            window.mockRoom = null;
+            return;
+          case "list_minecraft_versions": return { versions: [{ id: "1.21.1" }] };
+          case "list_loader_versions": return [{ version: "21.1.268", gameVersion: "1.21.1" }];
+          case "create_game_instance":
+            window.tempRequest = args.request;
+            return { ...instance, ...args.request, id: "temp-id", gameRoot: "isolated" };
+          case "switch_instance": return instance;
+          case "get_instances": return { activeId: instance.id, installRoot: "test", instances: [instance, failedInstance] };
+          case "instance_library":
+            return { warnings: [], worlds: ["world"], invalid: 0, automatic: false, backups: ["first", "second"].map((id, index) => ({
+              id, kind: "snapshot", reason: "manual", created: 1700000000000 - index * 10000, bytes: 1024, reused: 512,
+              preferences: { memoryMode: "manual", memoryMb: 6144, windowSize: "1600×900" },
+            })) };
+          case "preview_snapshot":
+            return { token: args.compare ? null : "current-stamp", launch: ["窗口大小 · 默认 → 1600×900"], groups: [
+              { part: "mods", add: 1, change: 0, remove: 0, examples: ["补回 · mods/example.jar"], fields: [] },
+              { part: "graphics", add: 0, change: 1, remove: 0, examples: ["替换 · options.txt"], fields: ["渲染距离 · 12 → 8"] },
+            ] };
+          case "manage_instance_files":
+            window.restoreRequest = args;
+            return "已从测试快照恢复";
+          case "install_instance":
+            window.retried = args.instanceId;
+            return Object.assign(failedInstance, { installState: "ready", installedVersionId: instance.installedVersionId });
           case "get_account_status": return { configured: false, profile: null };
-          case "get_system_memory": return { installedMb: 16384, totalMb: 16384, availableMb: 9000 };
+          case "get_system_memory":
+            window.memoryReads = (window.memoryReads || 0) + 1;
+            return { installedMb: 16384, totalMb: 16384, availableMb: 9000 };
           case "list_server_accounts": return { accounts: [], activeCliUrl: null };
           case "list_tasks": case "list_instance_mod_counts": return [];
           case "get_instance_preferences": return {};
+          case "change_distance_trial":
+            window.trialRequest = args;
+            return;
+          case "performance_overview": {
+            const sample = { gpu: window.gpu || "Test RTX 4070", distance: 10, intervalMs: 10000,
+              fps: 60, low: 32, heapMb: 3000, maxHeapMb: 4096, gcMs: 20, entities: 40, chunks: 99 };
+            const summary = { windows: 9, activeMs: 90000, fps: 55, low: 25, p99: 38, stalls: 3,
+              worstMs: 198, worstAt: 3, worstChunks: 123, worstEntities: 42, gcMs: 1030,
+              peakHeap: 3850, pressure: 0, slow: 4, cpuHot: 1, gpuHot: 2, cpuWindows: 9,
+              gpuWindows: 5, chunkSpikes: 0, reductions: 1, recoveries: 0, titleMs: 31500, mods: ["test@2"] };
+            const run = { endedAt: 1700200000, duration: 130, heapLimit: 4096, cpuSeconds: 199, peakMb: 5800,
+              sample: { ...sample, summary }, adaptive: true };
+            return { plan: null, token: "demo", values: Array(6).fill(null), gpus: [sample.gpu],
+              cpu: "Test", threads: 8, available: 9000, total: 16384, mods: 30, last: run,
+              cards: [{ name: "Test GPU", dedicated: 6144, shared: 8192 }],
+              displays: [{ width: 1920, height: 1080, hz: 120, primary: true }],
+              experiment: { state: window.trialRequest?.proposal ? "testing" : "ready",
+                proposal: window.trialRequest?.proposal ? undefined : "test-key",
+                original: 12, cap: 10, base: { low: 21 }, count: 0 },
+              history: [run, { ...run, endedAt: 1700100000, sample: { ...sample,
+                summary: { ...summary, mods: ["test@1"], fps: 40 } } },
+                { ...run, endedAt: 1700000000, sample }, { ...run, endedAt: 1699990000, sample: null }] };
+          }
+          case "list_instance_mods": return { mods: window.testMods ?? [], warnings: [] };
+          case "analyze_instance_mods": return { issues: [] };
+          case "list_modrinth_project_versions": return [{ id: args.projectId === "5XsC9NVt" ? "BBs14dQP" : "jWmuRsaI",
+            projectId: args.projectId, gameVersions: ["1.21.1"], loaders: ["neoforge"], versionType: "alpha",
+            versionNumber: "test-alpha", files: [{ primary: true, size: 555 }] }];
+          case "plan_mod_batch": window.plan = args.items; throw Error("模拟冲突，停止安装");
+          case "install_mod_batch": window.installRequested = true; throw Error("unexpected install");
           default: return null;
         }
       },
     };
+    window.launchNumber = 0;
+    window.exitGame = success => events["launcher://exited"]({ payload: {
+      instanceId: instance.id, instanceName: instance.name, pid: 2000, startedAt: window.launchNumber,
+      success, code: success ? 0 : 1, crash: success ? null : {
+        title: "模拟崩溃", cause: "from mod first", advice: "检查模组", evidence: ["first.jar"], source: "test"
+      }
+    } });
     const task = { id: "a1", kind: "java-install", phase: "download", completedSteps: 1, totalSteps: 2,
       completedBytes: 7, totalBytes: 12, speedBps: 10, startedAtMs: Date.now() };
     window.emitTask = failed => events["launcher://task"]({ payload: {
       ...task, status: failed ? "failed" : "running", finishedAtMs: failed ? Date.now() : null,
       error: failed ? { code: "network", message: "模拟网络失败" } : null,
     } });
+    window.emitInstall = (id, status, instanceId = failedInstance.id) => events["launcher://task"]({ payload: {
+      ...task, id, instanceId, kind: "game-install", status, startedAtMs: Date.now(), finishedAtMs: Date.now(),
+      recovery: { switches: 1, resumedBytes: 262144, repairedFiles: 2 },
+      error: status === "failed" ? { code: "network", message: "依赖下载超时" } : null,
+    } });
   });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const metrics = async () => Object.fromEntries((await cdp.send("Performance.getMetrics")).metrics.map(m => [m.name, m.value]));
   await page.goto(origin);
   await page.waitForSelector(".app-shell:not(.app-booting)");
+  const readyMs = Math.round(await page.evaluate(() => performance.now()));
   const click = name => page.getByRole("button", { name, exact: true }).last().click();
+  if (benchmark) {
+    await page.waitForTimeout(800);
+    const idle = await metrics();
+    await page.waitForTimeout(5000);
+    const end = await metrics();
+    await page.evaluate(() => {
+      window.testMods = Array.from({ length: 1000 }, (_, n) => ({
+        name: "Synthetic " + n, modId: "test" + n, size: 500, enabled: true,
+        fileName: n + ".jar", relativePath: "mods/" + n + ".jar", authors: ["Mock"], source: "local",
+      }));
+    });
+    // Time from the actual click to the rendered first page, excluding locator retries.
+    await page.evaluate(() => {
+      document.addEventListener("click", () => {
+        const start = performance.now();
+        const check = () => {
+          if (document.querySelectorAll(".mods-list .mod-row").length === 50) {
+            window.listOpenMs = Math.round(performance.now() - start);
+          } else requestAnimationFrame(check);
+        };
+        requestAnimationFrame(check);
+      }, { capture: true, once: true });
+    });
+    await click("模组管理");
+    const rows = page.locator(".mods-list .mod-row");
+    await rows.nth(49).waitFor();
+    await page.waitForFunction(() => window.listOpenMs !== undefined);
+    const openMs = await page.evaluate(() => window.listOpenMs);
+    assert.equal(await rows.count(), 50);
+    const list = await metrics();
+    await click("下一页");
+    await rows.first().getByText("Synthetic 50", { exact: true }).waitFor();
+    const search = performance.now();
+    await page.getByLabel("搜索已安装模组").fill("test999");
+    await rows.first().getByText("Synthetic 999", { exact: true }).waitFor();
+    assert.equal(await rows.count(), 1);
+    const searchMs = Math.round(performance.now() - search);
+    console.log(JSON.stringify({ readyMs, idleTaskMs: Math.round(1000 * (end.TaskDuration - idle.TaskDuration)),
+      idleHeapMiB: +(end.JSHeapUsedSize / 1048576).toFixed(1), openMs, searchMs, listNodes: list.Nodes }));
+    await page.close();
+    return;
+  }
+  await click("启动游戏");
+  await page.getByText("启动前检查", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.launchNumber), 0);
+  await click("二分排查");
+  await page.setViewportSize({ width: 760, height: 520 });
+  const query = page.getByRole("searchbox", { name: "筛选排查模组" });
+  await query.fill("api");
+  assert.equal(await page.locator(".diagnosis-files label").count(), 1);
+  await query.fill("");
+  assert.equal(await page.locator(".modal-body").evaluate(el => el.scrollWidth > el.clientWidth + 2), false);
+  await page.getByText("未发现新增的阻断项。").waitFor();
+  await page.getByRole("checkbox", { name: /api.jar/ }).check();
+  await page.getByText("缺少前置 api").waitFor();
+  assert.ok(await page.getByRole("button", { name: "启动排查副本" }).isDisabled());
+  await click("恢复所需前置");
+  await click("启动排查副本");
+  await page.waitForFunction(() => window.launchNumber === 1);
+  assert.deepEqual(await page.evaluate(() => window.launched.modSelection),
+    { key: "mod-key", disabled: ["mods/first.jar", "mods/second.jar"] });
+  assert.equal(await page.evaluate(() => window.launched.server), null);
+  await page.evaluate(() => window.exitGame(true));
+  await click("没有重现");
+  await page.getByText(/第 2 轮 · 候选 2 项/).waitFor();
+  await click("启动排查副本");
+  await page.waitForFunction(() => window.launchNumber === 2);
+  await page.evaluate(() => window.exitGame(false));
+  await click("仍然重现");
+  await page.getByText("已缩小到一个候选").waitFor();
+  await click("撤销上一轮");
+  await click("全部恢复");
+  assert.equal(await page.locator(".diagnosis-files input:checked").count(), 0);
+  await click("结束排查");
+  await page.setViewportSize({ width: 900, height: 640 });
+  await click("启动游戏");
+  await click("仍然启动一次");
+  await page.waitForFunction(() => window.launchNumber === 3);
+  assert.equal(await page.evaluate(() => window.launched.modSelection.disabled), undefined);
+  await page.evaluate(() => window.exitGame(false));
+  await click("排查模组");
+  await page.getByText(/日志提及/).first().waitFor();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.clean = true; });
+  await click("启动游戏");
+  await page.waitForFunction(() => window.launchNumber === 4);
+  await page.locator(".compact-game").waitFor();
+  const reads = await page.evaluate(() => window.memoryReads);
+  await page.waitForTimeout(5200);
+  assert.equal(await page.evaluate(() => window.memoryReads), reads);
+  await click("展开完整首页");
+  await page.locator(".compact-game").waitFor({ state: "hidden" });
+  await page.evaluate(() => window.exitGame(true));
+  await page.waitForFunction(previous => window.memoryReads > previous, reads);
+  await click("下载与任务");
+  await click("模组诊断");
+  await page.getByText("静态检查未发现明显冲突").waitFor();
+  await page.keyboard.press("Escape");
   await click("设置");
   await click("服务器");
   const address = page.locator(".binding-form input[type=text]");
@@ -213,18 +414,130 @@ async function checkDesktopEvents() {
   await page.locator(".nav-progress").waitFor();
   await page.evaluate(() => window.emitTask(true));
   await click("查看任务");
+  await page.getByText("待恢复的安装", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "继续安装", exact: true }).waitFor();
   await page.getByRole("tab", { name: "失败/取消", selected: true }).waitFor();
   await page.getByText(/模拟网络失败/).first().waitFor();
+  await page.evaluate(() => window.emitInstall("missing", "failed", "deleted"));
+  assert.equal(await page.getByRole("button", { name: "重试安装" }).count(), 0);
+  await page.evaluate(() => window.emitInstall("b1", "failed"));
+  await page.getByText("安装游戏 · 另一个实例", { exact: true }).waitFor();
+  await page.getByText("待恢复的安装", { exact: true }).waitFor({ state: "hidden" });
+  await page.getByText("自动换源 1 次 · 续传节省 256 KiB · 已修复 2 个文件").first().waitFor();
+  await click("下载设置");
+  await page.locator('.settings-nav [aria-current=true][aria-label="下载设置"]').waitFor();
+  await click("下载与任务");
+  await click("重试安装");
+  await page.waitForFunction(() => window.retried === "retry-target");
+  await page.evaluate(() => window.emitInstall("b2", "completed"));
+  await page.getByText(/已有更新的安装任务/).waitFor();
+  assert.equal(await page.getByRole("button", { name: "重试安装" }).count(), 0);
   await click("检查 Java 环境");
   await page.locator('.settings-nav [aria-current=true][aria-label="运行环境"]').waitFor();
+  await click("首页");
+  await click("实例管理");
+  await click("性能优化");
+  await page.getByText("显卡、显示器与上次负载").click();
+  await page.getByText(/主屏 · 1920 × 1080 · 120 Hz/).waitFor();
+  await click("开始视距试验");
+  await click("撤销视距限制");
+  await page.waitForFunction(() => window.trialRequest?.proposal === null);
+  await click("游戏报告");
+  await page.getByText(/最长一帧 198/).waitFor();
+  await page.getByText("+15.0", { exact: true }).waitFor();
+  await page.locator(".report-changes summary").click();
+  await page.getByText(/新增或升级 · test@2/).waitFor();
+  const record = page.locator(".report-picker select").first();
+  await record.selectOption("2");
+  await page.getByText(/旧版报告/).waitFor();
+  await record.selectOption("3");
+  await page.getByText(/本次只有进程统计/).waitFor();
+  await click("超分与插帧");
+  const generate = page.getByRole("checkbox", { name: /同时安装 Wisteria/ });
+  await generate.check();
+  await click("检查超分与插帧安装计划");
+  await page.getByText(/模拟冲突，停止安装/).first().waitFor();
+  assert.deepEqual(await page.evaluate(() => window.plan.map(p => [p.versionId, p.includeAlpha])),
+    [["jWmuRsaI", true], ["BBs14dQP", true]]);
+  assert.equal(await page.evaluate(() => !!window.installRequested), false);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.testMods = [{ modId: "wisteria", enabled: false, fileName: "wisteria.jar" }]; });
+  await click("检查超分与插帧安装计划");
+  await page.getByText(/不会自动覆盖/).waitFor();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { window.gpu = "Radeon RX 7800 XT"; });
+  await click("实例管理");
+  await click("超分与插帧");
+  await generate.waitFor();
+  assert.ok(await generate.isDisabled());
+  await page.keyboard.press("Escape");
+  await click("实例列表");
+  await page.getByRole("button", { name: "实例维护", exact: true }).first().click();
+  await click("快照与回退");
+  const preview = () => page.getByRole("button", { name: "比较与恢复", exact: true }).first().click();
+  await preview();
+  await page.getByText(/模组 · 补回 1/).click();
+  await page.getByText("补回 · mods/example.jar").waitFor();
+  await page.getByLabel("对比基准").selectOption("second");
+  await page.getByText(/正在比较两份快照/).waitFor();
+  assert.equal(await page.getByLabel("恢复范围").count(), 0);
+  await page.getByLabel("对比基准").selectOption("");
+  await page.getByLabel("恢复范围").selectOption("graphics");
+  await click("确认恢复画质六项");
+  await page.getByText("已从测试快照恢复").waitFor();
+  const request = await page.evaluate(() => window.restoreRequest);
+  assert.equal(request.operation.selection.token, "current-stamp");
+  assert.equal(request.operation.selection.part, "graphics");
+  assert.equal(request.operation.id, "first");
+  await preview();
+  await page.getByLabel("恢复范围").selectOption("launch");
+  await click("确认恢复启动偏好");
+  await page.waitForFunction(() => {
+    const id = window.restoreRequest.instanceId;
+    return JSON.parse(localStorage.getItem("mossbridge-instance-preferences:" + id) || "{}").memoryMb === 6144;
+  });
+  await page.keyboard.press("Escape");
+  await click("好友联机");
+  const code = page.locator(".friends input[placeholder^='U/']");
+  await code.fill("MOSS-A-1-synthetic");
+  await page.getByText(/备用线路需手动核对/).waitFor();
+  await click("连接并加入游戏");
+  await page.getByText(/模组差异 · 缺少 0 个 · 额外 1 个/).waitFor();
+  assert.equal(await page.evaluate(() => window.launchNumber), 4);
+  await click("创建临时联机实例");
+  await page.getByText(/临时实例 · 临时联机/).waitFor();
+  const temp = await page.evaluate(() => window.tempRequest);
+  assert.equal(temp.isolation, "modded");
+  assert.equal(temp.loader.version, "21.1.268");
+  assert.equal(temp.server, "");
+  await page.getByText(/世界响应 39 ms/).waitFor();
+  await click("记住「Alex」与当前实例");
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("MOSS-A-1-synthetic")), false);
+  await page.evaluate(() => {
+    window.mockRoom = { ...window.mockRoom, phase: "ended", message: "连接中断", address: null, members: [] };
+  });
+  await click("重新连接");
+  await page.waitForFunction(() => window.roomStarted === 2);
+  await page.getByText(/请手动核对环境并加入/).waitFor();
+  await page.getByText(/该邀请码没有提供模组清单/).waitFor();
+  assert.equal(await page.evaluate(() => window.launchNumber), 4);
+  await click("退出房间");
+  await page.getByText("常用好友", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.leftSession), 2);
+  await click("移除");
+  await page.getByText("常用好友", { exact: true }).waitFor({ state: "hidden" });
   await page.close();
   console.log("PASS desktop IPC simulation");
 }
 
 try {
-  await check(760, 520, true);
-  await check(1160, 760, false);
-  await checkDesktopEvents();
+  if (process.argv.includes("--bench")) {
+    for (let i = 0; i < 3; i++) await checkDesktopEvents(true);
+  } else {
+    await check(760, 520, true);
+    await check(1160, 760, false);
+    await checkDesktopEvents();
+  }
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();
