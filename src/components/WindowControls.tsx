@@ -23,7 +23,7 @@ export function WindowControls({ enabled }: { enabled: boolean }) {
   };
 
   return (
-    <div className="window-controls" data-no-drag-region="" role="group" aria-label="窗口控制">
+    <div className="window-controls" data-tauri-drag-region="false" role="group" aria-label="窗口控制">
       <button
         className="window-control"
         type="button"

@@ -42,6 +42,10 @@
 
 ## 开发与回归
 
+桌面版顶栏高 44 个 CSS 像素。品牌、后退和前进、主导航靠左，账户与窗口按钮靠右，所有按钮排在同一行。中间空白可拖动，双击可最大化或还原。窄窗口优先收起账户名和任务百分比，保留头像与任务数量。WebView2 使用 `app-region: drag` 识别标题栏，所有按钮和窗口控制区显式排除。保留 Tauri 的拖动标记作为兼容路径。打开模态框时停用背景的原生拖动区域。
+
+Windows 上可在运行下方交互脚本前，将 `MOSS_CAPTION_FIXTURE` 设置为临时目录内尚不存在的 JSON 文件路径。脚本会导出模拟桌面的顶栏结构、拖动范围和按钮坐标。随后在同一终端执行 `cargo test -p mossbridge-app --test window_caption --locked --offline -- --ignored --nocapture`。测试使用刚构建的 CSS、临时配置目录和不显示窗口的 WebView2，按物理像素检查标题栏与按钮的命中区域。测试结束后删除该 JSON 文件。此检查不移动真实桌面窗口。
+
 - 由 `src/hooks/useWorkspace.ts` 管理窗口内导航、草稿与通知。业务状态由 `useLauncherState` 和后端提供。临时草稿按实体 ID 隔离，禁止把敏感信息拼入路由。
 - 对话框使用 `Primitives.Modal` 的 `dirty` 和 `closeDisabled`。新表单应先明确自动保存或显式提交，成功、失败和空状态各给一条可用路径。
 - 在项目根目录运行 `pnpm build` 后，使用可解析 Playwright 且已安装 Chromium 的 Node 环境执行 `node tools/ui/interaction-smoke.mjs`。可用环境变量 `MOSS_TEST_CHROMIUM` 指定无头浏览器路径。

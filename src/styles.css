@@ -184,40 +184,34 @@ a {
 .app-header { position: relative; flex: none; user-select: none; }
 .header-content {
   display: flex;
-  width: var(--content-width);
-  height: clamp(74px, 12vh, 110px);
-  margin-inline: auto;
+  height: 44px;
+  padding-left: 14px;
   align-items: center;
-  justify-content: space-between;
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  box-shadow: inset 0 -1px color-mix(in srgb, var(--border) 66%, transparent);
 }
-.app-header:has(.window-controls) .header-content { padding-top: 24px; min-height: 74px; }
 .brand, .top-nav, .nav-item, .home-link { display: flex; align-items: center; }
-.brand { gap: 9px; }
-.brand-mark { width: 35px; transition: transform .3s var(--ease); }
-.brand-word { width: 72px; translate: 0 2px; }
-.home-link { height: 44px; }
+.brand { gap: 6px; }
+.brand-mark { width: 23px; transition: transform .3s var(--ease); }
+.brand-word { width: 49px; translate: 0 1px; }
+.home-link { height: 32px; margin-right: 14px; }
 .home-link:hover .brand-mark { transform: rotate(-9deg); }
-.top-nav { gap: 4px; }
+.top-nav { flex: 1; min-width: 0; align-self: stretch; gap: 2px; margin-inline: 8px; }
 .nav-item {
   position: relative;
-  gap: 8px;
+  gap: 6px;
   justify-content: center;
-  height: 38px;
-  min-width: 38px;
-  padding-inline: 9px;
-  border-radius: var(--radius-md);
+  height: 32px;
+  padding-inline: 10px;
+  border-radius: 6px;
+  font-size: 14px;
+  white-space: nowrap;
   font-weight: 500;
   transition: background .16s ease;
 }
-.nav-item:hover, .nav-item[aria-current] { background: var(--accent-soft); }
-.nav-item[aria-current]::after {
-  content: "";
-  position: absolute;
-  inset: auto 9px 0;
-  height: 2px;
-  background: var(--orange);
-}
-.nav-item > svg { width: 19px; height: 19px; }
+.nav-item:hover { background: var(--accent-soft); }
+.nav-item[aria-current=page] { color: var(--highlight); background: var(--selection); }
+.nav-item > svg { width: 16px; height: 16px; }
 .nav-count, .nav-dot {
   position: absolute;
   right: 1px;
@@ -230,24 +224,32 @@ a {
   border-radius: 8px;
 }
 .nav-dot { height: 8px; background: var(--orange); }
-.account-link { margin-left: 14px; gap: 10px; }
-.account-link::before { content: ""; height: 26px; width: 1px; position: absolute; left: -7px; background: var(--border); }
-.account-link .player-portrait, .account-link .server-account-head { width: 28px; height: 28px; border-radius: 4px; }
-.account-link .server-account-head img { width: 224px; height: 224px; transform: translate(-28px, -28px); }
-.player-name { max-width: 14ch; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 15px; font-weight: 400; }
+.account-link { min-width: 36px; gap: 8px; padding-inline: 7px; }
+.player-name { max-width: 14ch; text-overflow: ellipsis; overflow: hidden; font-size: 13px; font-weight: 400; }
+.window-drag-strip {
+  flex: 1;
+  align-self: stretch;
+  min-width: 64px;
+}
+/* WebView2 handles these as native caption hits before DOM mouse events.
+   Keep the Tauri drag attributes for runtimes without non-client regions. */
+#root:not([inert]) .window-drag-strip[data-tauri-drag-region],
+#root:not([inert]) .app-header[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.app-header button, .window-controls {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
 .window-controls {
-  position: absolute;
-  top: 0;
-  right: 0;
-  z-index: 2;
   display: flex;
-  gap: 1px;
+  align-self: stretch;
 }
 
 .window-control {
   display: grid;
-  width: 42px;
-  height: 30px;
+  width: 44px;
   padding: 0;
   place-items: center;
   color: var(--text-soft);
@@ -2981,7 +2983,6 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
     --space-5: 16px;
     --space-6: 18px;
   }
-  .header-content { height: 70px; }
   .app-main { padding-block: 8px 14px; }
   .settings-nav-item { padding-inline: 8px; gap: 4px; }
   .modal-backdrop { padding: 12px; }
@@ -2993,12 +2994,6 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
 
 @media (max-width: 780px) {
   :root { --content-width: 90%; }
-  .nav-label, .player-name { display: none; }
-  .top-nav { gap: 0; }
-  .brand { gap: 7px; }
-  .brand-mark { width: 29px; }
-  .brand-word { width: 60px; }
-  .header-content { height: 68px; }
   .app-main { padding-top: 0; }
 
   .settings-nav-item {
@@ -3028,7 +3023,6 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
 }
 
 @media (max-width: 620px) {
-  .top-nav .nav-item[aria-label="首页"] { display: none; }
   .section-card { padding-top: var(--space-4); }
   .notice { flex-wrap: wrap; }
   .notice-body { flex-basis: 75%; }
@@ -3052,15 +3046,6 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
     flex-direction: column;
     align-items: flex-start;
   }
-}
-
-@media (max-width: 415px) {
-  .brand-word { width: 50px; }
-  .brand-mark { width: 24px; }
-  .brand { gap: 4px; }
-  .nav-item { min-width: 32px; padding: 0 5px; }
-  .account-link { margin: 0 -5px 0 7px; }
-  .account-link::before { left: -4px; }
 }
 
 @media (prefers-contrast: more) {

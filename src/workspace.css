@@ -1,8 +1,7 @@
 /* The shell owns navigation and feedback. Content views own their scroll areas. */
 .app-main:focus { outline: none; }
-.workspace-start, .workspace-history, .workspace-history button,
+.workspace-history, .workspace-history button,
 .binding-actions, .discard-strip, .workspace-feedback { display: flex; align-items: center; }
-.workspace-start { gap: clamp(12px, 2vw, 26px); }
 .workspace-history { gap: 2px; }
 .workspace-history button {
   width: 31px; height: 32px; justify-content: center; border-radius: var(--radius-md); color: var(--text-soft);
@@ -11,10 +10,6 @@
 .workspace-history button:disabled { opacity: .28; cursor: default; }
 .workspace-history svg { width: 17px; height: 17px; }
 .workspace-history button:first-child svg { transform: rotate(180deg); }
-.top-nav .nav-item { font-size: 14px; white-space: nowrap; }
-.top-nav .nav-item[aria-current=page] { color: var(--highlight); background: var(--selection); }
-.top-nav .nav-item[aria-current=page]::after { display: none; }
-.top-nav .nav-label { display: inline; }
 .nav-progress { font-size: 12px; color: var(--highlight); font-variant-numeric: tabular-nums; }
 .nav-progress + .nav-count { display: none; }
 .nav-count { background: var(--highlight); color: var(--surface); }
@@ -105,26 +100,24 @@ button[aria-busy=true] { cursor: progress; }
 .page-settings .settings-nav-item.is-active strong { font-weight: 650; }
 .page-settings .settings-panel > .section-card { min-width: 0; }
 @media (max-width: 996px) {
-  .top-nav .nav-item { min-width: auto; gap: 6px; padding-inline: 8px; }
+  .top-nav .nav-item { padding-inline: 7px; }
   .top-nav .player-name { max-width: 8ch; }
-  .workspace-start { gap: 10px; }
+  .home-link { margin-right: 7px; }
   .page-instances .instance-row-statuses { max-width: 32%; }
 }
 @media (max-width: 885px) {
   .top-nav .player-name, .top-nav .nav-progress { display: none; }
   .nav-progress + .nav-count { display: inline; }
-  .top-nav .nav-item { font-size: 13px; padding-inline: 7px; }
-  .top-nav .nav-item > svg { width: 16px; height: 16px; }
-  .top-nav .nav-item[aria-label="首页"] { display: flex; }
-  .workspace-start .brand-mark { width: 29px; }
-  .workspace-start .brand-word { width: 62px; }
+  .top-nav { margin-inline: 4px; gap: 0; }
+  .top-nav .nav-item { font-size: 13px; gap: 4px; padding-inline: 6px; }
+  .window-control { width: 38px; }
   .app-shell .page-header { align-items: center; flex-wrap: nowrap; }
   .page-settings .settings-nav-item { min-height: 37px; }
   .page-settings .settings-nav { padding: 6px; }
   .page-settings .settings-nav-item { padding-inline: 8px; }
 }
 @media (max-width: 720px) {
-  .top-nav .nav-item[aria-label="首页"], .workspace-start .brand-word { display: none; }
+  .home-link .brand-word, .top-nav .nav-item:not(.account-link) > svg { display: none; }
   .app-shell .page-header { flex-wrap: wrap; }
   .app-shell .page-settings .settings-layout { display: flex; align-items: stretch; }
   .page-settings .settings-nav { position: static; }
@@ -132,7 +125,9 @@ button[aria-busy=true] { cursor: progress; }
   .page-settings .settings-nav-item { gap: 6px; }
 }
 @media (max-width: 580px) {
+  .top-nav .nav-item:not(.account-link) > svg { display: block; }
   .top-nav .nav-label { display: none; }
+  .window-drag-strip { min-width: 24px; }
   .workspace-search { width: min(100%, 255px); }
 }
 @media (prefers-reduced-motion: reduce) {

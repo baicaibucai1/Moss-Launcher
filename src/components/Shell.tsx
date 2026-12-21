@@ -1,5 +1,3 @@
-import type { MouseEvent } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { LauncherController } from "../hooks/useLauncherState";
 import type { PageId } from "../types";
 import { Brand } from "./Brand";
@@ -34,20 +32,9 @@ export function LauncherHeader({ controller, accountBook, page, onNavigate, prev
     ? taskPhaseLabel(controller.activeTask.phase) + (progress == null ? "" : " · " + Math.floor(progress) + "%")
     : "";
 
-  function drag(event: MouseEvent<HTMLElement>) {
-    if (!tauriRuntime || event.button !== 0 ||
-      (event.target instanceof Element && event.target.closest("button, [data-no-drag-region]"))) return;
-    event.preventDefault();
-    const window = getCurrentWindow();
-    if (event.detail === 2) void window.toggleMaximize();
-    else void window.startDragging();
-  }
-
   return (
-    <header className="app-header" onMouseDown={drag}>
-      {tauriRuntime && <WindowControls enabled />}
+    <header className="app-header" data-tauri-drag-region={tauriRuntime ? "deep" : undefined}>
       <div className="header-content">
-        <div className="workspace-start">
         <button className="home-link" type="button" onClick={() => onNavigate("overview")}
           aria-label="Moss 启动器首页" title="返回首页" aria-current={page === "overview" ? "page" : undefined}>
           <Brand />
@@ -57,7 +44,6 @@ export function LauncherHeader({ controller, accountBook, page, onNavigate, prev
             disabled={!previous} onClick={() => onNavigate(-1)}><ChevronRightIcon /></button>
           <button type="button" aria-label="前进" title={next ? "前往" + pageTitles[next] + " (Alt + →)" : "前进"}
             disabled={!next} onClick={() => onNavigate(1)}><ChevronRightIcon /></button>
-        </div>
         </div>
         <nav className="top-nav" aria-label="主导航">
           {navigation.map(({ id, label, icon: Icon }) => (
@@ -71,12 +57,14 @@ export function LauncherHeader({ controller, accountBook, page, onNavigate, prev
               {id === "settings" && updateInfo && <span className="nav-dot" title="有可用更新" />}
             </button>
           ))}
+          <div className="window-drag-strip" data-tauri-drag-region={tauriRuntime ? "" : undefined} aria-hidden="true" />
           <button className="nav-item account-link" type="button" onClick={() => onNavigate("account")}
             aria-label="账户" title={`账户 · ${current?.name ?? "未选择账户"}`} aria-current={page === "account" ? "page" : undefined}>
             {current ? <SkinFace skin={skinFor(current)} /> : <UserIcon />}
             <span className="player-name">{current?.name ?? "账户"}</span>
           </button>
         </nav>
+        {tauriRuntime && <WindowControls enabled />}
       </div>
     </header>
   );

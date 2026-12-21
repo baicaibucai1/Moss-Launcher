@@ -157,11 +157,16 @@ async function checkDesktopEvents(benchmark = false) {
     const callbacks = [];
     const events = {};
     window.writes = 0;
+    window.windowCommands = [];
     window.__TAURI_INTERNALS__ = {
       transformCallback: fn => callbacks.push(fn) - 1,
       unregisterCallback: () => {},
       async invoke(command, args) {
         switch (command) {
+          case "plugin:window|start_dragging":
+          case "plugin:window|internal_toggle_maximize":
+            window.windowCommands.push(command);
+            return;
           case "plugin:event|listen":
             events[args.event] = callbacks[args.handler];
             return args.handler;
@@ -294,6 +299,73 @@ async function checkDesktopEvents(benchmark = false) {
   await page.waitForSelector(".app-shell:not(.app-booting)");
   const readyMs = Math.round(await page.evaluate(() => performance.now()));
   const click = name => page.getByRole("button", { name, exact: true }).last().click();
+  if (!benchmark) {
+    const header = page.locator(".app-header");
+    assert.equal(await header.getAttribute("data-tauri-drag-region"), "deep");
+    assert.equal(await page.locator(".window-controls").getAttribute("data-tauri-drag-region"), "false");
+    for (const [width, height] of [[760, 520], [886, 640], [931, 640], [997, 640], [1160, 760], [1440, 960], [900, 640]]) {
+      await page.setViewportSize({ width, height });
+      const strip = await page.locator(".window-drag-strip").boundingBox();
+      const controls = await page.locator(".window-controls").boundingBox();
+      assert.ok(strip.width >= 64 && strip.y === 0 && strip.height === 44, JSON.stringify(strip));
+      assert.equal(controls.height, strip.height);
+      assert.equal(controls.x + controls.width, width);
+      const crowded = await header.evaluate(el => {
+        const name = el.querySelector(".player-name");
+        const original = name.textContent;
+        const progress = document.createElement("span");
+        progress.className = "nav-progress";
+        progress.textContent = "100%";
+        el.querySelector('button[aria-label="下载与任务"]').append(progress);
+        name.textContent = "LongPlayerName16";
+        const controls = el.querySelector(".window-controls").getBoundingClientRect();
+        const account = el.querySelector(".account-link").getBoundingClientRect();
+        progress.remove();
+        name.textContent = original;
+        return controls.right === innerWidth && account.right <= controls.left;
+      });
+      assert.ok(crowded, `window controls overflow at ${width}px`);
+      assert.equal(await header.evaluate(el => {
+        const drag = el.querySelector(".window-drag-strip");
+        const area = drag.getBoundingClientRect();
+        if (el.scrollWidth > innerWidth || el.offsetHeight !== area.height) return false;
+        for (let x = Math.ceil(area.left) + 1; x < area.right - 1; x += 8) {
+          for (const y of [1, area.height / 2, area.height - 1]) if (document.elementFromPoint(x, y) !== drag) return false;
+        }
+        return [...el.querySelectorAll("button")].every(button => {
+          const rect = button.getBoundingClientRect();
+          return rect.y + rect.height / 2 === area.height / 2 &&
+            document.elementFromPoint(rect.x + rect.width / 2, area.height / 2)?.closest("button") === button;
+        });
+      }), true);
+    }
+    if (process.env.MOSS_CAPTION_FIXTURE) {
+      const markup = await header.evaluate(el => {
+        const copy = el.cloneNode(true);
+        copy.querySelectorAll("img").forEach(img => img.removeAttribute("src"));
+        const rect = el.querySelector(".window-drag-strip").getBoundingClientRect();
+        const buttons = [...el.querySelectorAll("button")].map(button => {
+          const r = button.getBoundingClientRect();
+          return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+        });
+        return JSON.stringify({ header: copy.outerHTML, buttons,
+          drag: [Math.ceil(rect.left) + 8, Math.floor(rect.right) - 8, rect.height] });
+      });
+      const fs = await import("node:fs/promises");
+      await fs.writeFile(process.env.MOSS_CAPTION_FIXTURE, markup, {flag: "wx"});
+    }
+    // Run the actual locked Tauri event handler when available on the build machine.
+    if (process.env.MOSS_TAURI_DRAG_SCRIPT) {
+      const script = await import("node:fs/promises").then(fs => fs.readFile(process.env.MOSS_TAURI_DRAG_SCRIPT, "utf8"));
+      await page.evaluate(source => (0, eval)(source), script.replaceAll("__TEMPLATE_os_name__", '"windows"'));
+      await page.locator(".window-drag-strip").dblclick();
+      await page.locator(".nav-item svg").first().dispatchEvent("mousedown", {button:0, detail:1});
+      await page.locator(".window-control svg").first().dispatchEvent("mousedown", {button:0, detail:1});
+      await page.locator(".window-drag-strip").click({button:"right"});
+      assert.deepEqual(await page.evaluate(() => window.windowCommands),
+        ["plugin:window|start_dragging", "plugin:window|internal_toggle_maximize"]);
+    }
+  }
   if (benchmark) {
     await page.waitForTimeout(800);
     const idle = await metrics();
