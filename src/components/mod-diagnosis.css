@@ -1,0 +1,54 @@
+.diagnosis {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.diagnosis p { color: var(--muted); margin: 0; }
+.diagnosis-title, .diagnosis-actions, .diagnosis-leads article {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  align-items: center;
+}
+.diagnosis-title, .diagnosis-leads article { justify-content: space-between; }
+.diagnosis-title span, .diagnosis small { display: block; font-size: 12px; color: var(--muted); }
+.diagnosis-issues:empty { display: none; }
+.diagnosis-files, .diagnosis-issues, .diagnosis-leads, .diagnosis-diff {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.diagnosis-issues, .diagnosis-files { overflow-y: auto; max-height: clamp(130px, 28vh, 320px); }
+.diagnosis-issues article, .diagnosis-files label, .diagnosis-diff, .diagnosis-leads { padding: 10px 14px; }
+.diagnosis-issues article + article, .diagnosis-files label + label, .diagnosis-leads article { border-top: 1px solid var(--border); }
+.diagnosis-leads article { margin-top: 8px; padding-top: 8px; }
+.diagnosis-leads article div { flex: 1; min-width: 120px; }
+.diagnosis-files label { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.diagnosis-files label:hover, .diagnosis-files label:has(:checked) { background: var(--accent-soft); }
+.diagnosis-files input { accent-color: var(--orange); }
+.diagnosis-search {
+  min-width: 140px;
+  flex: 1 1 150px;
+  max-width: 260px;
+  margin-left: auto;
+  font: inherit;
+  height: 34px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 0 10px;
+}
+.diagnosis-search:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+@media (max-height: 650px) {
+  .diagnosis { gap: 9px; font-size: 13px; }
+  .diagnosis-files label, .diagnosis-diff, .diagnosis-leads { padding: 7px 10px; }
+  .diagnosis .notice { padding: 9px 12px; }
+  .diagnosis-tools { gap: 6px 10px; }
+}
+.diagnosis-diff summary { cursor: pointer; }
+.diagnosis-diff p { padding-top: 6px; }

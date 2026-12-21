@@ -13,6 +13,7 @@ import { isTerminalTask, taskTitle } from "./lib/tasks";
 import { BOOT_MIN_DURATION_MS } from "./launcher-config";
 
 const CrashDialog = lazy(() => import("./components/CrashDialog").then(m => ({ default: m.CrashDialog })));
+const ModDiagnosisDialog = lazy(() => import("./components/ModDiagnosisDialog"));
 const InstancesPage = lazy(() => import("./pages/InstancesPage").then(m => ({ default: m.InstancesPage })));
 const ActivityPage = lazy(() => import("./pages/ActivityPage").then(m => ({ default: m.ActivityPage })));
 const SettingsPage = lazy(() => import("./pages/SettingsPage").then(m => ({ default: m.SettingsPage })));
@@ -151,6 +152,11 @@ export default function App() {
         onClose={controller.dismissDevicePrompt}
       />
 
+      {controller.diagnosis && controller.activeInstance?.id === controller.diagnosis.instanceId && (
+        <Suspense fallback={<div role="status">正在加载模组检查…</div>}>
+          <ModDiagnosisDialog controller={controller} session={controller.diagnosis} instance={controller.activeInstance} />
+        </Suspense>
+      )}
       {controller.gameCrash && (
         <Suspense fallback={<div role="status">正在加载崩溃报告…</div>}>
           <CrashDialog
@@ -159,6 +165,11 @@ export default function App() {
             instance={controller.instanceList?.instances.find(i => i.id === controller.gameCrash?.instanceId)}
             report={controller.gameCrash.crash}
             code={controller.gameCrash.code}
+            trialFolder={controller.gameCrash.trialFolder}
+            onDiagnose={controller.activeInstance?.id === controller.gameCrash.instanceId ? () => {
+              controller.dismissCrash();
+              void controller.inspectMods(controller.gameCrash?.crash);
+            } : undefined}
             onClose={controller.dismissCrash}
           />
         </Suspense>

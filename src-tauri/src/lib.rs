@@ -2,6 +2,7 @@ mod backups;
 mod commands;
 mod content;
 mod crash;
+mod diagnosis;
 mod friends;
 mod instances;
 mod library;
@@ -46,6 +47,7 @@ pub struct AppState {
     friends: Arc<friends::Friends>,
     launch: Arc<Mutex<Option<ActiveLaunch>>>,
     pending_crash: Arc<Mutex<Option<commands::ExitedPayload>>>,
+    diagnosis: Arc<Mutex<Option<Arc<diagnosis::Index>>>>,
     launch_store_path: Option<PathBuf>,
     busy: Arc<AtomicBool>,
     busy_guard: Arc<Mutex<()>>,
@@ -83,6 +85,7 @@ impl AppState {
             friends: Arc::default(),
             launch: Arc::new(Mutex::new(None)),
             pending_crash: Arc::default(),
+            diagnosis: Arc::default(),
             launch_store_path,
             busy: Arc::new(AtomicBool::new(false)),
             busy_guard: Arc::new(Mutex::new(())),
@@ -672,6 +675,8 @@ pub fn run() {
             mod_wiki::mod_wiki_summary,
             library::list_instance_mods,
             library::analyze_instance_mods,
+            diagnosis::inspect_launch_mods,
+            diagnosis::preview_mod_trial,
             library::preview_mod_changes,
             mod_updates::identify_instance_mods,
             mod_updates::check_mod_updates,

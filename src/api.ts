@@ -1049,6 +1049,7 @@ export interface ModrinthInstallCompatibilityOptions {
 }
 
 export interface LaunchRequest {
+  modSelection?: { key: string; disabled?: string[] };
   username: string;
   memoryMb: number;
   server: string | null;
@@ -1349,6 +1350,7 @@ export interface CrashReport {
   source: string;
 }
 export interface ExitedPayload {
+  trialFolder?: string;
   instanceId: string;
   instanceName: string;
   crash: CrashReport | null;
@@ -2701,6 +2703,26 @@ export function getFriendRoom() {
 
 export function leaveFriendRoom(id: number) {
   return invoke<void>("leave_friend_room", { id });
+}
+
+export interface ModDiagnosis {
+  key: string;
+  files: { path: string; ids: string[]; version: string; sha256: string }[];
+  issues: ModCompatibilityIssue[];
+  incomplete: boolean;
+  rendering: string[][];
+  baseline: number | null;
+  added: string[];
+  changed: string[];
+  removed: string[];
+}
+
+export function inspectLaunchMods(instanceId: string, refresh = false) {
+  return invoke<ModDiagnosis>("inspect_launch_mods", { instanceId, refresh });
+}
+
+export function previewModTrial(instanceId: string, key: string, disabled: string[]) {
+  return invoke<ModCompatibilityIssue[]>("preview_mod_trial", { instanceId, key, disabled });
 }
 
 export async function launchGame(

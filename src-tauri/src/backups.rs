@@ -172,6 +172,7 @@ fn roots(kind: &Kind, world: Option<&str>) -> Result<Vec<String>> {
 // Traversal always starts at hard-coded roots, never paths provided by a manifest.
 #[derive(Default)]
 struct Tree {
+    last_digest: [u8; 32],
     hash: Sha256,
     files: u64,
     bytes: u64,
@@ -227,7 +228,8 @@ impl Tree {
                 size == meta.len() && source.metadata()?.modified()? == meta.modified()?,
                 "备份期间文件发生变化：{relative}"
             );
-            self.hash.update(hash.finalize());
+            self.last_digest = hash.finalize().into();
+            self.hash.update(self.last_digest);
             self.bytes += size;
             self.files += 1;
         }
@@ -236,6 +238,38 @@ impl Tree {
     fn digest(self) -> String {
         hex::encode(self.hash.finalize())
     }
+}
+
+pub(crate) fn copy_trial_files(
+    source: &Path,
+    dest: &Path,
+    mods: impl Iterator<Item = (String, String)>,
+    cancel: &CancelToken,
+) -> Result<()> {
+    let mut tree = Tree::default();
+    for path in CONFIG.iter().copied().chain(["options.txt"]) {
+        tree.visit(source, Some(dest), path, cancel)?;
+    }
+    for (path, digest) in mods {
+        let name = path
+            .strip_prefix("mods/")
+            .context("排查文件不在模组目录中")?;
+        component(name)?;
+        ensure!(
+            name.to_ascii_lowercase().ends_with(".jar"),
+            "排查文件必须为 JAR"
+        );
+        ensure!(
+            metadata(&inspect(source, &path)?)?.is_some_and(|m| m.is_file()),
+            "模组文件已变化，请重新检查"
+        );
+        tree.visit(source, Some(dest), &path, cancel)?;
+        ensure!(
+            hex::encode(tree.last_digest) == digest,
+            "模组在检查后发生变化：{name}"
+        );
+    }
+    Ok(())
 }
 
 fn read_backup(dir: &Path, id: &str, i: &ActiveInstance) -> Result<Backup> {

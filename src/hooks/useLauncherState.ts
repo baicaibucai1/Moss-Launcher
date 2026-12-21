@@ -14,6 +14,9 @@ import {
   getAccountStatus,
   getInstances,
   getLaunchStatus,
+  inspectLaunchMods,
+  type ModDiagnosis,
+  type CrashReport,
   getLauncherStatus,
   getServerStatus,
   getSystemMemory,
@@ -258,7 +261,23 @@ function taskBusyState(kind: string): BusyState {
   return null;
 }
 
+export interface DiagnosisSession {
+  instanceId: string;
+  report?: ModDiagnosis;
+  error?: string;
+  crash?: CrashReport | null;
+  friendRoomId?: number;
+  beforeLaunch?: boolean;
+  running?: boolean;
+  result?: ExitedPayload;
+}
+
 export interface LauncherController {
+  diagnosis: DiagnosisSession | null;
+  inspectMods: (crash?: CrashReport | null) => Promise<void>;
+  closeDiagnosis: () => void;
+  clearTrialResult: () => void;
+  runChecked: (disabled?: string[]) => Promise<void>;
   tauriRuntime: boolean;
   status: LauncherStatus | null;
   statusSettled: boolean;
@@ -381,6 +400,8 @@ export function useLauncherState(): LauncherController {
   const [phase, setPhase] = useState<GamePhase>("idle");
   const lightweight = phase === "running" && settings.lightweight;
   const [gameCrash, setGameCrash] = useState<ExitedPayload | null>(null);
+  const [diagnosis, setDiagnosis] = useState<DiagnosisSession | null>(null);
+  const trialRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [pid, setPid] = useState<number | null>(null);
   const activePidRef = useRef<number | null>(null);
@@ -580,7 +601,11 @@ export function useLauncherState(): LauncherController {
       setPhase("idle");
       setBusy(null);
       setPid(null);
-      if (!payload.success) setGameCrash(payload);
+      if (trialRef.current) {
+        trialRef.current = false;
+        setDiagnosis(value => value && ({ ...value, running: false, result: payload }));
+        if (!payload.success) void dismissGameCrash(payload).catch(() => undefined);
+      } else if (!payload.success) setGameCrash(payload);
       pushActivity(
         "exited",
         payload.success
@@ -614,6 +639,11 @@ export function useLauncherState(): LauncherController {
       activeStartedAtRef.current = null;
       if (!hadActiveLaunch) {
         return;
+      }
+      if (trialRef.current) {
+        trialRef.current = false;
+        setDiagnosis(value => value && ({ ...value, running: false,
+          error: "副本进程已结束，但没有收到退出报告。请重新测试或结束排查。" }));
       }
       setPid(null);
       setBusy((current) => (current === "launching" ? null : current));
@@ -1721,14 +1751,28 @@ export function useLauncherState(): LauncherController {
   );
 
   // --- launch / sync / java / account --------------------------------------
-  const handleLaunch = useCallback(async (friendRoomId?: number) => {
+  const inspectMods = useCallback(async (crash?: CrashReport | null) => {
+    if (!tauriRuntime || !activeInstance || instanceBusy || busy || phase !== "idle") return;
+    const instanceId = activeInstance.id;
+    setBusy("preparing");
+    try {
+      const report = await inspectLaunchMods(instanceId, true);
+      setDiagnosis({ instanceId, report, crash });
+    } catch (reason) {
+      setDiagnosis({ instanceId, error: errorMessage(reason), crash });
+    } finally {
+      setBusy(null);
+    }
+  }, [activeInstance, busy, phase, instanceBusy, tauriRuntime]);
+
+  const handleLaunch = useCallback(async (friendRoomId?: number, reviewed?: DiagnosisSession, disabled?: string[]) => {
     if (
       activeInstance?.installState !== "ready" ||
       !tauriRuntime ||
       busy ||
       instanceBusy ||
       phase !== "idle" ||
-      (friendRoomId === undefined && (
+      (friendRoomId === undefined && !disabled && (
         serverAddressPending ||
         serverSync.phase === "probing" ||
         serverSync.phase === "update" ||
@@ -1739,18 +1783,46 @@ export function useLauncherState(): LauncherController {
     }
 
     const username = (
-      (friendRoomId === undefined ? serverAccount?.account.playerName : undefined) ??
+      (friendRoomId === undefined && !disabled ? serverAccount?.account.playerName : undefined) ??
       accountProfile?.name ??
       settings.username
     ).trim();
     if (!username) {
       setError("请输入游戏用户名");
+      if (reviewed) setDiagnosis({ ...reviewed, error: "请先在账户页选择游戏身份。" });
       return;
     }
 
     setBusy("launching");
     setPhase("checking");
     setError(null);
+    if (reviewed && reviewed.instanceId !== activeInstance.id) {
+      setDiagnosis(null);
+      setPhase("idle");
+      setBusy(null);
+      setError("实例已切换，请重新检查模组。");
+      return;
+    }
+    let inspection = reviewed?.report;
+    if (!reviewed) {
+      pushActivity("checking", "正在检查模组、依赖和运行环境");
+      let warning: string | undefined;
+      try {
+        inspection = await inspectLaunchMods(activeInstance.id);
+      } catch (reason) {
+        warning = errorMessage(reason);
+      }
+      const unchanged = inspection?.baseline && !inspection.added.length && !inspection.changed.length && !inspection.removed.length;
+      if (!inspection || inspection.incomplete || inspection.issues.some(issue => issue.blocking) ||
+          (!unchanged && (inspection.issues.length || inspection.rendering.length))) {
+        setDiagnosis({ instanceId: activeInstance.id, report: inspection, error: warning, friendRoomId, beforeLaunch: true });
+        setPhase("idle");
+        setBusy(null);
+        return;
+      }
+    }
+    trialRef.current = !!disabled;
+    setDiagnosis(disabled && reviewed ? { ...reviewed, running: true, result: undefined, error: undefined } : null);
     launchInFlightRef.current = true;
     pendingExitedRef.current = undefined;
     pushActivity(
@@ -1766,7 +1838,8 @@ export function useLauncherState(): LauncherController {
           systemMemory?.totalMb,
           systemMemory?.availableMb,
         ),
-        server: friendRoomId === undefined ? activeServerAddress || null : null,
+        modSelection: inspection ? { key: inspection.key, disabled } : undefined,
+        server: friendRoomId === undefined && !disabled ? activeServerAddress || null : null,
         friendRoomId,
         friendInstanceId: friendRoomId === undefined ? undefined : activeInstance.id,
         width: launchPreferences.width,
@@ -1798,6 +1871,8 @@ export function useLauncherState(): LauncherController {
       );
     } catch (reason) {
       launchInFlightRef.current = false;
+      trialRef.current = false;
+      if (disabled && reviewed) setDiagnosis({ ...reviewed, running: false, result: undefined, error: errorMessage(reason) });
       pendingExitedRef.current = undefined;
       const message = errorMessage(reason);
       setPhase("idle");
@@ -2615,6 +2690,13 @@ export function useLauncherState(): LauncherController {
     devicePrompt,
     dismissDevicePrompt,
     gameCrash,
+    diagnosis,
+    inspectMods,
+    closeDiagnosis: () => setDiagnosis(null),
+    clearTrialResult: () => setDiagnosis(value => value && ({ ...value, result: undefined, error: undefined })),
+    runChecked: async (disabled) => {
+      if (diagnosis) await handleLaunch(disabled ? undefined : diagnosis.friendRoomId, diagnosis, disabled);
+    },
     dismissCrash: () => {
       if (gameCrash) void dismissGameCrash(gameCrash).catch(() => undefined);
       setGameCrash(null);

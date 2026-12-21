@@ -82,6 +82,8 @@ pub struct LaunchRequest {
     friend_room_id: Option<u32>,
     #[serde(default)]
     friend_instance_id: Option<String>,
+    #[serde(default)]
+    mod_selection: Option<crate::diagnosis::Selection>,
     width: u32,
     height: u32,
     #[serde(default)]
@@ -166,6 +168,8 @@ struct StagePayload {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExitedPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trial_folder: Option<PathBuf>,
     instance_id: String,
     instance_name: String,
     crash: Option<crate::crash::CrashReport>,
@@ -320,6 +324,7 @@ pub(crate) fn monitor_restored_launch(app: AppHandle, state: AppState, pid: u32,
                 ExitedPayload {
                     pid,
                     started_at,
+                    trial_folder: None,
                     instance_id: launch.instance_id,
                     instance_name: launch.instance_name,
                     code: None,
@@ -1305,8 +1310,28 @@ pub async fn launch_game(
             emit_task_stage(&app_for_task, &context, stage, message, "info");
         };
         cancel.check()?;
-        let instance = launch_state.active_instance()?;
-        let launch_account = if let Some(id) = request.friend_room_id {
+        let mut instance = launch_state.active_instance()?;
+        let diagnosis = if let Some(selection) = &request.mod_selection {
+            report("checking", "checking", "正在核对模组和排查范围");
+            Some(crate::diagnosis::Run::prepare(
+                &launch_state,
+                &mut instance,
+                selection,
+                &cancel,
+            )?)
+        } else {
+            None
+        };
+        let trial = diagnosis
+            .as_ref()
+            .is_some_and(crate::diagnosis::Run::is_trial);
+        let launch_account = if trial {
+            anyhow::ensure!(
+                request.friend_room_id.is_none() && request.server.is_none(),
+                "排查副本仅支持本地测试"
+            );
+            None
+        } else if let Some(id) = request.friend_room_id {
             anyhow::ensure!(
                 launch_state.active_launch()?.is_none(),
                 "游戏已运行，请使用多人游戏中的直接连接"
@@ -1453,7 +1478,7 @@ pub async fn launch_game(
                 .map_err(anyhow::Error::msg)?;
             friend_join_args(&mut prepared.game_args, &address)?;
         }
-        if crate::backups::auto_enabled(&launch_state, &instance)? {
+        if !trial && crate::backups::auto_enabled(&launch_state, &instance)? {
             report("backup", "preparing", "正在自动备份世界存档");
             crate::backups::before_launch(&launch_state, &instance, &cancel)
                 .context("存档自动备份失败，请检查空间和文件占用，或在实例管理中关闭自动备份")?;
@@ -1473,6 +1498,9 @@ pub async fn launch_game(
             let _ = child.kill();
             return Err(error.context("记录 Minecraft 启动状态失败"));
         }
+        if let Some(run) = &diagnosis {
+            run.release_cache(&launch_state);
+        }
 
         emit_stage_with_task(
             &app_for_task,
@@ -1486,7 +1514,10 @@ pub async fn launch_game(
         std::thread::spawn(move || {
             let _busy = busy;
             let result = child.wait();
-            if tuning.record {
+            let code = result.as_ref().ok().and_then(|status| status.code());
+            let success = result.as_ref().is_ok_and(|status| status.success());
+            let crash = crate::crash::analyze(&config.game_dir, started_at, pid, code);
+            if tuning.record && !trial {
                 crate::performance::finish(
                     &instance,
                     &child,
@@ -1495,17 +1526,22 @@ pub async fn launch_game(
                     &tuning,
                 );
             }
-            let code = result.as_ref().ok().and_then(|status| status.code());
-            let success = result.as_ref().is_ok_and(|status| status.success());
             if let Err(error) = &result {
                 log::warn!("Minecraft wait failed: {error}");
             }
-            let crash = crate::crash::analyze(&config.game_dir, started_at, pid, code);
+            let trial_folder = diagnosis.and_then(|run| {
+                run.finish(&instance, started_at, success && crash.is_none())
+                    .unwrap_or_else(|e| {
+                        log::warn!("结束模组诊断失败：{e:#}");
+                        None
+                    })
+            });
             report_exit(
                 &app_for_task,
                 ExitedPayload {
                     pid,
                     started_at,
+                    trial_folder,
                     instance_id,
                     instance_name,
                     code,
@@ -1921,6 +1957,7 @@ mod tests {
             server: Some("  ".to_string()),
             friend_room_id: None,
             friend_instance_id: None,
+            mod_selection: None,
             width: 1280,
             height: 720,
             language: None,
@@ -2023,6 +2060,7 @@ mod tests {
         assert_eq!(started["startedAt"], 1_700_000_000_123_u64);
 
         let exited = serde_json::to_value(ExitedPayload {
+            trial_folder: None,
             instance_id: "test".into(),
             instance_name: "Test".into(),
             crash: None,

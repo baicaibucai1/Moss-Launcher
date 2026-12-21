@@ -200,7 +200,8 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
       />
 
       {downloads && controller.activeInstance && <InstanceModsDialog downloads instance={controller.activeInstance} open onClose={()=>setDownloads(false)}/>}
-      {controller.activeInstance && controller.tauriRuntime && <RecentCrash key={controller.activeInstance.id} instance={controller.activeInstance} />}
+      {controller.activeInstance && controller.tauriRuntime && <RecentCrash key={controller.activeInstance.id} instance={controller.activeInstance}
+        onDiagnose={!busy && !controller.instanceBusy && phase === "idle" ? controller.inspectMods : undefined} />}
       <SectionCard
         title="当前任务"
         description={currentTask ? currentTask.stage : "没有正在进行的任务"}

@@ -11,6 +11,8 @@ export function CrashDialog({
   report,
   code,
   history = false,
+  onDiagnose,
+  trialFolder,
   onClose,
 }: {
   instance?: GameInstance;
@@ -18,6 +20,8 @@ export function CrashDialog({
   report: CrashReport | null;
   code?: number | null;
   history?: boolean;
+  onDiagnose?: () => void;
+  trialFolder?: string;
   onClose: () => void;
 }) {
   const [mods, setMods] = useState(false);
@@ -58,6 +62,7 @@ export function CrashDialog({
           >
             {copied || "复制诊断信息"}
           </button>
+          {onDiagnose && <button className="button button-secondary" onClick={onDiagnose}>排查模组</button>}
           {instance && (
             <button className="button button-secondary" onClick={() => setMods(true)}>
               管理模组
@@ -73,6 +78,7 @@ export function CrashDialog({
         {report?.cause || "游戏进程意外结束，未找到能解释本次退出的日志或报告。"}
       </Notice>
       <div className="crash-analysis">
+        {trialFolder && <p>排查副本内有新存档，已保留至 {trialFolder}，请及时备份。</p>}
         {report?.exception && (
           <>
             <strong>底层异常</strong>
@@ -97,12 +103,14 @@ export function CrashDialog({
     </Modal>
   );
 }
-export function RecentCrash({ instance }: { instance: GameInstance }) {
+export function RecentCrash({ instance, onDiagnose }: { instance: GameInstance; onDiagnose?: (report?: CrashReport) => void }) {
   const [data, setData] = useState<CrashReport | null>(null);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   return (
     <div className="recent-crash">
+      <button type="button" className="text-button" disabled={!onDiagnose || loading}
+        onClick={() => onDiagnose?.()}>模组诊断</button>
       <button
         type="button"
         className="text-button"
@@ -132,6 +140,7 @@ export function RecentCrash({ instance }: { instance: GameInstance }) {
           instance={instance}
           name={instance.name}
           report={data}
+          onDiagnose={onDiagnose ? () => { setData(null); onDiagnose(data); } : undefined}
           onClose={() => setData(null)}
         />
       )}

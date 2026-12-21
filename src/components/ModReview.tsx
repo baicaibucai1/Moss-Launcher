@@ -90,7 +90,7 @@ export function ModIcon({
   );
 }
 
-function fixHint(issue: ModIssue) {
+export function fixHint(issue: ModIssue) {
   const related = issue.relatedModName || issue.relatedModId || "对应前置";
   const required = issue.requiredVersion ? "（需要 " + issue.requiredVersion + "）" : "";
   switch (issue.suggestedAction) {

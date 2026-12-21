@@ -463,6 +463,10 @@ struct Snapshot {
 
 fn load_instance_snapshot(game_root: &Path) -> Result<Snapshot> {
     let report = scan_instance_mods(game_root)?;
+    Ok(snapshot_from_scan(game_root, &report))
+}
+
+fn snapshot_from_scan(game_root: &Path, report: &crate::mods::ModScanReport) -> Snapshot {
     let notice = ScannerNotice {
         skipped_entries: report.skipped_entries,
         truncated: report.truncated,
@@ -476,7 +480,54 @@ fn load_instance_snapshot(game_root: &Path) -> Result<Snapshot> {
             snapshot_file_from_installed(installed, &path)
         })
         .collect();
-    Ok(Snapshot { files, notice })
+    Snapshot { files, notice }
+}
+
+/// Retain metadata, never icons or JAR contents, for repeated diagnostic previews.
+pub struct LaunchIndex {
+    snapshot: Snapshot,
+    environment: ModRuntimeEnvironment,
+    pub report: ModCompatibilityReport,
+}
+
+impl LaunchIndex {
+    pub fn from_scan(
+        root: &Path,
+        scan: &crate::mods::ModScanReport,
+        environment: ModRuntimeEnvironment,
+    ) -> Self {
+        let snapshot = snapshot_from_scan(root, scan);
+        let report = analyze_snapshot(&snapshot, &environment, &ModCompatibilityContext::default());
+        Self {
+            snapshot,
+            environment,
+            report,
+        }
+    }
+
+    /// Only warn about problems introduced by the trial. Existing errors
+    /// are the reason the player wants to try a smaller set in the first place.
+    pub fn trial_issues(&self, skipped: &HashSet<String>) -> Vec<ModCompatibilityIssue> {
+        let mut trial = self.snapshot.clone();
+        trial
+            .files
+            .retain(|file| !skipped.contains(&file.relative_path));
+        let previous: HashSet<_> = self
+            .report
+            .issues
+            .iter()
+            .map(issue_diff_fingerprint)
+            .collect();
+        analyze_snapshot(
+            &trial,
+            &self.environment,
+            &ModCompatibilityContext::default(),
+        )
+        .issues
+        .into_iter()
+        .filter(|issue| issue.blocking && !previous.contains(&issue_diff_fingerprint(issue)))
+        .collect()
+    }
 }
 
 fn snapshot_file_from_installed(installed: &InstalledMod, path: &Path) -> SnapshotFile {
