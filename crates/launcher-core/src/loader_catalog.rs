@@ -78,8 +78,24 @@ pub fn fetch_loader_versions_with_client(
             parse_quilt_versions(&body, game_version)
         }
         LoaderKind::NeoForge => {
-            let body = fetch_text(client, NEOFORGE_MAVEN_METADATA_URL)?;
-            parse_neoforge_metadata(&body, game_version)
+            let mut errors = Vec::new();
+            let mut empty = false;
+            for source in crate::game_sources::sources(NEOFORGE_MAVEN_METADATA_URL) {
+                match fetch_text(client, source.url())
+                    .and_then(|body| parse_neoforge_metadata(&body, game_version))
+                {
+                    Ok(versions) if !versions.is_empty() => return Ok(versions),
+                    Ok(_) => empty = true,
+                    Err(error) => errors.push(format!("{error:#}")),
+                }
+            }
+            if empty {
+                return Ok(Vec::new());
+            }
+            anyhow::bail!(
+                "无法读取 NeoForge 版本列表，请在下载设置检查来源后重试。{}",
+                errors.join("；")
+            )
         }
         LoaderKind::Forge => fetch_forge_versions(client, game_version),
     }

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+tempfile = "3"
 anyhow.workspace = true
 dirs.workspace = true
 dunce.workspace = true

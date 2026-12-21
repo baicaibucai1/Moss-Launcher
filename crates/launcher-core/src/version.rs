@@ -643,7 +643,7 @@ fn merge_arguments(
     Value::Object(merged)
 }
 
-fn download_artifact(
+pub(crate) fn download_artifact(
     client: &Client,
     paths: &GamePaths,
     artifact: &Value,
@@ -789,7 +789,7 @@ fn validate_checksum(value: &str, length: usize, label: &str) -> Result<String> 
     Ok(value)
 }
 
-fn maven_relative_path(name: &str) -> Result<Option<String>> {
+pub(crate) fn maven_relative_path(name: &str) -> Result<Option<String>> {
     let (coordinates, extension) = match name.split_once('@') {
         Some((coordinates, extension)) => (coordinates, extension),
         None => (name, "jar"),
@@ -866,7 +866,7 @@ fn download_assets(
         unique.entry(hash.to_string()).or_insert(size);
     }
 
-    let assets = unique.into_iter().collect::<Vec<_>>();
+    let assets = Arc::new(unique.into_iter().collect::<Vec<_>>());
     let total = assets.len();
     cancel.begin_stage("assets", total);
     println!("Downloading {total} unique asset objects with 4 workers...");
@@ -1176,7 +1176,7 @@ fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn download_verified(
+pub(crate) fn download_verified(
     client: &Client,
     paths: &GamePaths,
     relative: &str,
@@ -1192,8 +1192,9 @@ fn download_verified(
         format!("Minecraft 文件 {relative} 的元数据缺少 SHA-1；已拒绝无摘要下载")
     })?;
 
-    let sources = crate::game_sources::sources(url);
+    let sources = crate::game_sources::sources_for(url, size);
     let mut item = DownloadItem::new(&paths.runtime_root, relative, resource)
+        .resumable()
         .with_sha1(expected_sha1)
         .with_timeout(Duration::from_secs(
             if size.is_some_and(|n| n < 1_048_576) {
@@ -1210,8 +1211,9 @@ fn download_verified(
         item = item.with_size(size);
     }
 
-    let report = download::download(client, &item, cancel, |_| {}).map_err(map_download_error)?;
-    crate::game_sources::remember_fallback(url, &report);
+    let result = download::download(client, &item, cancel, |_| {});
+    crate::game_sources::record_download(url, &result);
+    result.map_err(map_download_error)?;
     Ok(destination)
 }
 

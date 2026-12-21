@@ -99,6 +99,7 @@ where
         &archive_name,
         DownloadResourceKind::JavaRuntime,
     )
+    .resumable()
     .with_size(asset.binary.package.size)
     .with_sha256(checksum)
     .with_timeout(Duration::from_secs(30 * 60))

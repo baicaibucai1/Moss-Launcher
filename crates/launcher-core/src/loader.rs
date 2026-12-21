@@ -1,6 +1,5 @@
-use crate::download::{
-    self, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
-};
+mod neoforge;
+use crate::download::{self, DownloadItem, DownloadResourceKind};
 use crate::http;
 use crate::paths::{self, GamePaths};
 use crate::process::hide_console_window;
@@ -172,18 +171,16 @@ where
     let loader_id = format!("neoforge-{loader_version}");
     let version_dir = paths.version_dir(&loader_id);
     let version_json = paths.version_json(&loader_id);
-    let patched_client = neoforge_client_path(paths, minecraft_version, loader_version);
 
     progress(LoaderInstallProgress {
         stage: "checking",
         message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
     });
-    install_version_with_control(client, paths, minecraft_version, cancel)?;
+    let vanilla = install_version_with_control(client, paths, minecraft_version, cancel)?;
     cancel.check()?;
 
-    if version_json.is_file()
-        && patched_client.is_file()
-        && complete_marker_matches(&version_dir, LoaderKind::NeoForge, loader_version)
+    if usable_profile(&version_json, minecraft_version, &loader_id)
+        && neoforge::reusable(paths, &version_dir, loader_version)
     {
         progress(LoaderInstallProgress {
             stage: "preparing",
@@ -210,7 +207,7 @@ where
         stage: "downloading",
         message: format!("正在获取 NeoForge {loader_version} 安装器校验值"),
     });
-    let expected_sha256 = fetch_sha256(client, &installer_url, cancel)?;
+    let expected_sha256 = neoforge::installer_hash(client, loader_version, &installer_url, cancel)?;
     progress(LoaderInstallProgress {
         stage: "downloading",
         message: format!("正在下载 NeoForge {loader_version} 安装器"),
@@ -224,10 +221,46 @@ where
         cancel,
     )?;
     cancel.check()?;
+    if download_report.attempts.len() > 1
+        && let Some(last) = download_report.attempts.last()
+    {
+        let source = if last.source == download::DownloadSourceKind::Mirror {
+            "BMCLAPI 镜像"
+        } else {
+            "官方源"
+        };
+        progress(LoaderInstallProgress {
+            stage: "downloading",
+            message: format!("已自动切换到{source}，NeoForge 安装器 SHA-256 校验通过"),
+        });
+    }
     let installer_sha256 = download_report.sha256;
+    let profile = neoforge::profile(&installer_path, minecraft_version, loader_version)?;
+    let coordinate = profile
+        .pointer("/data/PATCHED/client")
+        .and_then(Value::as_str)
+        .context("NeoForge 安装清单没有声明客户端补丁文件，请检查加载器版本")?;
+    let patched_client = neoforge::client_path(paths, loader_version, coordinate)?;
+    let mut mapping_cache = None;
+    if let Some(mapping) = vanilla.version_json.pointer("/downloads/client_mappings")
+        && let Some(mapping_version) = neoforge::mapping_version(&profile, minecraft_version)
+    {
+        progress(LoaderInstallProgress {
+            stage: "checking",
+            message: format!("正在校验 Minecraft {minecraft_version} 客户端映射文件"),
+        });
+        let verified = prepare_client_mappings(client, paths, mapping_version, mapping, cancel)
+            .context("校验或修复 Minecraft 客户端映射文件失败，请检查下载源后重试")?;
+        mapping_cache = Some(neoforge::mapping_cache(minecraft_version, &verified)?);
+    }
+    drop(vanilla);
+    neoforge::prepare_libraries(client, paths, &profile, &mut progress, cancel)?;
 
     let mut transaction = FileTransaction::new(&paths.runtime_root, "neoforge-loader")?;
     transaction.prepare_path(&version_dir)?;
+    if patched_client.is_file() && !neoforge::valid_client(&patched_client) {
+        transaction.prepare_path(&patched_client)?;
+    }
     transaction.prepare_path_preserve(&paths.runtime_root.join("launcher_profiles.json"))?;
     ensure_launcher_profiles(&paths.runtime_root)?;
 
@@ -235,6 +268,7 @@ where
     run_installer(
         java,
         &installer_path,
+        mapping_cache.as_deref(),
         &paths.runtime_root,
         &log_path,
         &format!("NeoForge {loader_version}"),
@@ -242,12 +276,18 @@ where
         cancel,
     )?;
 
-    if !version_json.is_file() || !patched_client.is_file() {
-        let tail = read_log_tail(&log_path, 16 * 1024).unwrap_or_default();
+    if !usable_profile(&version_json, minecraft_version, &loader_id) {
         bail!(
-            "NeoForge 安装器未生成完整客户端文件。日志：{}\n{}",
-            log_path.display(),
-            tail
+            "NeoForge 版本清单缺失或无效，请检查目录写入权限后重试。文件：{}，日志：{}",
+            version_json.display(),
+            log_path.display()
+        );
+    }
+    if !neoforge::valid_client(&patched_client) {
+        bail!(
+            "NeoForge 补丁文件缺失或不完整，请检查剩余空间并重试安装。文件：{}，日志：{}",
+            patched_client.display(),
+            log_path.display()
         );
     }
 
@@ -256,7 +296,11 @@ where
         message: "NeoForge 已安装，正在校验加载器运行库".to_string(),
     });
     let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
-    write_complete_marker(&version_dir, LoaderKind::NeoForge, loader_version)?;
+    fs::write(
+        version_dir.join(COMPLETE_MARKER),
+        format!("NeoForge\n{loader_version}\n{coordinate}\n"),
+    )
+    .context("写入 NeoForge 完成标记失败")?;
     cancel.check()?;
     transaction.commit()?;
     Ok(LoaderInstallResult {
@@ -267,22 +311,39 @@ where
     })
 }
 
-fn neoforge_client_path(paths: &GamePaths, game: &str, loader: &str) -> std::path::PathBuf {
-    let base = paths.libraries_dir().join("net/neoforged");
-    if game
-        .split('.')
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .is_some_and(|year| year >= 26)
-    {
-        base.join("minecraft-client-patched")
-            .join(loader)
-            .join(format!("minecraft-client-patched-{loader}.jar"))
-    } else {
-        base.join("neoforge")
-            .join(loader)
-            .join(format!("neoforge-{loader}-client.jar"))
+fn prepare_client_mappings(
+    client: &Client,
+    paths: &GamePaths,
+    game: &str,
+    entry: &Value,
+    cancel: &CancelToken,
+) -> Result<PathBuf> {
+    validate_version_component(game, "Minecraft 版本")?;
+    let sha1 = entry["sha1"].as_str().context("映射文件缺少 SHA-1")?;
+    if sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("映射文件 SHA-1 格式无效");
     }
+    let size = entry["size"]
+        .as_u64()
+        .filter(|n| (1..=64 * 1024 * 1024).contains(n))
+        .context("映射文件大小异常")?;
+    let url = entry["url"].as_str().context("缺少映射文件地址")?;
+    if url != format!("https://piston-data.mojang.com/v1/objects/{sha1}/client.txt")
+        && url != format!("https://launcher.mojang.com/v1/objects/{sha1}/client.txt")
+    {
+        bail!("映射文件地址与 Mojang 摘要不符");
+    }
+    let relative = format!("libraries/net/minecraft/client/{game}/client-{game}-mappings.txt");
+    crate::version::download_verified(
+        client,
+        paths,
+        &relative,
+        url,
+        Some(sha1),
+        Some(size),
+        DownloadResourceKind::MinecraftMetadata,
+        cancel,
+    )
 }
 
 pub fn install_forge<F>(
@@ -341,6 +402,7 @@ where
 
     if let Some(existing) =
         installed_loader_version_id(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
+        && usable_profile(&paths.version_json(&existing), minecraft_version, &existing)
         && complete_marker_matches(
             &paths.version_dir(&existing),
             LoaderKind::Forge,
@@ -388,6 +450,7 @@ where
     run_installer(
         java,
         &installer_path,
+        None,
         &paths.runtime_root,
         &log_path,
         &format!("Forge {loader_version}"),
@@ -463,7 +526,9 @@ where
     install_version_with_control(client, paths, minecraft_version, cancel)?;
     cancel.check()?;
 
-    if version_json.is_file() && complete_marker_matches(&version_dir, kind, loader_version) {
+    if usable_profile(&version_json, minecraft_version, &loader_id)
+        && complete_marker_matches(&version_dir, kind, loader_version)
+    {
         progress(LoaderInstallProgress {
             stage: "preparing",
             message: format!(
@@ -547,9 +612,11 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_installer<F>(
     java: &Path,
     installer_path: &Path,
+    mapping_cache: Option<&Path>,
     root: &Path,
     log_path: &Path,
     label: &str,
@@ -575,9 +642,19 @@ where
     let mut command = Command::new(java);
     command
         .arg("-Djava.awt.headless=true")
-        .args(java_proxy_arguments())
-        .arg("-jar")
-        .arg(installer_path)
+        .args(java_proxy_arguments());
+    if let Some(cache) = mapping_cache {
+        command
+            .arg("-cp")
+            .arg(
+                std::env::join_paths([installer_path, cache])
+                    .context("无法设置 NeoForge 安装器类路径")?,
+            )
+            .arg("net.minecraftforge.installer.SimpleInstaller");
+    } else {
+        command.arg("-jar").arg(installer_path);
+    }
+    command
         .arg("--installClient")
         .arg(root)
         .current_dir(root)
@@ -611,11 +688,20 @@ where
     };
     if !status.success() {
         let tail = read_log_tail(log_path, 16 * 1024).unwrap_or_default();
+        if let Some(code) = installer_network_error(&tail) {
+            return Err(task_failure(
+                code,
+                format!(
+                    "{label} 安装器联网失败。请检查代理与下载设置后重试，已校验的依赖将复用。日志：{}",
+                    log_path.display()
+                ),
+            ));
+        }
         bail!(
             "{label} 安装器退出码 {}。日志：{}\n{}",
             status.code().unwrap_or(-1),
             log_path.display(),
-            tail
+            installer_failure_summary(&tail)
         );
     }
     Ok(())
@@ -746,6 +832,28 @@ fn loader_label(kind: LoaderKind) -> &'static str {
     }
 }
 
+fn usable_profile(path: &Path, game: &str, id: &str) -> bool {
+    if !fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && !paths::is_link_or_reparse(&m) && m.len() <= 8 * 1024 * 1024)
+    {
+        return false;
+    }
+    let Some(doc) = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    doc["id"] == id
+        && doc["inheritsFrom"] == game
+        && doc["mainClass"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        && doc["libraries"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty() && v.iter().all(|lib| lib["name"].is_string()))
+}
+
 fn complete_marker_matches(version_dir: &Path, kind: LoaderKind, version: &str) -> bool {
     let marker = version_dir.join(COMPLETE_MARKER);
     let Ok(text) = fs::read_to_string(marker) else {
@@ -800,22 +908,33 @@ fn download_loader_installer(
     expected_sha256: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<download::DownloadReport> {
+    let sources = crate::game_sources::sources(url);
+    let multiple = sources.len() > 1;
     let mut item = DownloadItem::new(
         &paths.runtime_root,
         relative,
         DownloadResourceKind::LoaderInstaller,
     )
-    .with_timeout(INSTALLER_TIMEOUT)
-    .with_retries(2)
-    .with_overwrite(true)
-    .with_source(DownloadSource::new(url, DownloadSourceKind::Official));
+    .resumable()
+    .with_timeout(if multiple {
+        Duration::from_secs(120)
+    } else {
+        INSTALLER_TIMEOUT
+    })
+    .with_retries(if multiple { 0 } else { 2 })
+    .with_overwrite(true);
+    for source in sources {
+        item = item.with_source(source);
+    }
     if let Some(expected) = expected_sha256 {
         item = item.with_sha256(expected);
     } else {
         bail!("加载器安装器缺少可验证的摘要");
     }
 
-    download::download(client, &item, cancel, |_| {}).map_err(|error| {
+    let result = download::download(client, &item, cancel, |_| {});
+    crate::game_sources::record_download(url, &result);
+    result.map_err(|error| {
         if error.code() == TaskErrorCode::Cancelled {
             task_failure(TaskErrorCode::Cancelled, "加载器安装器下载已取消")
         } else {
@@ -985,6 +1104,46 @@ fn java_proxy_arguments() -> Vec<String> {
     arguments
 }
 
+fn installer_network_error(tail: &str) -> Option<TaskErrorCode> {
+    if tail.contains("java.net.SocketTimeoutException")
+        || tail.contains("java.net.http.HttpTimeoutException")
+    {
+        return Some(TaskErrorCode::Timeout);
+    }
+    [
+        "java.net.UnknownHostException",
+        "java.net.ConnectException",
+        "java.net.NoRouteToHostException",
+        "java.net.SocketException",
+        "javax.net.ssl.SSLHandshakeException",
+    ]
+    .iter()
+    .any(|s| tail.contains(s))
+    .then_some(TaskErrorCode::Network)
+}
+
+fn installer_failure_summary(tail: &str) -> String {
+    if tail.contains("loadProguard") && tail.contains("ArrayIndexOutOfBoundsException") {
+        return "无法解析 Minecraft 映射文件。请重试安装以重新校验映射，若仍失败请检查加载器版本。"
+            .into();
+    }
+    let lines = || tail.lines().rev().map(str::trim);
+    lines()
+        .find(|l| l.starts_with("Caused by:"))
+        .or_else(|| {
+            lines().find(|l| {
+                !l.starts_with("at ")
+                    && ["Exception", "ERROR", "Failed", "Error:"]
+                        .iter()
+                        .any(|s| l.contains(s))
+            })
+        })
+        .unwrap_or("安装器未报告明确原因，请查看安装日志。")
+        .chars()
+        .take(320)
+        .collect()
+}
+
 fn read_log_tail(path: &Path, max_bytes: u64) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("打开 {} 失败", path.display()))?;
     let length = file.metadata()?.len();
@@ -1028,13 +1187,118 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn neoforge_client_paths_follow_installer_artifacts() {
-        let paths = GamePaths::new(std::path::PathBuf::from("test"));
-        assert!(super::neoforge_client_path(&paths, "26.1.1", "26.1.1.15-beta").ends_with("net/neoforged/minecraft-client-patched/26.1.1.15-beta/minecraft-client-patched-26.1.1.15-beta.jar"));
-        assert!(
-            super::neoforge_client_path(&paths, "1.21.1", "21.1.268")
-                .ends_with("net/neoforged/neoforge/21.1.268/neoforge-21.1.268-client.jar")
+    fn damaged_profile_cannot_be_reused_with_a_valid_marker() {
+        let file = std::env::temp_dir().join(format!("moss-profile-{}.json", super::unix_nanos()));
+        let valid = json!({"id":"example","inheritsFrom":"1.21.10","mainClass":"client.Main","libraries":[{"name":"test:lib:1"}]});
+        fs::write(&file, valid.to_string()).unwrap();
+        assert!(super::usable_profile(&file, "1.21.10", "example"));
+        assert!(!super::usable_profile(&file, "1.21.1", "example"));
+        fs::write(&file, b"{").unwrap();
+        assert!(!super::usable_profile(&file, "1.21.10", "example"));
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn loader_failure_hides_success_noise_and_preserves_root_cause() {
+        assert_eq!(
+            super::installer_network_error("Caused by: java.net.UnknownHostException"),
+            Some(super::TaskErrorCode::Network)
         );
+        assert_eq!(
+            super::installer_network_error("java.net.SocketTimeoutException"),
+            Some(super::TaskErrorCode::Timeout)
+        );
+        assert_eq!(
+            super::installer_network_error("ArrayIndexOutOfBoundsException"),
+            None
+        );
+        let log = "Download completed\nCaused by: Error: a\nCaused by: Error: b\n  at test.java";
+        assert_eq!(super::installer_failure_summary(log), "Caused by: Error: b");
+        assert!(
+            super::installer_failure_summary(
+                "ArrayIndexOutOfBoundsException\n at InternalUtils.loadProguard"
+            )
+            .contains("映射")
+        );
+    }
+
+    #[test]
+    fn verified_client_mapping_is_reused_without_network() {
+        let root = std::env::temp_dir().join(format!("moss-mapping-{}", super::unix_nanos()));
+        let paths = GamePaths::new(root.clone());
+        let dir = paths.libraries_dir().join("net/minecraft/client/1.21.10");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("client-1.21.10-mappings.txt"), b"abc").unwrap();
+        let hash = "a9993e364706816aba3e25717850c26c9cd0d89d";
+        let mut entry = json!({"sha1":hash, "size":3,
+            "url":format!("https://piston-data.mojang.com/v1/objects/{hash}/client.txt")});
+        let client = crate::http::client().unwrap();
+        let prepare = |value: &serde_json::Value| {
+            super::prepare_client_mappings(
+                &client,
+                &paths,
+                "1.21.10",
+                value,
+                &crate::task::CancelToken::new(),
+            )
+        };
+        prepare(&entry).unwrap();
+        entry["url"] = json!("https://example.invalid/client.txt");
+        assert!(prepare(&entry).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "downloads Mojang client mappings in an isolated directory"]
+    fn repair_truncated_client_mapping() {
+        let root = std::env::temp_dir().join(format!("moss-mapping-{}", super::unix_nanos()));
+        fs::create_dir(&root).unwrap();
+        let paths = GamePaths::new(root.clone());
+        let dir = paths.libraries_dir().join("net/minecraft/client/1.21.10");
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("client-1.21.10-mappings.txt");
+        fs::write(&dest, b"truncated").unwrap();
+        let hash = "7e62354a697f95cf5e7d5981face0583676a9ef7";
+        let entry = json!({"sha1": hash, "size": 11_511_143,
+            "url": format!("https://piston-data.mojang.com/v1/objects/{hash}/client.txt")});
+        let client = crate::http::client().unwrap();
+        let result = super::prepare_client_mappings(
+            &client,
+            &paths,
+            "1.21.10",
+            &entry,
+            &crate::task::CancelToken::new(),
+        );
+        let actual = crate::http::sha1_file(&dest);
+        let size = fs::metadata(&dest).map(|m| m.len());
+        fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+        assert_eq!(size.unwrap(), 11_511_143);
+        assert_eq!(actual.unwrap(), hash);
+    }
+
+    #[test]
+    fn neoforge_client_paths_follow_installer_artifacts() {
+        let root = std::env::temp_dir().join(format!("moss-neopath-{}", super::unix_nanos()));
+        fs::create_dir(&root).unwrap();
+        let paths = GamePaths::new(root.clone());
+        use super::neoforge::client_path;
+        for loader in ["21.10.64", "26.1.1.15-beta"] {
+            let coordinate = format!("[net.neoforged:minecraft-client-patched:{loader}]");
+            assert!(client_path(&paths, loader, &coordinate).unwrap().ends_with(format!("net/neoforged/minecraft-client-patched/{loader}/minecraft-client-patched-{loader}.jar")));
+            assert!(client_path(&paths, "21.1.268", &coordinate).is_err());
+        }
+        assert!(client_path(&paths, "21.10.64", "[../client.jar]").is_err());
+        assert!(
+            client_path(
+                &paths,
+                "21.1.268",
+                "[net.neoforged:neoforge:21.1.268:client]"
+            )
+            .unwrap()
+            .ends_with("net/neoforged/neoforge/21.1.268/neoforge-21.1.268-client.jar")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

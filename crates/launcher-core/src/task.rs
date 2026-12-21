@@ -194,6 +194,10 @@ pub fn task_failure(code: TaskErrorCode, message: impl Into<String>) -> anyhow::
 pub struct TaskSnapshot {
     pub id: TaskId,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub recovery: RecoveryStats,
     pub status: TaskStatus,
     pub phase: String,
     pub completed_steps: u64,
@@ -212,7 +216,17 @@ impl TaskSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryStats {
+    pub switches: u32,
+    pub resumed_bytes: u64,
+    pub repaired_files: u32,
+}
+
 struct TaskData {
+    recovery: RecoveryStats,
+    instance_id: Option<String>,
     // Fixed-size time buckets count actual network bytes, never cached files.
     transfer: Option<TransferMeter>,
     status: TaskStatus,
@@ -280,6 +294,8 @@ impl TaskInner {
         TaskSnapshot {
             id: self.id.clone(),
             kind: self.kind.clone(),
+            instance_id: data.instance_id.clone(),
+            recovery: data.recovery.clone(),
             status: data.status,
             phase: data.phase.clone(),
             completed_steps: data.completed_steps,
@@ -466,6 +482,12 @@ impl TaskHandle {
 
     pub fn context(&self) -> TaskContext {
         TaskContext { task: self.clone() }
+    }
+
+    pub fn bind_instance(&self, id: &str) {
+        self.inner.update_active_data(|data| {
+            data.instance_id.get_or_insert_with(|| id.to_owned());
+        });
     }
 
     pub fn set_phase(&self, phase: impl Into<String>) {
@@ -672,6 +694,18 @@ impl CancelToken {
         }
     }
 
+    pub(crate) fn record_download(&self, switched: bool, repaired: bool, resumed: u64) {
+        if (switched || repaired || resumed > 0)
+            && let Some(task) = self.progress.upgrade()
+        {
+            task.update_active_data(|data| {
+                data.recovery.switches += u32::from(switched);
+                data.recovery.repaired_files += u32::from(repaired);
+                data.recovery.resumed_bytes = data.recovery.resumed_bytes.saturating_add(resumed);
+            });
+        }
+    }
+
     pub(crate) fn transferred(&self, bytes: u64, written: u64, total: u64) {
         if let Some(task) = self.progress.upgrade() {
             task.update_active_data(|data| {
@@ -751,6 +785,8 @@ impl TaskRegistry {
                 id: id.clone(),
                 kind,
                 data: Mutex::new(TaskData {
+                    recovery: RecoveryStats::default(),
+                    instance_id: None,
                     transfer: None,
                     status: TaskStatus::Pending,
                     phase: "pending".to_string(),
@@ -1012,6 +1048,17 @@ mod tests {
                 .iter()
                 .all(|task| task.status == TaskStatus::Cancelled)
         );
+    }
+
+    #[test]
+    fn failed_install_keeps_original_instance_for_retry() {
+        let run = TaskRegistry::default().start_game_install();
+        let task = run.task().clone();
+        task.bind_instance("original");
+        task.bind_instance("other");
+        run.fail(super::TaskErrorCode::Network, "timeout");
+        let value = serde_json::to_value(task.snapshot()).unwrap();
+        assert_eq!(value["instanceId"], "original");
     }
 
     #[test]

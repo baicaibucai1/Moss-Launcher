@@ -197,6 +197,7 @@ pub fn parse_manifest_json(json: &[u8]) -> Result<VersionCatalog> {
 /// Fetch and validate the official Mojang version manifest.
 pub fn fetch_version_catalog(client: &Client) -> Result<VersionCatalog> {
     let mut errors = Vec::new();
+    let mut last = None;
     for source in game_sources::sources(VERSION_MANIFEST_URL) {
         let mirror = source.kind() == crate::download::DownloadSourceKind::Mirror;
         match fetch_one(client, source.url()) {
@@ -205,16 +206,18 @@ pub fn fetch_version_catalog(client: &Client) -> Result<VersionCatalog> {
                 game_sources::remember_manifest(mirror);
                 return Ok(catalog);
             }
-            Err(error) => errors.push(format!(
-                "{}: {error:#}",
-                if mirror { "BMCLAPI" } else { "Mojang" }
-            )),
+            Err(error) => {
+                errors.push(if mirror { "BMCLAPI" } else { "Mojang" });
+                last = Some(error);
+            }
         }
     }
-    bail!(
-        "版本清单不可用，{}。请重试或在设置中切换下载源",
-        errors.join("；")
-    )
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("没有可用下载源"))).with_context(|| {
+        format!(
+            "版本清单不可用，已尝试 {}。请检查下载设置",
+            errors.join("、")
+        )
+    })
 }
 
 fn fetch_one(client: &Client, url: &str) -> Result<VersionCatalog> {

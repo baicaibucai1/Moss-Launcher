@@ -15,33 +15,19 @@ pub enum GameSource {
 
 static POLICY: AtomicU8 = AtomicU8::new(GameSource::Auto as u8);
 static MIRROR_FIRST: AtomicBool = AtomicBool::new(false);
-// Thousands of assets share one CDN. Avoid repeating a failed first request
-// for every object when another source has already served a verified file.
-static ASSET_SOURCE: AtomicU8 = AtomicU8::new(0);
-static LIBRARY_SOURCE: AtomicU8 = AtomicU8::new(0);
+mod health;
 
-fn preferred_host(url: &str) -> Option<&'static AtomicU8> {
-    if url.starts_with("https://resources.download.minecraft.net/") {
-        Some(&ASSET_SOURCE)
-    } else if url.starts_with("https://libraries.minecraft.net/") {
-        Some(&LIBRARY_SOURCE)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn remember_fallback(url: &str, report: &crate::download::DownloadReport) {
-    if report.attempts.len() > 1
-        && let Some(slot) = preferred_host(url)
-        && let Some(last) = report.attempts.last()
-    {
-        slot.store(
-            if last.source == DownloadSourceKind::Mirror {
-                2
-            } else {
-                1
+pub(crate) fn record_download(
+    url: &str,
+    result: &Result<crate::download::DownloadReport, crate::download::DownloadError>,
+) {
+    if policy() != GameSource::Official {
+        health::record(
+            url,
+            match result {
+                Ok(report) => &report.attempts,
+                Err(error) => &error.report().attempts,
             },
-            Ordering::Relaxed,
         );
     }
 }
@@ -49,8 +35,7 @@ pub(crate) fn remember_fallback(url: &str, report: &crate::download::DownloadRep
 pub fn set_policy(source: GameSource) {
     POLICY.store(source as u8, Ordering::Relaxed);
     MIRROR_FIRST.store(false, Ordering::Relaxed);
-    ASSET_SOURCE.store(0, Ordering::Relaxed);
-    LIBRARY_SOURCE.store(0, Ordering::Relaxed);
+    health::reset();
 }
 
 pub fn policy() -> GameSource {
@@ -91,6 +76,11 @@ fn mirror_url(original: &str) -> Option<String> {
         | "launcher.mojang.com" => "",
         "resources.download.minecraft.net" => "/assets",
         "libraries.minecraft.net" => "/maven",
+        "maven.neoforged.net" => {
+            let path = url.path().strip_prefix("/releases/")?;
+            return Some(format!("https://bmclapi2.bangbang93.com/maven/{path}"));
+        }
+        "maven.minecraftforge.net" => "/maven",
         _ => return None,
     };
     Some(format!(
@@ -100,17 +90,16 @@ fn mirror_url(original: &str) -> Option<String> {
 }
 
 pub fn sources(original: &str) -> Vec<DownloadSource> {
+    sources_for(original, None)
+}
+
+pub(crate) fn sources_for(original: &str, size: Option<u64>) -> Vec<DownloadSource> {
     let mode = policy();
-    if mode != GameSource::Official
-        && let Some(slot) = preferred_host(original)
-    {
-        match slot.load(Ordering::Relaxed) {
-            1 => return ordered(original, GameSource::Auto, false),
-            2 => return ordered(original, GameSource::Auto, true),
-            _ => {}
-        }
+    if mode == GameSource::Official {
+        return ordered(original, mode, false);
     }
-    ordered(original, mode, MIRROR_FIRST.load(Ordering::Relaxed))
+    let prefer = health::prefer_mirror(original, mode, MIRROR_FIRST.load(Ordering::Relaxed), size);
+    ordered(original, GameSource::Auto, prefer)
 }
 
 pub fn download_metadata(
@@ -150,6 +139,13 @@ mod tests {
     use super::*;
     #[test]
     fn routing_preserves_official_fallback_and_excludes_private_requests() {
+        let neo = "https://maven.neoforged.net/releases/net/neoforged/neoforge/a.jar";
+        let mirror = "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/a.jar";
+        assert_eq!(ordered(neo, GameSource::Auto, false)[1].url(), mirror);
+        assert_eq!(ordered(neo, GameSource::Bmclapi, false)[1].url(), neo);
+        assert_eq!(ordered(neo, GameSource::Official, true).len(), 1);
+        assert!(mirror_url("https://maven.neoforged.net/private/a.jar").is_none());
+        assert!(mirror_url(&format!("{neo}?token=secret")).is_none());
         let url = "https://libraries.minecraft.net/a/b.jar";
         assert_eq!(ordered(url, GameSource::Official, true).len(), 1);
         assert_eq!(ordered(url, GameSource::Auto, false)[0].url(), url);

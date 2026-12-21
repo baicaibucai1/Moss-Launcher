@@ -1,3 +1,4 @@
+mod resume;
 use crate::task::{CancelToken, TaskErrorCode, is_cancelled_error};
 use crate::{http, paths};
 use anyhow::{Context, Result, bail};
@@ -122,6 +123,7 @@ impl fmt::Debug for DownloadSource {
 
 #[derive(Clone, Debug)]
 pub struct DownloadItem {
+    resumable: bool,
     root: PathBuf,
     relative_path: String,
     resource: DownloadResourceKind,
@@ -144,6 +146,7 @@ impl DownloadItem {
         resource: DownloadResourceKind,
     ) -> Self {
         Self {
+            resumable: false,
             root: root.into(),
             relative_path: relative_path.into(),
             resource,
@@ -158,6 +161,11 @@ impl DownloadItem {
             timeout: None,
             max_bytes: None,
         }
+    }
+
+    pub(crate) fn resumable(mut self) -> Self {
+        self.resumable = true;
+        self
     }
 
     pub fn with_source(mut self, source: DownloadSource) -> Self {
@@ -348,6 +356,7 @@ struct AttemptFailure {
     kind: DownloadFailureKind,
     message: String,
     retryable: bool,
+    restart: bool,
 }
 
 impl AttemptFailure {
@@ -356,6 +365,7 @@ impl AttemptFailure {
             kind,
             message: message.into(),
             retryable: true,
+            restart: false,
         }
     }
 
@@ -474,14 +484,14 @@ where
         )),
     })?;
 
-    let temp = temporary_path(&destination);
+    let resume_key = resume::key(item);
+    let repairing = destination.is_file();
     let mut attempts = Vec::new();
 
     for source in &item.sources {
         let attempts_per_source = item.retries.saturating_add(1);
         for attempt in 1..=attempts_per_source {
             if cancel.is_cancelled() {
-                let _ = fs::remove_file(&temp);
                 return Err(cancelled_error(
                     item,
                     started,
@@ -492,7 +502,21 @@ where
 
             let attempt_started = Instant::now();
             let mut attempt_bytes = 0_u64;
-            let result = download_from_source(
+            let temp = match &resume_key {
+                Some(key) => parent.join(format!(
+                    "{key}{}",
+                    (u128::from(std::process::id()) << 96)
+                        | ((std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            & 0xffffffffffff)
+                            << 48)
+                        | u128::from(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed))
+                )),
+                None => temporary_path(&destination),
+            };
+            let mut result = download_from_source(
                 client,
                 item,
                 source,
@@ -501,9 +525,26 @@ where
                 &mut progress,
                 &mut attempt_bytes,
             );
+            if matches!(&result, Err(f) if f.restart) && !cancel.is_cancelled() {
+                let _ = fs::remove_file(&temp);
+                attempt_bytes = 0;
+                result = download_from_source(
+                    client,
+                    item,
+                    source,
+                    &temp,
+                    cancel,
+                    &mut progress,
+                    &mut attempt_bytes,
+                );
+            }
             match result {
-                Ok((report, insecure_transport)) => {
+                Ok((mut report, verified_file)) => {
+                    let insecure_transport = report.insecure_transport;
+                    // Keep the checkpoint locked until its name is no longer
+                    // visible to another worker scanning this directory.
                     if let Err(error) = replace_file(&temp, &destination) {
+                        drop(verified_file);
                         let _ = fs::remove_file(&temp);
                         let message = format!(
                             "replace {} with the verified download: {error}",
@@ -539,13 +580,27 @@ where
                         error: None,
                         insecure_transport,
                     });
-                    let mut report = report;
+                    cancel.record_download(
+                        attempts.iter().any(|a| a.source != source.kind),
+                        repairing,
+                        report.bytes.saturating_sub(attempt_bytes),
+                    );
+                    drop(verified_file);
                     report.attempts = attempts;
-                    report.insecure_transport = insecure_transport;
                     return Ok(report);
                 }
                 Err(failure) => {
-                    let _ = fs::remove_file(&temp);
+                    let keep = resume_key.is_some()
+                        && matches!(
+                            failure.kind,
+                            DownloadFailureKind::Cancelled
+                                | DownloadFailureKind::Network
+                                | DownloadFailureKind::Timeout
+                        )
+                        && fs::metadata(&temp).is_ok_and(|m| m.len() > 0);
+                    if !keep {
+                        let _ = fs::remove_file(&temp);
+                    }
                     let cancelled = failure.kind == DownloadFailureKind::Cancelled;
                     attempts.push(DownloadAttemptReport {
                         source: source.kind,
@@ -575,7 +630,6 @@ where
                         )
                         .is_err()
                         {
-                            let _ = fs::remove_file(&temp);
                             return Err(cancelled_error(
                                 item,
                                 started,
@@ -694,7 +748,7 @@ fn download_from_source<F>(
     cancel: &CancelToken,
     progress: &mut F,
     attempt_bytes: &mut u64,
-) -> Result<(DownloadReport, bool), AttemptFailure>
+) -> Result<(DownloadReport, File), AttemptFailure>
 where
     F: FnMut(DownloadProgress),
 {
@@ -712,9 +766,54 @@ where
     for (name, value) in &source.headers {
         request = request.header(name, value);
     }
+    let key = resume::key(item);
+    let mut prefix = key.as_ref().and_then(|k| {
+        resume::find(
+            temp.parent()?,
+            k,
+            item.size
+                .or(item.max_bytes)
+                .unwrap_or(MAX_UNIFIED_DOWNLOAD_BYTES),
+        )
+    });
+    if let Some(p) = &prefix {
+        request = request
+            .header(reqwest::header::RANGE, format!("bytes={}-", p.len))
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    }
     let mut response = request.send().map_err(map_reqwest_error)?;
     validate_final_url(source_url.as_str(), response.url())?;
     validate_source_origin(source, response.url())?;
+    let mut total_range = None;
+    if let Some(p) = prefix.take() {
+        if response.status() == reqwest::StatusCode::OK {
+            p.discard();
+        } else if response.status().is_success()
+            || response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        {
+            total_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|h| resume::range_total(h, p.len, item.size, response.content_length()));
+            if total_range.is_none() || response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                p.discard();
+                let mut failure = AttemptFailure::new(
+                    DownloadFailureKind::SizeMismatch,
+                    "续传范围无效，改为完整下载",
+                );
+                failure.restart = true;
+                return Err(failure);
+            }
+            prefix = Some(p);
+        }
+    } else if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(AttemptFailure::new(
+            DownloadFailureKind::SizeMismatch,
+            "未要求分段却收到部分文件",
+        )
+        .permanent());
+    }
     if !response.status().is_success() {
         let status = response.status();
         let failure = AttemptFailure::new(
@@ -733,7 +832,7 @@ where
         );
     }
 
-    let content_length = response.content_length();
+    let content_length = total_range.or_else(|| response.content_length());
     if let (Some(expected), Some(actual)) = (item.size, content_length)
         && expected != actual
     {
@@ -756,7 +855,6 @@ where
         .permanent());
     }
 
-    let _ = fs::remove_file(temp);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -767,25 +865,38 @@ where
                 format!("create temporary download {}: {error}", temp.display()),
             )
         })?;
+    if key.is_some() {
+        file.try_lock().map_err(|e| {
+            AttemptFailure::new(DownloadFailureKind::Io, format!("锁定下载缓存失败：{e}"))
+        })?;
+    }
     let mut hasher = MultiHasher::new(item.sha512.is_some(), item.sha1.is_some());
+    let offset = prefix.as_ref().map_or(0, |p| p.len);
+    if let Some(mut p) = prefix {
+        p.copy_to(&mut file, &mut hasher, cancel)?;
+        p.discard();
+    }
     let started = Instant::now();
     let mut last_report = Instant::now() - Duration::from_secs(1);
     let mut buffer = [0_u8; COPY_BUFFER_BYTES];
-    let mut written = 0_u64;
+    let mut written = offset;
     progress(DownloadProgress {
         relative_path: item.relative_path.clone(),
         resource: item.resource,
         source: source.kind,
-        completed_bytes: 0,
+        completed_bytes: offset,
         total_bytes: total,
         speed_bps: 0,
-        message: "starting download".to_string(),
+        message: if offset > 0 {
+            format!("从 {offset} 字节继续下载")
+        } else {
+            "starting download".to_string()
+        },
     });
 
     loop {
         if cancel.is_cancelled() {
             drop(file);
-            let _ = fs::remove_file(temp);
             return Err(AttemptFailure::new(
                 DownloadFailureKind::Cancelled,
                 "download was cancelled",
@@ -832,7 +943,7 @@ where
             ));
         }
         hasher.update(&buffer[..read]);
-        *attempt_bytes = written;
+        *attempt_bytes = written - offset;
         cancel.transferred(read as u64, written, total);
         if last_report.elapsed() >= Duration::from_millis(100) || written == total {
             last_report = Instant::now();
@@ -843,7 +954,7 @@ where
                 source: source.kind,
                 completed_bytes: written,
                 total_bytes: total.max(written),
-                speed_bps: written.saturating_mul(1000) / elapsed_ms,
+                speed_bps: attempt_bytes.saturating_mul(1000) / elapsed_ms,
                 message: format!("downloaded {written} bytes"),
             });
         }
@@ -861,11 +972,15 @@ where
             format!("sync temporary download {}: {error}", temp.display()),
         )
     })?;
-    drop(file);
-
-    if let Some(expected) = item.size
+    if let Some(expected) = item.size.or(total_range)
         && written != expected
     {
+        if key.is_some() && written < expected {
+            return Err(AttemptFailure::new(
+                DownloadFailureKind::Network,
+                "下载连接提前结束，保留断点",
+            ));
+        }
         let _ = fs::remove_file(temp);
         return Err(AttemptFailure::new(
             DownloadFailureKind::SizeMismatch,
@@ -874,8 +989,10 @@ where
         .permanent());
     }
     let hashes = hasher.finish();
-    verify_hashes(item, &hashes).inspect_err(|_| {
+    verify_hashes(item, &hashes).map_err(|mut failure| {
         let _ = fs::remove_file(temp);
+        failure.restart = offset > 0;
+        failure
     })?;
     progress(DownloadProgress {
         relative_path: item.relative_path.clone(),
@@ -883,7 +1000,7 @@ where
         source: source.kind,
         completed_bytes: written,
         total_bytes: written,
-        speed_bps: written.saturating_mul(1000) / started.elapsed().as_millis().max(1) as u64,
+        speed_bps: attempt_bytes.saturating_mul(1000) / started.elapsed().as_millis().max(1) as u64,
         message: "download verified".to_string(),
     });
 
@@ -904,7 +1021,7 @@ where
             insecure_transport: source_url.scheme() == "http",
             executable: item.executable,
         },
-        source_url.scheme() == "http",
+        file,
     ))
 }
 
@@ -1216,7 +1333,7 @@ fn temporary_path(destination: &Path) -> PathBuf {
 }
 
 fn replace_file(temp: &Path, destination: &Path) -> Result<()> {
-    let backup = temp.with_extension("previous");
+    let backup = temp.with_added_extension("previous");
     let _ = fs::remove_file(&backup);
     let existed = destination.exists();
     if existed {
@@ -1518,6 +1635,177 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn interrupted_file_resumes_on_the_other_source_and_rehashes_the_prefix() {
+        let root = temporary_root("resume");
+        let bytes = vec![42u8; 1048576];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let item = DownloadItem::new(&root, "game.jar", DownloadResourceKind::MinecraftMetadata)
+            .resumable()
+            .with_size(bytes.len() as u64)
+            .with_sha256(digest(&bytes))
+            .with_retries(0)
+            .with_source(DownloadSource::new(
+                format!("{url}/upstream"),
+                DownloadSourceKind::Official,
+            ))
+            .with_source(DownloadSource::new(
+                format!("{url}/mirror"),
+                DownloadSourceKind::Mirror,
+            ));
+        fs::write(root.join("game.jar"), b"broken").unwrap();
+        let server = thread::spawn(move || {
+            for pass in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(std::io::BufRead::read_line(&mut reader, &mut request).unwrap() > 0);
+                }
+                if pass == 0 {
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    socket.write_all(&bytes[..262144]).unwrap();
+                } else {
+                    assert!(request.to_lowercase().contains("range: bytes=262144-"));
+                    write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Length: 786432\r\nContent-Range: bytes 262144-1048575/1048576\r\nConnection: close\r\n\r\n").unwrap();
+                    socket.write_all(&bytes[262144..]).unwrap();
+                }
+            }
+        });
+        let run = crate::task::TaskRegistry::default().start("game-install");
+        let report = download(&client(), &item, &run.context().cancel_token(), |_| {}).unwrap();
+        server.join().unwrap();
+        assert_eq!(report.attempts[1].bytes, 786432);
+        assert_eq!(report.bytes, 1048576);
+        let stats = run.task().snapshot().recovery;
+        assert_eq!(
+            (stats.switches, stats.repaired_files, stats.resumed_bytes),
+            (1, 1, 262144)
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(root.join("game.jar")).unwrap(),
+            vec![42u8; 1048576]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_public_download_resumes_across_tasks_and_rejects_corrupt_prefixes() {
+        for corrupt in [false, true] {
+            let root = temporary_root("resume-task");
+            let bytes = vec![8_u8; 1048576];
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let item =
+                DownloadItem::new(&root, "game.jar", DownloadResourceKind::MinecraftMetadata)
+                    .resumable()
+                    .with_size(bytes.len() as u64)
+                    .with_sha256(digest(&bytes))
+                    .with_retries(0)
+                    .with_source(DownloadSource::new(
+                        format!("http://{}/client", listener.local_addr().unwrap()),
+                        DownloadSourceKind::Official,
+                    ));
+            let server = thread::spawn(move || {
+                for pass in 0..if corrupt { 3 } else { 2 } {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                    let mut request = String::new();
+                    while !request.ends_with("\r\n\r\n") {
+                        assert!(
+                            std::io::BufRead::read_line(&mut reader, &mut request).unwrap() > 0
+                        );
+                    }
+                    let offset = request
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|s| s.strip_prefix("range: bytes="))
+                        .map(|value| value.trim_end_matches('-').parse::<usize>().unwrap());
+                    if pass == 1 {
+                        let start = offset.unwrap();
+                        assert!((1..1048576).contains(&start));
+                        write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-1048575/1048576\r\nConnection: close\r\n\r\n",bytes.len()-start).unwrap();
+                        socket.write_all(&bytes[start..]).unwrap();
+                    } else {
+                        assert!(offset.is_none());
+                        write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").unwrap();
+                        if pass == 0 {
+                            let _ = socket.write_all(&bytes[..131072]);
+                        } else {
+                            socket.write_all(&bytes).unwrap();
+                        }
+                    }
+                }
+            });
+            let cancel = CancelToken::new();
+            let error = download(&client(), &item, &cancel, |update| {
+                if update.completed_bytes > 0 {
+                    cancel.cancel();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(error.code(), crate::task::TaskErrorCode::Cancelled);
+            assert!(!root.join("game.jar").exists());
+            let prefix = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+            let size = fs::metadata(&prefix).unwrap().len();
+            if corrupt {
+                fs::write(prefix, vec![0; size as usize]).unwrap();
+            }
+            let run = crate::task::TaskRegistry::default().start("game-install");
+            download(&client(), &item, &run.context().cancel_token(), |_| {}).unwrap();
+            server.join().unwrap();
+            assert_eq!(
+                run.task().snapshot().recovery.resumed_bytes,
+                if corrupt { 0 } else { size }
+            );
+            assert_eq!(
+                fs::read(root.join("game.jar")).unwrap(),
+                vec![8_u8; 1048576]
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn checkpoint_is_replaced_if_range_is_ignored_or_rejected() {
+        for reject in [false, true] {
+            let root = temporary_root("range");
+            let bytes = vec![3; 1048576];
+            let server = TestServer::start(move |_, n| {
+                if reject && n == 1 {
+                    TestResponse {
+                        status: 416,
+                        ..TestResponse::ok(vec![])
+                    }
+                } else {
+                    TestResponse::ok(vec![3; 1048576])
+                }
+            });
+            let item =
+                DownloadItem::new(&root, "client.jar", DownloadResourceKind::MinecraftMetadata)
+                    .resumable()
+                    .with_size(bytes.len() as u64)
+                    .with_sha256(digest(&bytes))
+                    .with_retries(0)
+                    .with_source(DownloadSource::new(
+                        server.url("/a"),
+                        DownloadSourceKind::Official,
+                    ));
+            let key = super::resume::key(&item).unwrap();
+            fs::write(root.join(format!("{key}1")), b"damaged fragment").unwrap();
+            download(&client(), &item, &CancelToken::new(), |_| {}).unwrap();
+            assert_eq!(fs::read(root.join("client.jar")).unwrap(), bytes);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
