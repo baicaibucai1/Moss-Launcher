@@ -26,7 +26,7 @@ mossbridge-server mods list --dir ./realm --json
 
 ### 可选的游戏性能采样
 
-使用 Minecraft 1.21.1 和 NeoForge 21.1.268 起的 21.1 版本时，可在停服后将 `moss-performance-1.21.1-neoforge-1.0.0.jar` 放入项目的 `server/mods/`，以 `server/` 为工作目录启动游戏服务端。该模组独立于登录桥，玩家无需安装。
+使用 Minecraft 1.21.1 和 NeoForge 21.1.268 起的 21.1 版本时，可在停服后将 `moss-performance-1.21.1-neoforge-1.2.0.jar` 放入项目的 `server/mods/`，以 `server/` 为工作目录启动游戏服务端。该模组独立于登录桥，玩家无需安装。
 
 每约 10 秒覆盖 `server/moss-performance.json`。使用 `mossbridge-server dashboard --dir ./realm` 查看概览，或在本机面板点击「刷新」。面板最多保留最近 12 次不同样本的 MSPT 和堆占用趋势。超过 30 秒、超过 4096 字节或格式异常的样本会被忽略。面板不轮询，未安装时仍可使用其他管理功能。
 
