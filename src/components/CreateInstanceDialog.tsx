@@ -341,6 +341,8 @@ export function CreateInstanceDialog({
       ? javaCheck
       : null;
   const javaReady = Boolean(currentJavaCheck?.found);
+  const autoJava = (loaderKind === "forge" || loaderKind === "neoForge") &&
+    status?.javaInstallSupported && javaMajor != null && javaMajor >= 8 && javaMajor <= 25;
   const packInstallable =
     Boolean(selectedPack) &&
     (selectedPack?.inspection.installSupported ?? false);
@@ -763,7 +765,7 @@ export function CreateInstanceDialog({
                       </Notice>
                     ) : (
                       <Notice tone="warning" title={`需要 Java ${javaMajor}`}>
-                        本机没有找到目标版本要求的主版本 Java。Minecraft 不会自动假定其他主版本兼容。
+                        {autoJava ? "安装游戏时将自动下载匹配的便携 Java，不会更改系统 Java。" : "本机未找到匹配的 Java，请先配置运行环境。"}
                       </Notice>
                     )
                   ) : null}
@@ -798,7 +800,7 @@ export function CreateInstanceDialog({
             <div className="tile-summary">
               <span>{minecraftVersion} · {loaderKind === "vanilla" ? "原版" : LOADER_LABELS[loaderKind] + " " + loaderVersion}{selectedLoader && !selectedLoader.stable ? "（测试版）" : ""}</span>
               {loaderKind !== "vanilla" && <button className="text-button" type="button" disabled={locked} onClick={removeLoader}>恢复原版</button>}
-              {javaRequirementKnown && !javaReady && !javaCheckBusy && <button className="text-button" type="button" disabled={locked} onClick={() => setPanel("java")}>配置 Java {javaMajor}</button>}
+              {javaRequirementKnown && !javaReady && !javaCheckBusy && <button className="text-button" type="button" disabled={locked} onClick={() => setPanel("java")}>{autoJava ? "随安装下载便携 Java" : "配置 Java"} {javaMajor}</button>}
             </div>
           )}
         </div>

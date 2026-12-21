@@ -340,7 +340,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                 </div>}
                 <Field
                   label="Minecraft 下载源"
-                  hint="用于版本清单、游戏本体、运行库和资源文件。自动模式优先使用官方源，失败时切换到国内镜像。加载器、Java 和模组仍使用各自的下载渠道。"
+                  hint="自动模式根据耗时、速度与成功率分配官方源和 BMCLAPI 的下载请求。支持的文件可换源续传，完成后仍会校验完整文件。仅官方模式关闭镜像回退。"
                 >
                   <select
                     value={source}
@@ -349,7 +349,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                   >
                     <option value="auto">自动选择（推荐）</option>
                     <option value="bmclapi">国内镜像优先 · BMCLAPI（失败时使用官方源）</option>
-                    <option value="official">仅使用官方源 · Mojang</option>
+                    <option value="official">仅使用官方源</option>
                   </select>
                 </Field>
                 {sourceError && <Notice tone="danger" title="下载源设置失败">{sourceError}</Notice>}

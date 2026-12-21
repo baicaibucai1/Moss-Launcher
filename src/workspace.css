@@ -72,7 +72,10 @@ button[aria-busy=true] { cursor: progress; }
 }
 .page-activity .task-idle { display: flex; gap: 12px; align-items: center; color: var(--muted); font-size: 14px; }
 .page-activity .task-idle .text-button { margin-left: auto; }
-.task-recovery { margin-top: 8px; }
+.task-resume { flex-wrap: wrap; padding-block: 6px; }
+.task-resume strong { overflow-wrap: anywhere; color: var(--text); }
+.task-recovery { margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
+.task-recovery > span { font-size: 13px; }
 .binding-form { display: grid; gap: var(--space-3); min-width: 0; }
 .binding-actions { justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
 .binding-actions > span { flex: 1; margin-right: auto; color: var(--muted); font-size: 13px; }

@@ -1,6 +1,6 @@
+mod recovery;
 use crate::commands::{
     emit_stage_with_task, emit_task_snapshot, emit_task_stage, prepare_instance_runtime,
-    resolve_instance_java,
 };
 use crate::instances::{CreateInstanceRequest, InstanceView};
 use crate::tasks::AppTask;
@@ -299,6 +299,7 @@ fn install_task(
     let context = task.context();
     let cancel = context.cancel_token();
     let instance = state.instance_by_id(&instance_id)?;
+    task.handle().bind_instance(&instance.id);
     let mut install_marker = GameInstallMarkerGuard::begin(
         instance.state_root.clone(),
         instance.id.clone(),
@@ -315,20 +316,24 @@ fn install_task(
     );
     let paths =
         GamePaths::with_runtime_root(instance.game_root.clone(), instance.runtime_root.clone());
-    let java = resolve_instance_java(state, &instance)
-        .map(|runtime| runtime.path)
-        .ok();
     let client = http::client()?;
-    let installed: InstalledVersion = prepare_instance_runtime(
-        &client,
-        &paths,
-        &instance,
-        java.as_deref(),
-        |stage, message| {
-            context.set_phase(stage);
-            emit_task_stage(app, &context, stage, message, "info");
-        },
+    let emit = |stage: &str, message: String| {
+        context.set_phase(stage);
+        emit_task_stage(app, &context, stage, message, "info");
+    };
+    let installed: InstalledVersion = recovery::with_retry(
         &cancel,
+        || {
+            let java = recovery::installer_java(state, &instance, &cancel, emit, |done, total| {
+                context.set_bytes(done, total)
+            })?;
+            context.set_bytes(0, 0);
+            prepare_instance_runtime(&client, &paths, &instance, java.as_deref(), emit, &cancel)
+        },
+        |reason| {
+            context.set_phase("retrying");
+            emit_task_stage(app, &context, "retrying", reason.to_string(), "warning");
+        },
     )?;
     install_marker.finish()?;
     context.set_phase("completed");
@@ -337,7 +342,7 @@ fn install_task(
     emit_task_stage(
         app,
         &context,
-        "completed",
+        "ready",
         format!("「{}」已准备完成：{}", instance.name, installed.id),
         "success",
     );

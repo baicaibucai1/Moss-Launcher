@@ -1726,7 +1726,7 @@ pub(crate) fn resolve_instance_java(
     resolve_instance_java_for_major(state, instance, required)
 }
 
-fn resolve_instance_java_for_major(
+pub(crate) fn resolve_instance_java_for_major(
     state: &AppState,
     instance: &crate::instances::ActiveInstance,
     required: u32,

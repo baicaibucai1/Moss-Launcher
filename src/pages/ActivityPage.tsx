@@ -84,6 +84,13 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
 
   const [taskFilter, setTaskFilter] = useViewState<TaskFilter>("tasks.filter", "all");
   const [logFilter, setLogFilter] = useViewState<LogFilter>("tasks.logs", "all");
+  const pending = controller.instanceList?.instances.filter(instance =>
+    ["interrupted", "failed"].includes(instance.installState) && !instance.manifestError &&
+    !tasks.some(t => t.kind === "game-install" && t.instanceId === instance.id && t.status !== "cancelled")) ?? [];
+  const resume = (id: string) => {
+    setTaskFilter("all");
+    void controller.handleInstallInstance(id);
+  };
 
   const filteredTasks = useMemo(
     () => tasks.filter((task) => taskMatchesFilter(task, taskFilter)),
@@ -116,6 +123,10 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
           activeTask.error?.message ??
           (activeTask.status === "cancelling"
             ? "正在等待当前操作结束并清理临时文件"
+            : activeTask.phase === "retrying"
+              ? "正在重新检查失败的文件，已通过校验的文件会保留。"
+            : activeTask.phase === "java-runtime"
+              ? "正在准备加载器需要的便携 Java，不更改系统环境。"
             : activeTask.kind === "game-install"
               ? "正在下载并校验游戏文件。完成后可回到首页手动启动游戏。"
               : activeTask.kind === "game-launch"
@@ -237,6 +248,22 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
         )}
       </SectionCard>
 
+      {pending.length > 0 && (
+        <SectionCard title="待恢复的安装" icon={<DownloadIcon />}
+          description="继续安装会复用已校验的文件。Forge 和 NeoForge 缺少运行环境时会尝试准备便携 Java。">
+          {pending.map(instance => (
+            <div key={instance.id} className="task-idle task-resume">
+              <strong>{instance.name}</strong>
+              <span>{instance.installState === "failed" ? "上次安装失败" : "已中断"}</span>
+              <button className="text-button" type="button" onClick={() => resume(instance.id)}
+                disabled={!controller.tauriRuntime || !!busy || controller.instanceBusy || phase !== "idle"}>
+                继续安装
+              </button>
+            </div>
+          ))}
+        </SectionCard>
+      )}
+
       <SectionCard
         title="任务历史"
         description={
@@ -283,6 +310,8 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
             {filteredTasks.map((task) => (
               <TaskHistoryItem
                 task={task}
+                onRetry={resume}
+                controller={controller}
                 onNavigate={onNavigate}
                 onCancel={task.id === activeTask?.id ? undefined : () => void cancelActiveTask(task.id)}
                 javaMajor={
@@ -384,12 +413,16 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
 }
 
 function TaskHistoryItem({
+  onRetry,
   task,
+  controller,
   onNavigate,
   onCancel,
   javaMajor,
 }: {
   task: TaskSnapshot;
+  onRetry: (id: string) => void;
+  controller: LauncherController;
   onNavigate: Navigate;
   onCancel?: () => void;
   javaMajor?: number | null;
@@ -397,10 +430,23 @@ function TaskHistoryItem({
   const progress = taskProgress(task);
   const terminal = isTerminalTask(task);
   const title = taskDisplayTitle(task, javaMajor);
+  const target = task.kind === "game-install" && task.instanceId
+    ? controller.instanceList?.instances.find(i => i.id === task.instanceId) : undefined;
+  const newer = target && controller.tasks.some(t => t.kind === task.kind &&
+    t.instanceId === target.id && t.startedAtMs > task.startedAtMs);
+  const blocked = !!controller.busy || controller.instanceBusy || controller.phase !== "idle";
+  const downloadIssue = task.error && ["network", "timeout", "hash_mismatch", "size_mismatch", "not_found"].includes(task.error.code);
+  const javaIssue = task.phase === "java-runtime" || /便携 Java|配置的 Java|运行环境中配置 Java/.test(task.error?.message ?? "");
+  const recovery = task.recovery;
+  const recovered = recovery && [
+    recovery.switches > 0 && "自动换源 " + recovery.switches + " 次",
+    recovery.resumedBytes > 0 && "续传节省 " + formatBytes(recovery.resumedBytes),
+    recovery.repairedFiles > 0 && "已修复 " + recovery.repairedFiles + " 个文件",
+  ].filter(Boolean).join(" · ");
   return (
     <li className={`task-history-item is-${taskStatusTone(task.status)}`}>
       <div className="task-history-head">
-        <strong>{title}</strong>
+        <strong>{title}{target && " · " + target.name}</strong>
         <StatusBadge
           tone={taskStatusTone(task.status)}
           label={taskStatusLabel(task.status)}
@@ -430,6 +476,7 @@ function TaskHistoryItem({
           indeterminate={!terminal && progress.value === null}
         />
       ) : null}
+      {recovered && <p className="task-history-message">{recovered}</p>}
       {task.error ? (
         <p className="task-history-message is-error">
           <code>{taskErrorCodeLabel(task.error.code)}</code>
@@ -439,7 +486,17 @@ function TaskHistoryItem({
         <p className="task-history-message">{taskStatusDetail(task)}</p>
       )}
       {task.status === "failed" && <div className="task-recovery">
-        {task.kind === "java-install" ? (
+        {target ? (
+          newer ? <span>已有更新的安装任务，请查看最新记录。</span> : <>
+            <span>{javaIssue ? "请检查 Java 版本及实例指定的路径。" :
+              task.error?.code === "io" ? "请确认磁盘空间和目录写入权限，关闭占用游戏文件的程序后重试。" :
+              downloadIssue ? "请检查网络或下载源。重试会复用校验通过的文件。" : "重试会继续安装到原实例，无需重新创建。"}</span>
+            <button type="button" className="text-button" disabled={blocked}
+              onClick={() => onRetry(target.id)}>重试安装</button>
+            {javaIssue ? <button type="button" className="text-button" onClick={() => onNavigate("settings", "environment")}>检查 Java 环境</button>
+              : downloadIssue && <button type="button" className="text-button" onClick={() => onNavigate("settings", "curseforge")}>下载设置</button>}
+          </>
+        ) : task.kind === "java-install" ? (
           <button type="button" className="text-button" onClick={() => onNavigate("settings", "environment")}>检查 Java 环境</button>
         ) : task.kind === "game-launch" || task.kind === "server-sync" ? (
           <button type="button" className="text-button" onClick={() => onNavigate("overview")}>回首页检查启动条件</button>

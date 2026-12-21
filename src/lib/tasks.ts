@@ -54,6 +54,8 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 const TASK_PHASE_LABELS: Record<string, string> = {
+  "java-runtime": "准备便携 Java",
+  retrying: "正在自动重试",
   backup: "正在备份",
   restoring: "正在恢复",
   copying: "正在复制",

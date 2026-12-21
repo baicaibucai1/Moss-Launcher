@@ -103,12 +103,15 @@ export function OverviewPage({ controller, onNavigate, book }: {
   const installLabel = activeInstance && gameInstallLabel(activeInstance.installState);
   const installing = activeInstance?.installState === "installing";
   const installerNeedsJava = activeInstance?.loader?.kind === "neoForge" || activeInstance?.loader?.kind === "forge";
+  const autoJava = installerNeedsJava && !derived.javaAvailable && status?.javaInstallSupported &&
+    !activeInstance?.java.path && (!activeInstance?.java.major || activeInstance.java.major === status.javaRequiredMajor) &&
+    (status.javaRequiredMajor == null || (status.javaRequiredMajor >= 8 && status.javaRequiredMajor <= 25));
   const action = recheck ? "recheck" : installLabel ? "install" : needsUpdate ? "sync" : "launch";
   const disabled = !tauriRuntime ? locked || !activeInstance
     : action === "launch" ? derived.launchDisabled
     : locked || checking || installing ||
       (action === "sync" && activeInstance?.isolation === "shared") ||
-      (action === "install" && installerNeedsJava && !derived.javaAvailable);
+      (action === "install" && installerNeedsJava && !derived.javaAvailable && !autoJava);
 
   function switchTo(id: string) {
     if (locked) return;
@@ -154,7 +157,8 @@ export function OverviewPage({ controller, onNavigate, book }: {
     if (derived.isRunning) return pid ? `运行中 · PID ${pid}` : "游戏运行中";
     if (traveling || checking || instanceBusy) return launchLabel();
     if (recheck) return "同步检查失败";
-    if (installLabel && installerNeedsJava && !derived.javaAvailable) return "请先安装 Java";
+    if (installLabel && autoJava) return ("将自动准备便携 Java " + (status?.javaRequiredMajor ?? "")).trim();
+    if (installLabel && installerNeedsJava && !derived.javaAvailable) return "请检查 Java 环境";
     switch (activeInstance?.installState) {
       case "missing": return "游戏尚未下载";
       case "installing": return "游戏正在安装";

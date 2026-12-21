@@ -1318,6 +1318,8 @@ export interface InstallPackInstanceRequest {
 }
 
 export type StageKind =
+  | "java-runtime"
+  | "retrying"
   | "metadata"
   | "checking"
   | "downloading"
@@ -1390,8 +1392,10 @@ export type TaskErrorCode =
   | "other";
 
 export interface TaskSnapshot {
+  recovery?: { switches: number; resumedBytes: number; repairedFiles: number };
   id: string;
   kind: string;
+  instanceId?: string;
   status: TaskStatus;
   phase: string;
   completedSteps: number;

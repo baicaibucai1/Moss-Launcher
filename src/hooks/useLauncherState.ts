@@ -92,6 +92,8 @@ import type {
 } from "../types";
 
 export const STAGE_LABELS: Record<StageKind, string> = {
+  "java-runtime": "准备便携 Java",
+  retrying: "自动重试",
   metadata: "获取运行时信息",
   checking: "环境检查",
   downloading: "下载依赖",
@@ -201,6 +203,8 @@ function phaseFromStage(stage: StageKind): GamePhase | null {
   }
   if (
     stage === "checking" ||
+    stage === "java-runtime" ||
+    stage === "retrying" ||
     stage === "downloading" ||
     stage === "installing" ||
     stage === "preparing"
@@ -1426,6 +1430,14 @@ export function useLauncherState(): LauncherController {
           setInstanceError("游戏文件尚未就绪，请重新检查或修复。");
           return false;
         }
+        if (!status?.javaPath && (next.loader?.kind === "forge" || next.loader?.kind === "neoForge")) {
+          try {
+            const refreshed = await getLauncherStatus();
+            setStatus(current => !current || current.instanceId === refreshed.instanceId ? refreshed : current);
+          } catch {
+            pushActivity("checking", "安装已完成，请在运行环境中重新检查 Java。", "warning");
+          }
+        }
         pushActivity(
           "preparing",
           `实例「${next.name}」的游戏文件已准备完成`,
@@ -1451,7 +1463,7 @@ export function useLauncherState(): LauncherController {
         setInstanceBusy(false);
       }
     },
-    [busy, instanceBusy, phase, pushActivity, tauriRuntime],
+    [busy, instanceBusy, phase, pushActivity, tauriRuntime, status?.javaPath],
   );
 
   const handleUpdateInstanceServer = useCallback(
