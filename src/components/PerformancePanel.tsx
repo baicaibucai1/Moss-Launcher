@@ -206,7 +206,7 @@ export default function PerformancePanel({ instance, controller, tab, disabled, 
             </div>}
           </>}
           <h4>游戏内调节</h4>
-          <p>视距试验需要 Moss Performance 1.2.0。请将辅助模组放入 mods 目录，适用于 1.21.1 和 NeoForge 21.1.268 及更高的 21.1 版本。无此模组时只能记录进程统计，以下选项不生效。</p>
+          <p>视距试验需要 Moss Performance 1.2.0 或更新版本。请将辅助模组放入 mods 目录，适用于 1.21.1 和 NeoForge 21.1.268 及更高的 21.1 版本。无此模组时只能记录进程统计，以下选项不生效。</p>
           <div className="perf-grid">
             {toggle("adaptive", "自适应视距", "结合帧率和 1% Low，持续卡顿才降低，稳定后逐步回升", !helper)}
             {toggle("background", "后台限帧", "游戏窗口失焦时最多 30 FPS", !helper)}

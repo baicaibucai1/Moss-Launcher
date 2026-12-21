@@ -86,7 +86,7 @@ export default function GameReport({ history, onSetup }: { history: Session[]; o
   if (!current) return <div className="perf-empty">
     <ActivityIcon /><strong>还没有游戏报告</strong>
     <p>在性能优化中勾选「保存游戏报告」并确认应用。游戏退出前请保持 Moss 运行。</p>
-    <p>安装 Moss Performance 1.1.0 后可查看帧时间、卡顿和模组变化。未安装时仅记录进程统计。</p>
+    <p>安装 Moss Performance 1.1.0 或更新版本后可查看帧时间、卡顿和模组变化。未安装时仅记录进程统计。</p>
     <button type="button" className="button button-secondary" onClick={onSetup}>前往性能优化</button>
   </div>;
   const sample = current.sample;
@@ -128,7 +128,7 @@ export default function GameReport({ history, onSetup }: { history: Session[]; o
       <h4>旧版报告 · 最后一段 {seconds(sample.intervalMs)}</h4>
       <p>{sample.gpu} · 平均 FPS {sample.fps.toFixed(1)} · 1% Low {sample.low.toFixed(1)} · GC {sample.gcMs} ms</p>
       <p>视距 {sample.distance} · {sample.chunks} 个区块 · {sample.entities} 个实体 · 堆 {sample.heapMb} / {sample.maxHeapMb} MiB</p>
-    </> : <p>本次只有进程统计。请安装匹配的 Moss Performance 1.1.0，进入世界连续前台游玩至少 10 秒。</p>}
+    </> : <p>本次只有进程统计。请安装匹配的 Moss Performance 1.1.0 或更新版本，进入世界连续前台游玩至少 10 秒。</p>}
     {history[compare] && <Comparison current={current} baseline={history[compare]} />}
     <div className="perf-grid">{stats.map(([name, value]) =>
       <div className="perf-stat" key={name}>{name}<strong>{value}</strong></div>)}</div>

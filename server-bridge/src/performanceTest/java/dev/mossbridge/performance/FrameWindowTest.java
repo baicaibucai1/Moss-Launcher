@@ -2,6 +2,15 @@ package dev.mossbridge.performance;
 
 public final class FrameWindowTest {
     public static void main(String[] args) {
+        var ticks = new TickWindow();
+        ticks.record(50_000_000L);
+        ticks.record(70_000_000L);
+        ticks.record(51_000_000L);
+        if (ticks.slow != 2 || ticks.peak != 70_000_000L) throw new AssertionError("slow ticks");
+        ticks.reset();
+        if (ticks.slow != 0 || ticks.peak != 0 || TickWindow.until(100, 159) != 160
+                || TickWindow.until(100, 160) != 0 || TickWindow.until(200, 150) != 0)
+            throw new AssertionError("server diagnostic expiry");
         var scenes = new SceneKey();
         String key = SceneKey.digest("example.invalid", "world", "1920x1080");
         if (key.length() != 64 || key.contains("example") || key.equals(SceneKey.digest("example.invalid", "world", "1280x720")))
