@@ -986,8 +986,26 @@ fn url_contains_credentials(url: &Url) -> bool {
 }
 
 fn fetch_manifest(client: &reqwest::blocking::Client, url: &str) -> Result<UpdateManifest> {
-    let response = client
-        .get(url)
+    use reqwest::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
+    // Keep at most four public Moss manifests in memory. Always revalidate;
+    // never treat network failures or an unrelated 304 as a cache hit.
+    struct Cached {
+        url: String,
+        tag: String,
+        bytes: Arc<[u8]>,
+    }
+    static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+    let cached = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|e| e.url == url)
+        .map(|e| (e.tag.clone(), e.bytes.clone()));
+    let mut request = client.get(url);
+    if let Some((tag, _)) = &cached {
+        request = request.header(IF_NONE_MATCH, tag);
+    }
+    let response = request
         .send()
         .with_context(|| format!("GET {url}"))?
         .error_for_status()
@@ -995,6 +1013,31 @@ fn fetch_manifest(client: &reqwest::blocking::Client, url: &str) -> Result<Updat
     if !manifest_url_allowed(response.url()) {
         bail!("manifest resolved to an insecure URL: {}", response.url());
     }
+    let direct = response.url().as_str() == url
+        && response.url().query().is_none()
+        && !url_contains_credentials(response.url());
+    let etag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if direct
+            && let Some((tag, bytes)) = cached
+            && Some(tag) == etag
+        {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        bail!("unexpected manifest revalidation response");
+    }
+    let storable = direct
+        && !response
+            .headers()
+            .get_all(CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("no-store"));
     if response
         .content_length()
         .is_some_and(|length| length > MAX_MANIFEST_BYTES as u64)
@@ -1010,7 +1053,26 @@ fn fetch_manifest(client: &reqwest::blocking::Client, url: &str) -> Result<Updat
         bail!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
     }
 
-    serde_json::from_slice(&body).with_context(|| format!("parse manifest from {url}"))
+    let parsed =
+        serde_json::from_slice(&body).with_context(|| format!("parse manifest from {url}"))?;
+    if direct {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|e| e.url != url);
+        if storable
+            && let Some(tag) = etag
+            && tag == format!("\"{:x}\"", Sha256::digest(&body))
+        {
+            if cache.len() >= 4 {
+                cache.remove(0);
+            }
+            cache.push(Cached {
+                url: url.to_owned(),
+                tag,
+                bytes: body.into(),
+            });
+        }
+    }
+    Ok(parsed)
 }
 
 fn manifest_matches_server(manifest: &UpdateManifest, host: &str, port: u16) -> bool {
@@ -1244,6 +1306,51 @@ mod tests {
                 entry.path().display()
             );
         }
+    }
+
+    #[test]
+    fn revalidates_cached_manifest_and_rejects_unrelated_304() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", socket.local_addr().unwrap());
+        let body = serde_json::to_string(&manifest("localhost:25565")).unwrap();
+        let tag = format!("\"{:x}\"", Sha256::digest(body.as_bytes()));
+        let worker = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (mut conn, _) = socket.accept().unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0; 1024];
+                while !data.ends_with(b"\r\n\r\n") {
+                    let n = conn.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&buf[..n]);
+                }
+                if i == 0 {
+                    write!(conn,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {tag}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                } else {
+                    assert!(
+                        String::from_utf8(data)
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains(&format!("if-none-match: {tag}"))
+                    );
+                    write!(
+                        conn,
+                        "HTTP/1.1 304 Not Modified\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                        if i == 1 { &tag } else { "bad" }
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(super::fetch_manifest(&client, &url).unwrap().name, "Test");
+        }
+        assert!(super::fetch_manifest(&client, &url).is_err());
+        worker.join().unwrap();
     }
 
     fn manifest(server: &str) -> UpdateManifest {
