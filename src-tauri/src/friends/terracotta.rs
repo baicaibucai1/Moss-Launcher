@@ -311,6 +311,9 @@ fn apply_state(state: State, updates: &Updates, host: bool) -> Result<(), String
             });
         }
         "exception" => {
+            if state.failure == Some(4) {
+                updates.send_modify(|v| v.closed_by_host = true);
+            }
             return Err(match state.failure {
                 Some(0) => "未能连接房主，请确认房间仍开放，或换用 Moss 邀请",
                 Some(1) => "与房主的连接已中断",
@@ -382,11 +385,10 @@ pub(super) async fn run(
             let session = room(&mut service, &client, &base, updates, player, invite);
             tokio::pin!(session);
             tokio::select! {
-                _ = super::native::share_terracotta(updates, player), if invite.is_none() => session.await,
+                _ = super::native::share_terracotta(updates, player), if invite.is_none() && updates.borrow().engine!=super::Engine::Dual => session.await,
                 result = &mut session => result,
             }
         } => result,
-        result = watch_guest(updates, Duration::from_secs(4), super::lan::world_exists), if invite.is_some() => result,
         _ = stopped => Ok(()),
     };
     // The official helper unpacks EasyTier under a new, timestamped path
@@ -414,30 +416,6 @@ async fn read_state(client: &Client, base: &str) -> Result<State, String> {
         .await
         .map_err(|_| SERVICE_ERROR)?;
     serde_json::from_slice(&data).map_err(|_| SERVICE_ERROR.into())
-}
-
-// EasyTier can keep the local listener open after a remote host disappears.
-// Check the Minecraft response through the tunnel, not just the listener.
-async fn watch_guest(
-    updates: &Updates,
-    delay: Duration,
-    probe: impl AsyncFn(u16) -> bool,
-) -> Result<(), String> {
-    let mut missed = 0;
-    loop {
-        sleep(delay).await;
-        let address = updates.borrow().address.clone();
-        let Some(address) = address else { continue };
-        let (_, port) = launcher_core::parse_server_address(&address).map_err(|_| SERVICE_ERROR)?;
-        if probe(port).await {
-            missed = 0;
-        } else {
-            missed += 1;
-            if missed >= 3 {
-                return Err("房主的世界已关闭或连续三次未响应，请重新加入".into());
-            }
-        }
-    }
 }
 
 async fn room(
@@ -509,14 +487,25 @@ mod tests {
         apply_state(serde_json::from_value(state).unwrap(), &updates, false).unwrap();
         assert_eq!(updates.borrow().host_name.as_deref(), Some("Host"));
         let calls = std::cell::Cell::new(0);
-        let result = watch_guest(&updates, Duration::ZERO, async |port| {
-            assert_eq!(port, 45678);
-            calls.set(calls.get() + 1);
-            assert!(calls.get() <= 6);
-            calls.get() == 3
-        })
+        let (public, _) =
+            tokio::sync::watch::channel(RoomView::connecting(Engine::Terracotta, false));
+        let result = super::super::routing::monitor(
+            &public,
+            &mut updates.subscribe(),
+            async |port| {
+                assert_eq!(port, 45678);
+                calls.set(calls.get() + 1);
+                assert!(calls.get() <= 6);
+                if calls.get() <= 3 {
+                    assert!(public.borrow().address.is_none());
+                }
+                (calls.get() == 3).then_some(35)
+            },
+            Duration::ZERO,
+        )
         .await;
-        assert!(result.is_err());
+        assert!(result.contains("三次"));
+        assert_eq!(public.borrow().ping_ms, Some(35));
         assert_eq!(calls.get(), 6);
     }
 

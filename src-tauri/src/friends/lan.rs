@@ -58,10 +58,15 @@ async fn discover() -> io::Result<Vec<u16>> {
 }
 
 pub(super) async fn world_exists(port: u16) -> bool {
+    latency(port).await.is_some()
+}
+
+pub(super) async fn latency(port: u16) -> Option<u64> {
     let task = tokio::task::spawn_blocking(move || {
-        launcher_core::ping_server(&format!("127.0.0.1:{port}")).is_ok_and(|s| s.protocol.is_some())
+        let status = launcher_core::ping_server(&format!("127.0.0.1:{port}")).ok()?;
+        status.protocol.map(|_| status.latency_ms)
     });
-    matches!(timeout(Duration::from_secs(6), task).await, Ok(Ok(true)))
+    timeout(Duration::from_secs(6), task).await.ok()?.ok()?
 }
 
 pub(super) async fn game_port(updates: &Updates, port: Option<u16>) -> Result<u16, String> {

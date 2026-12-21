@@ -48,6 +48,15 @@
 .friends .friend-port input { max-width: 185px; }
 .friend-copy input { min-width: 0; font-family: Consolas, monospace; }
 .friend-online { color: var(--success); }
+.friend-room-heading, .friend-actions, .friend-temporary { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.friend-temporary, .friend-quality { padding: 10px 14px; border-radius: 9px; background: var(--surface-soft); font-size: var(--font-sm); }
+.friend-saved { display: grid; gap: 8px; width: 100%; border-top: 1px solid var(--border); padding-top: 16px; }
+.friend-saved h3 { margin: 0; font-size: 16px; }
+.friend-saved > div { display: flex; justify-content: space-between; gap: 8px; }
+.friend-saved button:first-child { text-align: left; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.friend-saved button:last-child { flex: none; }
+.friend-mods summary { cursor: pointer; }
+.friend-mods .text-button { display: block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .friend-members { list-style: none; margin: 16px 0; padding: 0; }
 .friend-members li { padding-block: 6px; overflow-wrap: anywhere; }
 .friend-members small { margin-left: 10px; }

@@ -2656,7 +2656,7 @@ export async function applyServerSync(
   return invoke<ServerSyncApplied>("apply_server_sync", { address });
 }
 
-export type FriendEngine = "terracotta" | "iroh";
+export type FriendEngine = "auto" | "dual" | "terracotta" | "iroh";
 
 export type FriendRequest =
   | { action: "host"; engine: FriendEngine; port?: number }
@@ -2664,6 +2664,7 @@ export type FriendRequest =
 
 export interface FriendRoom {
   id: number;
+  sessionId: number;
   engine: FriendEngine;
   host: boolean;
   phase: "connecting" | "ready" | "ended";
@@ -2675,9 +2676,15 @@ export interface FriendRoom {
   hostName: string | null;
   route: "direct" | "relay" | null;
   rttMs: number | null;
+  pingMs: number | null;
+  probes: number;
+  missed: number;
+  retries: number;
+  fallback: boolean;
 }
 
 export interface FriendModPlan {
+  extras: string[];
   game: string;
   loader: PackLoader | null;
   compatible: boolean;

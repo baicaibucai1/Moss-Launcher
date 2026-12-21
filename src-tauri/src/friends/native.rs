@@ -1,4 +1,4 @@
-use super::{Updates, lan, mods::Manifest, progress, terracotta};
+use super::{Updates, mods::Manifest, progress, terracotta};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
@@ -35,7 +35,7 @@ type Secret = [u8; 24];
 
 // The invite identifies an ephemeral endpoint, a room capability and one
 // built-in rendezvous relay. The guest never supplies a TCP destination.
-fn encode(id: EndpointId, secret: &Secret, relay: &RelayUrl) -> String {
+pub(super) fn encode(id: EndpointId, secret: &Secret, relay: &RelayUrl) -> String {
     let mut bytes = Vec::from(id.as_bytes());
     bytes.extend_from_slice(secret);
     bytes.extend_from_slice(relay.as_str().as_bytes());
@@ -190,19 +190,6 @@ async fn serve_peer(
     });
 }
 
-async fn wait_for_world_close(port: u16) {
-    // Allow one missed status reply while the integrated server is busy.
-    let mut missed = false;
-    loop {
-        sleep(Duration::from_secs(5)).await;
-        let online = lan::world_exists(port).await;
-        if missed && !online {
-            return;
-        }
-        missed = !online;
-    }
-}
-
 async fn host(
     endpoint: &Endpoint,
     port: Option<u16>,
@@ -220,14 +207,9 @@ async fn host(
     let expires = Instant::now() + INVITE_LIFETIME;
     let mut peers = JoinSet::new();
     let mut refresh = interval(Duration::from_secs(2));
-    let closed = async {
-        if let Some(port) = port {
-            wait_for_world_close(port).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    tokio::pin!(closed);
+    let first_invite = sleep(Duration::from_secs(10));
+    tokio::pin!(first_invite);
+    let mut published = false;
     if port.is_some() {
         updates.send_modify(|view| {
             view.host_name = Some(player.into());
@@ -236,10 +218,11 @@ async fn host(
     }
     loop {
         tokio::select! {
-            _ = &mut closed => return Err("本机世界已关闭或停止响应，联机已结束".into()),
+            _ = &mut first_invite, if !published => return Err("Iroh 未能生成可用的邀请，请稍后重试".into()),
             _ = refresh.tick() => {
                 let addr = endpoint.addr();
                 let code = addr.relay_urls().next().map(|relay| encode(endpoint.id(), &secret, relay));
+                published |= code.is_some();
                 updates.send_modify(|view| {
                     if port.is_none() {
                         view.moss_invite = code.filter(|_| Instant::now() < expires)
@@ -281,7 +264,13 @@ async fn forward_guest(
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
-            _ = connection.closed() => return Err("与房主的连接已中断，请重新加入".into()),
+            reason = connection.closed() => {
+                if matches!(reason,iroh::endpoint::ConnectionError::ApplicationClosed(_)) {
+                    updates.send_modify(|v|v.closed_by_host=true);
+                    return Err("房主已关闭连接".into());
+                }
+                return Err("与房主的连接已中断，请重新加入".into())
+            },
             _ = refresh.tick() => {
                 let paths = connection.paths();
                 let selected = paths.iter().find(|path| path.is_selected());
@@ -358,7 +347,7 @@ pub(super) async fn run(
         if let Some(code) = invite {
             guest(&endpoint, code, player, updates).await
         } else {
-            let port = lan::game_port(updates, port).await?;
+            let port = port.ok_or("请先确认开放的游戏端口")?;
             host(&endpoint, Some(port), player, updates).await
         }
     };
@@ -540,6 +529,11 @@ mod tests {
                 .pop()
                 .unwrap();
             let invite = encode(server.id(), &secret, &relay);
+            let combined = format!("MOSS-A-1-{invite}~U/0000-0000-0000-0000");
+            assert_eq!(
+                super::super::routing::dual(&combined).unwrap().unwrap().0,
+                invite
+            );
             let (decoded, key) = decode(&invite).unwrap();
             assert_eq!(decoded.id, server.id());
             assert_eq!(key, secret);

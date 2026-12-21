@@ -152,6 +152,18 @@ impl Manifest {
             .cloned()
             .collect()
     }
+
+    fn extras(&self, report: &ModScanReport) -> Vec<String> {
+        let expected: HashSet<_> = self.mods.iter().map(|m| &m.sha256).collect();
+        report
+            .mods
+            .iter()
+            .filter(|m| {
+                m.enabled && m.mod_id != "moss_performance" && !expected.contains(&m.sha256)
+            })
+            .map(|m| format!("{} {}", m.name, m.version))
+            .collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -162,6 +174,7 @@ pub(crate) struct Plan {
     compatible: bool,
     total: usize,
     missing: Vec<Mod>,
+    extras: Vec<String>,
 }
 
 fn environment(friends: &Friends, id: u32) -> anyhow::Result<Option<Arc<Manifest>>> {
@@ -191,10 +204,11 @@ pub(crate) async fn friend_mod_plan(
         };
         let instance = target(&state, &instance_id)?;
         let mut cache = ModCache::new(crate::library::mod_cache_dir(&state)?);
-        let missing = if manifest.mods.is_empty() {
-            vec![]
+        let (missing, extras) = if manifest.loader.is_none() || !manifest.compatible(&instance) {
+            (manifest.mods.clone(), vec![])
         } else {
-            manifest.missing(&scan(&instance, &mut cache)?)
+            let report = scan(&instance, &mut cache)?;
+            (manifest.missing(&report), manifest.extras(&report))
         };
         environment(&state.friends, id)?;
         Ok(Some(Plan {
@@ -203,6 +217,7 @@ pub(crate) async fn friend_mod_plan(
             compatible: manifest.compatible(&instance),
             total: manifest.mods.len(),
             missing,
+            extras,
         }))
     })
     .await
@@ -504,6 +519,7 @@ mod tests {
                 .is_empty()
         );
         fs::write(dir.join("renamed.jar"), b"changed").unwrap();
+        assert_eq!(list.extras(&scan(&instance, &mut cache).unwrap()).len(), 1);
         assert_eq!(list.missing(&scan(&instance, &mut cache).unwrap()).len(), 1);
         instance.minecraft_version = Some("1.20.4".into());
         assert!(!list.compatible(&instance));

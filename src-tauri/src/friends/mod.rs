@@ -1,6 +1,7 @@
 mod lan;
 pub(crate) mod mods;
 mod native;
+mod routing;
 #[cfg(test)]
 mod smoke;
 mod terracotta;
@@ -18,9 +19,11 @@ use tokio::{
     task::JoinHandle,
 };
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Engine {
+    Auto,
+    Dual,
     Terracotta,
     Iroh,
 }
@@ -36,6 +39,9 @@ pub(crate) enum Request {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RoomView {
     id: u32,
+    // Stable for leaving the room. A fresh id per route invalidates any
+    // in-flight mod approvals and launch requests for a previous connection.
+    session_id: u32,
     engine: Engine,
     host: bool,
     phase: &'static str,
@@ -51,6 +57,13 @@ pub(crate) struct RoomView {
     host_name: Option<String>,
     route: Option<&'static str>,
     rtt_ms: Option<u64>,
+    ping_ms: Option<u64>,
+    probes: u8,
+    missed: u8,
+    retries: u8,
+    fallback: bool,
+    #[serde(skip)]
+    closed_by_host: bool,
 }
 
 type Updates = watch::Sender<RoomView>;
@@ -58,8 +71,10 @@ type Updates = watch::Sender<RoomView>;
 impl RoomView {
     fn connecting(engine: Engine, host: bool) -> Self {
         static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            session_id: id,
             engine,
             host,
             phase: "connecting",
@@ -73,6 +88,12 @@ impl RoomView {
             host_name: None,
             route: None,
             rtt_ms: None,
+            ping_ms: None,
+            probes: 0,
+            missed: 0,
+            retries: 0,
+            fallback: false,
+            closed_by_host: false,
         }
     }
 }
@@ -121,7 +142,9 @@ impl Friends {
             Request::Host { engine, port } => (engine, None, port),
             Request::Join { invite } => {
                 let invite = invite.trim();
-                let engine = if invite.starts_with("MOSS-") {
+                let engine = if routing::dual(invite)?.is_some() {
+                    Engine::Dual
+                } else if invite.starts_with("MOSS-") {
                     native::validate(invite)?;
                     if invite.starts_with(native::TERRA_PREFIX) {
                         Engine::Terracotta
@@ -146,21 +169,16 @@ impl Friends {
         let (cancel, stopped) = oneshot::channel();
         let worker = Arc::clone(&self.terracotta);
         let task = tokio::spawn(async move {
-            let result = match engine {
-                Engine::Terracotta => {
-                    terracotta::run(
-                        &updates,
-                        &player,
-                        invite.as_deref(),
-                        cache,
-                        &worker,
-                        stopped,
-                    )
-                    .await
-                }
-                Engine::Iroh => {
-                    native::run(&updates, &player, invite.as_deref(), port, stopped).await
-                }
+            let routes = routing::Routes {
+                updates: &updates,
+                player: &player,
+                cache,
+                worker: &worker,
+            };
+            let result = if let Some(invite) = invite {
+                routes.join(engine, &invite, stopped).await
+            } else {
+                routes.host(engine, port, stopped).await
             };
             updates.send_modify(|view| {
                 view.downloads.cancel();
@@ -174,6 +192,7 @@ impl Friends {
                 view.host_name = None;
                 view.route = None;
                 view.rtt_ms = None;
+                view.ping_ms = None;
             });
         });
         *active = Some(Session {
@@ -187,7 +206,12 @@ impl Friends {
     pub(crate) async fn stop(&self, id: Option<u32>) {
         let session = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.take_if(|session| id.is_none_or(|id| session.view.borrow().id == id))
+            active.take_if(|session| {
+                id.is_none_or(|id| {
+                    let v = session.view.borrow();
+                    v.session_id == id || v.id == id
+                })
+            })
         };
         if let Some(session) = session {
             session.view.borrow().downloads.cancel();
