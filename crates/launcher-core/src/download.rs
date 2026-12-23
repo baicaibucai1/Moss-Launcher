@@ -693,7 +693,7 @@ fn validate_hash(value: Option<&str>, length: usize, label: &str) -> Result<()> 
     Ok(())
 }
 
-fn verify_existing(
+pub(crate) fn verify_existing(
     path: &Path,
     item: &DownloadItem,
     cancel: &CancelToken,

@@ -137,16 +137,25 @@ pub struct UpdatePlan {
 
 impl UpdatePlan {
     pub fn should_write(&self, relative_path: &str) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.relative_path.eq_ignore_ascii_case(relative_path)
-                && matches!(entry.change, UpdateChange::Added | UpdateChange::Changed)
+        self.entries_for(relative_path).is_some_and(|entry| {
+            matches!(entry.change, UpdateChange::Added | UpdateChange::Changed)
         })
     }
 
     pub fn entries_for(&self, relative_path: &str) -> Option<&UpdatePlanEntry> {
-        self.entries
-            .iter()
-            .find(|entry| entry.relative_path.eq_ignore_ascii_case(relative_path))
+        // build_update_plan sorts once by the ASCII-folded path. Avoid scanning
+        // thousands of entries for each archive member and again on validation.
+        let index = self
+            .entries
+            .binary_search_by(|entry| {
+                entry
+                    .relative_path
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .cmp(relative_path.bytes().map(|b| b.to_ascii_lowercase()))
+            })
+            .ok()?;
+        self.entries.get(index)
     }
 
     pub fn count(&self, change: UpdateChange) -> usize {
@@ -216,71 +225,96 @@ impl UpdatePlan {
         owner: &str,
         cancel: &CancelToken,
     ) -> Result<ManagedFileStore> {
+        self.finalize_with_cache(root, previous, owner, cancel, None)
+    }
+
+    pub(crate) fn finalize_with_cache(
+        &self,
+        root: &Path,
+        previous: &ManagedFileStore,
+        owner: &str,
+        cancel: &CancelToken,
+        mut cache: Option<&mut crate::integrity::IntegrityCache>,
+    ) -> Result<ManagedFileStore> {
         let mut files = previous
             .files
             .iter()
             .map(|record| (record.relative_path.to_ascii_lowercase(), record.clone()))
             .collect::<BTreeMap<_, _>>();
 
-        for entry in &self.entries {
-            match entry.change {
-                // An unowned file that already matches the desired digest is
-                // left untouched and unclaimed. Claiming it here would let a
-                // later update delete a file the launcher never installed.
-                UpdateChange::Unchanged if entry.existing.is_none() => {}
-                UpdateChange::Added | UpdateChange::Changed | UpdateChange::Unchanged => {
-                    let desired = entry
-                        .desired
-                        .as_ref()
-                        .context("update plan entry is missing its desired file")?;
-                    if !desired.owner.eq_ignore_ascii_case(owner) {
-                        continue;
-                    }
-                    let destination = paths::safe_destination(root, &entry.relative_path)?;
-                    let metadata = fs::symlink_metadata(&destination).with_context(|| {
-                        format!("inspect managed file {}", destination.display())
-                    })?;
-                    if !metadata.is_file() || paths::is_link_or_reparse(&metadata) {
-                        bail!(
-                            "managed file is not a regular file: {}",
-                            destination.display()
-                        );
-                    }
-                    let actual = download::hash_file_sha256_with_cancel(&destination, cancel)?;
-                    if let Some(expected) = desired.sha256.as_deref()
-                        && !actual.eq_ignore_ascii_case(expected)
-                    {
-                        bail!(
-                            "managed file digest mismatch for {}: expected {}, got {}",
-                            destination.display(),
-                            expected,
-                            actual
-                        );
-                    }
-                    files.insert(
-                        entry.relative_path.to_ascii_lowercase(),
-                        ManagedFileRecord {
-                            relative_path: entry.relative_path.clone(),
-                            source: desired.source.clone(),
-                            owner: desired.owner.clone(),
-                            expected_sha256: desired
-                                .sha256
-                                .clone()
-                                .unwrap_or_else(|| actual.clone()),
-                            applied_sha256: actual,
-                            updated_at: unix_seconds(),
-                            protection: desired.protection,
-                        },
-                    );
+        // Even a comparison cache hit needs a fresh digest before commit.
+        // Workers only inspect files. Ledger and cache mutations stay serial.
+        let verify = |_: &mut (), entry: &UpdatePlanEntry| {
+            cancel.check()?;
+            if !matches!(
+                entry.change,
+                UpdateChange::Added | UpdateChange::Changed | UpdateChange::Unchanged
+            ) || (entry.change == UpdateChange::Unchanged && entry.existing.is_none())
+            {
+                return Ok(None);
+            }
+            let desired = entry
+                .desired
+                .as_ref()
+                .context("update plan entry is missing its desired file")?;
+            if !desired.owner.eq_ignore_ascii_case(owner) {
+                return Ok(None);
+            }
+            let destination = paths::safe_destination_for_inspection(root, &entry.relative_path)?;
+            let metadata = fs::symlink_metadata(&destination)
+                .with_context(|| format!("inspect managed file {}", destination.display()))?;
+            if !metadata.is_file() || paths::is_link_or_reparse(&metadata) {
+                bail!(
+                    "managed file is not a regular file: {}",
+                    destination.display()
+                );
+            }
+            let actual = download::hash_file_sha256_with_cancel(&destination, cancel)?;
+            if let Some(expected) = desired.sha256.as_deref()
+                && !actual.eq_ignore_ascii_case(expected)
+            {
+                bail!(
+                    "managed file digest mismatch for {}: expected {}, got {}",
+                    destination.display(),
+                    expected,
+                    actual
+                );
+            }
+            Ok(Some((metadata, actual)))
+        };
+        let checks = if cache.is_some() {
+            crate::integrity::ordered_file_checks(&self.entries, || (), verify)?
+        } else {
+            self.entries
+                .iter()
+                .map(|entry| verify(&mut (), entry))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (entry, checked) in self.entries.iter().zip(checks) {
+            if let Some((metadata, actual)) = checked {
+                let desired = entry.desired.as_ref().context("missing desired file")?;
+                if let Some(cache) = cache.as_deref_mut() {
+                    cache.remember(&entry.relative_path, &metadata, &actual);
                 }
-                UpdateChange::Deleted => {
-                    if let Some(existing) = entry.existing.as_ref()
-                        && existing.owner.eq_ignore_ascii_case(owner)
-                    {
-                        files.remove(&entry.relative_path.to_ascii_lowercase());
-                    }
-                }
-                UpdateChange::UserModified | UpdateChange::Extra | UpdateChange::Conflict => {}
+                files.insert(
+                    entry.relative_path.to_ascii_lowercase(),
+                    ManagedFileRecord {
+                        relative_path: entry.relative_path.clone(),
+                        source: desired.source.clone(),
+                        owner: desired.owner.clone(),
+                        expected_sha256: desired.sha256.clone().unwrap_or_else(|| actual.clone()),
+                        applied_sha256: actual,
+                        updated_at: unix_seconds(),
+                        protection: desired.protection,
+                    },
+                );
+            } else if entry.change == UpdateChange::Deleted
+                && entry
+                    .existing
+                    .as_ref()
+                    .is_some_and(|existing| existing.owner.eq_ignore_ascii_case(owner))
+            {
+                files.remove(&entry.relative_path.to_ascii_lowercase());
             }
         }
 
@@ -601,6 +635,18 @@ pub fn build_update_plan(
     owner: &str,
     cancel: &CancelToken,
 ) -> Result<UpdatePlan> {
+    build_update_plan_cached(root, store, desired, options, owner, cancel, None)
+}
+
+pub(crate) fn build_update_plan_cached(
+    root: &Path,
+    store: &ManagedFileStore,
+    desired: &[DesiredManagedFile],
+    options: &UpdateOptions,
+    owner: &str,
+    cancel: &CancelToken,
+    mut cache: Option<(&crate::integrity::IntegrityCache, &mut u64)>,
+) -> Result<UpdatePlan> {
     store.validate()?;
     validate_desired(desired)?;
 
@@ -667,8 +713,23 @@ pub fn build_update_plan(
                     UpdateChange::Conflict,
                     "destination is not a regular file".to_string(),
                 ),
-                Some(_) => {
-                    let actual = download::hash_file_sha256_with_cancel(&destination, cancel)?;
+                Some(metadata) => {
+                    // A cache hit may only skip the comparison of an unchanged
+                    // owned file. Never use it to authorize replacement or deletion.
+                    let actual = if let Some((cache, hits)) = cache.as_mut()
+                        && let Some(old) = record.as_ref()
+                        && let Some(expected) = file.sha256.as_deref()
+                        && old.applied_sha256.eq_ignore_ascii_case(expected)
+                        && old.expected_sha256.eq_ignore_ascii_case(expected)
+                        && cache
+                            .matching_record(&file.relative_path, &metadata)
+                            .is_some_and(|r| r.sha256.eq_ignore_ascii_case(expected))
+                    {
+                        **hits += 1;
+                        expected.to_owned()
+                    } else {
+                        download::hash_file_sha256_with_cancel(&destination, cancel)?
+                    };
                     let matches_desired = file
                         .sha256
                         .as_deref()
@@ -793,7 +854,7 @@ pub fn build_update_plan(
         });
     }
 
-    entries.sort_by_key(|entry| entry.relative_path.to_ascii_lowercase());
+    entries.sort_by_cached_key(|entry| entry.relative_path.to_ascii_lowercase());
     Ok(UpdatePlan { entries })
 }
 

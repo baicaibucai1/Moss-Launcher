@@ -69,6 +69,23 @@ impl FileTransaction {
         Ok(transaction)
     }
 
+    /// Build a fresh instance privately. The transaction workspace is recovered
+    /// on interruption, so individual staged files need no separate journal.
+    pub(crate) fn staging_directory(&self) -> Result<PathBuf> {
+        safe_directory(&self.workspace, "incoming")
+    }
+
+    pub(crate) fn publish_staged(&mut self, stage: &Path) -> Result<()> {
+        for entry in fs::read_dir(stage)? {
+            let entry = entry?;
+            let dest = self.root.join(entry.file_name());
+            self.prepare_path_verified(&dest, ExpectedPath::Absent)?;
+            fs::rename(entry.path(), &dest)
+                .with_context(|| format!("提交新实例文件 {}", dest.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn prepare_path(&mut self, destination: &Path) -> Result<()> {
         self.prepare_path_inner(destination, false, None)
     }
@@ -500,10 +517,13 @@ impl FileTransaction {
 }
 
 fn persist_journal(workspace: &Path, entries: &[JournalEntry]) -> Result<()> {
-    let journal = serde_json::to_vec_pretty(&Journal {
-        entries: entries.to_vec(),
-    })
-    .context("序列化安装事务失败")?;
+    // Reuse the existing journal format without cloning every path at each
+    // checkpoint. Older recovery readers accept compact JSON as well.
+    #[derive(Serialize)]
+    struct JournalView<'a> {
+        entries: &'a [JournalEntry],
+    }
+    let journal = serde_json::to_vec(&JournalView { entries }).context("序列化安装事务失败")?;
     let path = workspace.join(JOURNAL_FILE);
     let temporary = workspace.join(format!(
         "{JOURNAL_FILE}.tmp-{}-{}",
@@ -519,10 +539,8 @@ fn persist_journal(workspace: &Path, entries: &[JournalEntry]) -> Result<()> {
         file.write_all(&journal)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        if path.exists() {
-            fs::remove_file(&path)
-                .with_context(|| format!("替换事务日志 {} 失败", path.display()))?;
-        }
+        drop(file);
+        // Replace in the same directory without first unlinking the last checkpoint.
         fs::rename(&temporary, &path)
             .with_context(|| format!("提交事务日志 {} 失败", path.display()))?;
         Ok(())
