@@ -88,11 +88,11 @@ server-bridge      ──HTTP/CLI──> tools/server-cli
 | 本地模组管理 | 已实现 | `mods.rs`；只读 JAR 元数据，启用/禁用通过安全重命名，添加/删除受路径与所有权限制，不执行 JAR |
 | Modrinth 浏览与安装 | 已实现 | `modrinth.rs`、`src-tauri/src/library.rs`、`ModrinthBrowser.tsx`；搜索、兼容版本、递归必需依赖、冲突/环检测、SHA-512 优先、事务安装与 ownership |
 | 无服务器普通实例 | 已实现（创建与启动路径） | 创建向导允许空服务器；空地址关闭 `autoJoin`；前端跳过服务器探测；启动参数只在 `autoJoin` 为真时启用 quickPlay |
-| Modrinth/CurseForge/完整 ZIP 导入 | 已实现 | `packs.rs`；MultiMC/Prism 当前只识别 |
+| Modrinth、CurseForge、MultiMC、Prism、HMCL 和完整 ZIP 导入 | 已实现 | `packs.rs` 共用安装事务 |
 | 服务器同步与 SHA-256 校验 | 已实现 | `server_sync.rs`；校验清单后通过事务写入 |
 | 文件事务与失败回滚 | 已实现 | `transaction.rs`；整合包和服务端同步调用 `FileTransaction::recover` |
 | 任务运行时、任务 ID、取消令牌 | 已实现 | `task.rs`；Tauri 命令可查询/取消 |
-| InstallPlan 与依赖任务图 | 已实现（已接入服务器同步） | `plan.rs`、`server_sync.rs`；整合包/加载器尚未迁移到计划执行器 |
+| InstallPlan 与依赖任务图 | 已接入服务器同步、原版、加载器和整合包 | `plan.rs`、`server_sync.rs`、`runtime_install.rs`、`packs/install.rs` |
 | 统一下载器 | 已实现（部分调用点接入） | `download.rs`；Java、服务器同步、Minecraft 资源、加载器安装器和整合包文件已接入；元数据/侧车请求仍部分使用旧 HTTP helper |
 | Tauri 任务事件与查询命令 | 已实现 | `launcher://task`、`list_tasks`、`get_task`、`cancel_task` |
 | CLI 复用核心任务和错误模型 | 已实现（过程内） | `launcher-cli` 的 `java install`、`server update`、`loader install`、`pack install/export`、`install`、`launch/run` 使用 `TaskRegistry`；`cancel_control.rs` 把 Ctrl+C/Ctrl+Break/SIGTERM 转发到注册的 `CancelToken`，等待任务进入终态后分别以 130/149/143 退出，第二次信号强制终止；JSON 成功和失败都携带任务快照；`pack inspect`、`server status`、`server sync` 接受 `--json`；任务表仍不跨进程持久化 |
@@ -205,8 +205,13 @@ Pending ──start──> Running ──complete──> Completed
 当前接入情况：
 
 - `server_sync.rs` 使用 `detect → 每文件 download → verify → commit` 的 `InstallPlan`；文件写入仍由外部的 `FileTransaction` 包裹，失败或取消会回滚整个同步。同步开始时会先执行 `FileTransaction::recover`，即使本次清单没有更新也会恢复上次中断事务。
-- 整合包安装已经有可控进度/取消入口（`install_pack_with_options_controlled`），但仍主要使用过程式流程，尚未迁移为完整 `InstallPlan`。
-- 加载器安装仍由 `loader.rs` 的具体函数完成，尚未拆成 `EnsureBase`/`EnsureLoader` 步骤；`install_loader_with_control` 已把取消令牌传入基础版本安装、安装器进程轮询和加载器运行库准备。
+- `packs/install.rs` 让桌面导入、增量更新、CLI 安装共用 `pack-inspect → pack-resolve → pack-compare → pack-download → pack-extract → pack-verify → pack-commit`。桌面端在解析阶段等待受限文件，期间不持有写入事务。下载、解压、校验、实例标记和归属记录共享一个事务，提交失败时随计划状态一起回滚。兼容旧回调的底层函数按同一顺序调用各步。
+- 桌面增量更新通过 `update_pack_planned` 在 `pack-compare` 后插入 `pack-backup`。快照回调在新事务开始前执行，失败或取消不会进入写入步骤。单独变更整合包来源版本也保留快照。没有可应用的变更时跳过快照写入和归属记录持久化，仍执行最终摘要校验。
+- `integrity::ordered_file_checks` 将独立检查分给最多四个线程，按输入顺序合并。比对阶段共享 ZIP 目录，每个线程独立解压并计算 SHA-256。快照写入只发生在私有临时目录，候选硬链接来自已有备份或已完成的快照内文件，链接后重新读取并验证。文件树按原有深度优先顺序计算摘要，兼容旧快照。重试先比对归属记录，再核对当前文件树和上次备份，无法验证时重新备份。提交阶段并行读取文件并重算摘要，协调线程串行更新缓存和归属记录。
+- `plan::run_tracked` 在依赖步骤间传递安装状态，保留错误类型和文件进度，并同步任务快照的 `runtimeSteps`。失败时后续依赖会跳过。
+- `runtime_install.rs` 在桌面新建、修复、启动准备和 CLI 中执行 `detect → metadata → base → loader`。无加载器时省去末步。CLI 启动已有版本会先从本地合并继承链，无需获取远程版本清单。实例目录恢复、Java 选择、安装标记和版本切换副本的回滚仍由外层管理。
+- 各步骤串行，单步内保留原有资源并发。任务快照的 `runtimeSteps` 保存当前尝试的步骤、状态和毫秒耗时，独立于资源及运行库的文件计数。计划失败后保留原始错误链。`install_recovery.rs` 让桌面安装和 CLI 安装在网络、超时或校验异常时最多追加一次整体尝试，手动取消不会触发重试。
+- `loader.rs` 复用本次计划的原版结果。合并后父版本、资源索引 ID 和合法 SHA-1 一致，且索引文件再次通过校验时，跳过资源对象的重复遍历。没有跨任务缓存。客户端、依赖和日志配置仍独立校验，加载器事务在校验成功后提交。
 
 ## 7. 统一下载器（已实现，部分调用点接入）
 
@@ -264,6 +269,12 @@ Pending ──start──> Running ──complete──> Completed
 - 事务：`FileTransaction` 在根目录下通过 `safe_directory` 创建 `.mossbridge-tx/<label>-<pid>-<nanos>`，先持久化 journal 与备份状态，再备份已有目标，成功 commit 清理，失败/Drop 逆序回滚；`.mossbridge-tx`、目标父链或备份目录为符号链接时 fail-closed。同一根目录通过 `.mossbridge-tx/root.lock` 的跨进程文件锁串行化事务；`FileTransaction::new` 会先自动恢复遗留事务，再创建新事务。
 - 恢复：整合包安装、加载器安装、服务器同步和实例加载都会调用 `FileTransaction::recover`；服务器同步的空更新路径也会先恢复。实例加载会对每个实例根尝试恢复，失败只记录警告，后续写入仍会在 `FileTransaction::new` 处 fail-closed。Java 安装使用 staging/backup，不具备同等的启动时恢复入口。
 
+#### 整合包解压与写入
+
+- `packs/extract.rs` 按条目数和可用处理器分配 1 至 4 个工作线程。线程共享 ZIP 中央目录和同一个文件句柄，各自维护读取位置，只有定位和读取压缩数据时持锁。每个线程复用 128 KiB 缓冲区，分块检查取消和长度，读到条目结束以验证 CRC。
+- 只允许工作线程在当前事务的 `incoming` 下创建新文件。各文件单独执行 `sync_all`。完成队列容量与线程数量相同，只传递索引、结果和路径。协调线程负责上报进度、检查目标、备份和提交。取消或失败后先关闭队列并等待线程退出，再释放事务。
+- 无历史归属记录的空目录允许按顶层目录发布。只有调用方明确指定新实例时才允许预置世界和选项。已有目录的更新仍按文件记录事务，改动文件在备份后再次核对 SHA-256。事务日志使用兼容的紧凑 JSON，临时文件落盘后直接替换旧检查点。
+
 ### 8.2 完整性缓存（已实现）
 
 实现位置：`crates/launcher-core/src/integrity.rs`，缓存文件为实例根下的 `.mossbridge/integrity-cache.json`。
@@ -274,7 +285,8 @@ Pending ──start──> Running ──complete──> Completed
 - 缓存写入使用同目录临时文件、`sync_all` 和 rename；JSON 损坏或 schema 不匹配时丢弃并重建。
 - 路径必须是通过校验的相对路径；父级符号链接、绝对路径、盘符和 `..` 都会被拒绝。
 - 文件删除、截断、大小变化、同大小内容变化和替换都会使记录失效或重新计算。缓存只保存摘要，不改变 `FileTransaction` 的回滚语义。
-- 当前已接入服务器同步的本地检查和成功应用后的记录更新；整合包已有文件比较和 Minecraft 原版安装尚未接入该缓存。
+- 运行时目录的 `.mossbridge/asset-integrity-v1.json` 只记录按 SHA-1 命名的资源对象。准备和启动时检查安全路径、大小、修改时间（保留文件系统提供的精度）和平台文件标识。安装与修复强制验证，客户端、运行库、加载器、资源索引和服务器文件均不走该快速路径。缓存不用于判断文件来源是否可信，时间戳和大小相同的内容变更可能需要主动修复才能发现。
+- 游戏目录的 `.mossbridge/pack-integrity-v1.json` 仅在文件归属、目标摘要、历史应用摘要和文件标识一致时加速整合包比对。覆盖和删除前仍复核，提交归属记录前重新计算摘要。缓存仅在事务成功后持久化，写入失败不撤销已完成的安装。任务通过 `recovery.cachedFiles` 报告复用次数。
 
 ### 8.3 已存在的边界和未完成项
 
@@ -284,7 +296,7 @@ Pending ──start──> Running ──complete──> Completed
 - 保留式备份先复制到临时文件、对该临时文件 `sync_all()`，再重命名，避免半份备份被当成有效回滚数据。
 - `FileTransaction::recover` 采用 fail-closed：日志不可解析、只有备份但没有日志，或回滚失败时返回错误并保留事务目录，调用方必须中止本次安装/同步，而不是继续覆盖未知状态。
 - 服务器同步在写入前会重新计算每个文件的 SHA-256，不依赖大小或缓存。
-- 完整性缓存已实现四级检查并接入服务器同步；整合包已有文件比较和 Minecraft 原版安装尚未接入缓存。
+- 完整性缓存已接入服务器同步、原版资源与整合包比对，各自使用独立缓存文件。
 - 整合包导出已使用同目录临时文件 + `<目标>.previous` 备份替换，并在下次导出开始时恢复遗留备份；Java staging 和服务器同步单文件替换的崩溃恢复窗口仍未完全统一。
 
 ### 8.4 文件所有权与增量更新（已实现）
@@ -307,15 +319,25 @@ Pending ──start──> Running ──complete──> Completed
 `packs.rs` 当前支持：
 
 - Modrinth `.mrpack`：读取 `modrinth.index.json`，解析版本、加载器、文件哈希、候选下载 URL、`env` 和 `overrides`。
-- CurseForge：解析 `manifest.json`，安装时通过官方批量 API 解析 `projectID/fileID`，校验项目类型、文件身份、大小、SHA-1 和下载 URL。
-- MultiMC/Prism：读取 `mmc-pack.json` 和 `instance.cfg`，当前只识别，不执行配置中的命令字段。
+- CurseForge：解析 `manifest.json`，安装时通过官方接口或 MCIM 解析 `projectID/fileID`，校验项目类型、文件身份、大小、SHA-1 和下载 URL。
+- MultiMC/Prism：读取 `mmc-pack.json` 和 `instance.cfg`，导入受支持的客户端目录，不执行配置中的命令字段。
+- HMCL 导出包通过 modpack.json 和 minecraft/pack.json 推断环境，复用完整实例 ZIP 导入。
 - 完整实例 ZIP：识别 `minecraft/`、`.minecraft/` 或单层根；跳过运行库、资源、日志、存档和个人设置；未知版本或加载器时阻止安装。
+
+在线目录使用 content.rs 的 modpack 类型，不依赖当前实例。下载前重新核对项目、文件 ID、来源和发布限制。下载只写入缓存并检查包格式，确认后才提交安装。桌面端将缺件清单放在任务快照的 pendingFiles 中，等待时不打开文件写入事务。CLI 不等待用户交互。
+
+首次安装到空目录时，先写入事务私有目录 incoming，再按顶层目录登记并提交。已有实例仍逐文件记录回滚信息。显式更新会计算覆盖文件的 SHA-256，并复用清单摘要校验匹配的远程文件，以跳过相同内容。
 
 安装入口会调用 `FileTransaction::recover` 并使用事务。整合包内容不会执行程序；下载文件通过统一下载器或现有的受控 HTTP helper 获取。
 
 原生 `server-pack.json` 不是当前实现格式。当前服务器发布使用 `mossbridge-protocol::ServerManifest` 输出 `manifest.json`；整合包侧使用 `.mrpack` + `overrides/.mossbridge/server.json`。架构旧稿中的 `server-pack.json` 属于未实现设计。
 
 ### 9.2 加载器
+
+版本切换由 `library/migration.rs` 处理。预览与安装复用同一组选项和备份目录遍历器，SHA-256 校验覆盖源环境、目标环境、文件名和内容。只迁移所选的顶层模组 JAR 与 `.jar.disabled` 文件、`config`、`defaultconfigs`、`resourcepacks` 和 `shaderpacks`。复制完毕后在目标目录重新分析模组依赖。
+
+副本复用已有的待安装标记和失败清理机制。运行文件安装成功后才清除标记，中断后的启动恢复会识别未完成的目录。原实例不会作为写入目标。启动内存偏好按新实例 ID 保存，其他启动参数和服务器配置不随副本迁移。
+
 
 `loader.rs` 当前使用具体函数：
 
@@ -504,11 +526,11 @@ Windows runner 需要 MSVC v143、Windows SDK 和 WebView2 Runtime；`windows-la
 
 ## 15. 规划顺序与依赖
 
-当前完成度最高的是任务运行时、服务器同步的 `InstallPlan` 和部分统一下载器。后续必须按依赖顺序推进，不能把规划写成已实现：
+任务运行时和统一下载器已在多个入口使用。各模块的接入进度如下。
 
 1. 任务运行时与取消（已完成）：作为 Java、整合包、加载器和服务器同步的公共可观察基座。
-2. `InstallPlan` 与统一下载器（部分完成）：先迁移服务器同步，再迁移整合包和加载器；所有下载都保留 SHA-256 和事务边界。
-3. 完整性缓存（核心已完成，部分接入）：在现有 SHA-256 校验之上增加“存在/大小/摘要缓存/重算”分级；服务器清单要求完整校验时仍重算。后续把整合包已有文件比较和原版安装接入同一缓存。
+2. 服务器同步、原版、加载器与整合包均使用 `InstallPlan`，文件写入保留各自的事务边界。
+3. 原版资源和整合包比对可跨任务复用校验结果。服务器文件仍强制重算。
 4. 文件所有权与增量更新（已实现，整合包和服务器同步接入）：记录来源、所有者、期望摘要、上次应用摘要；默认保留用户修改，只删除仍由当前所有者管理且未被修改的文件。稳定来源 ID 已覆盖 Modrinth、CurseForge、完整 ZIP 和服务器自定义包；旧显示名 owner 只作为受保护的 legacy namespace。
 5. 每实例 manifest 与隔离（已实现）：保留 `instances.json` 作为索引，实例目录内 schema v1 manifest、惰性迁移、损坏备份、外部改名发现、复制/重命名/删除已落地；`full` 使用私有 `.runtime`，但旧 Full 实例不会自动接管共享运行时缓存。
 6. 应用层复用（部分完成）：任务、下载、安装和事务已在 core；实例管理、包门户和启动编排仍在 Tauri 层，需逐步下沉，Tauri 保留 UI/系统集成，CLI 复用同一核心路径。
@@ -517,9 +539,9 @@ Windows runner 需要 MSVC v143、Windows SDK 和 WebView2 Runtime；`windows-la
 
 ## 16. 当前明确未完成
 
-- 整合包已有文件比较和 Minecraft 原版安装尚未复用完整性缓存。
+- 扩充不同磁盘与文件系统上的大型整合包性能样本。
 - 所有下载调用点统一到 `download.rs`。
-- 整合包安装和加载器安装迁移到完整 `InstallPlan`。
+- 验证长时间等待受限文件后取消、断电和重新导入的真实使用场景。
 - `loader-windows` 独立 crate、`LoaderProvider` trait、typed IPC/tauri-specta。
 - SQLite 和持久任务队列。
 - `full` 隔离的旧实例迁移策略：当前不自动采纳旧共享运行时缓存，首次启动会重新下载；需要后续提供显式迁移/校验工具。
