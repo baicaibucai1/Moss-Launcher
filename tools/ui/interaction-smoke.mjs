@@ -209,9 +209,17 @@ async function checkDesktopEvents(benchmark = false) {
             window.leftSession = args.id;
             window.mockRoom = null;
             return;
-          case "list_minecraft_versions": return { versions: [{ id: "1.21.1" }] };
+          case "list_minecraft_versions": return { versions: [{ id: "1.21.1", versionType: "release" }, { id: "1.20.1", versionType: "release" }] };
+          case "preview_runtime_change":
+            window.reviewedRuntime = args.selection;
+            return { files: 3, bytes: 3240, enabled: 1, forceDisabled: true, javaMajor: 17, fingerprint: "reviewed",
+              report: { errorCount: 1, warningCount: 0, unknownCount: 0, issues: [{ modName: "Sample", message: "旧版依赖不兼容" }] } };
           case "list_loader_versions": return [{ version: "21.1.268", gameVersion: "1.21.1" }];
           case "create_game_instance":
+            if (args.migration) {
+              window.runtimeChange = args;
+              return { ...instance, ...args.request, id: "migrated", gameRoot: "separate" };
+            }
             window.tempRequest = args.request;
             return { ...instance, ...args.request, id: "temp-id", gameRoot: "isolated" };
           case "switch_instance": return instance;
@@ -237,7 +245,38 @@ async function checkDesktopEvents(benchmark = false) {
             window.memoryReads = (window.memoryReads || 0) + 1;
             return { installedMb: 16384, totalMb: 16384, availableMb: 9000 };
           case "list_server_accounts": return { accounts: [], activeCliUrl: null };
-          case "list_tasks": case "list_instance_mod_counts": return [];
+          case "get_game_source": return "auto";
+          case "get_minecraft_version_java_major": return 17;
+          case "get_java_match": return { found: true };
+          case "search_content":
+            return args.query.kind === "modpack" ? [{ id: "123", title: args.query.platform + " demo", description: "Sample", downloads: 1, slug: "demo", restricted: false }] : [];
+          case "content_versions":
+            return { more: !args.query.offset, versions: [{ id: args.query.offset ? "445" : "446", name: args.query.offset ? "Sample 1.0" : "Sample 2.0", filename: "demo.zip", channel: "正式版", date: "2026-01-01", size: 2024, compatibility: "1.20.1, Forge" }] };
+          case "download_content":
+            window.packDownload = args.query;
+            return { pack: "C:/test/demo.zip" };
+          case "inspect_pack_file":
+            return { path: args.path, name: "Sample", fileName: "demo.zip", format: "curseforge", version: "1.0", gameVersion: "1.20.1",
+              loader: { kind: "forge", version: "47.4.22" }, server: null, autoJoin: false, recommendedMemoryMb: 7000,
+              fileCount: 1, clientFileCount: 1, hashedFileCount: 1, totalDownloadBytes: 2024, overrideCount: 1, downloadHosts: [],
+              packageCount: 2, embeddedFileCount: 0, embeddedBytes: 0, content: [], installSupported: true, confidence: 100, missing: [], warnings: [] };
+          case "install_pack_instance": {
+            window.packRequest = args.request;
+            window.pendingPack = { ...task, id: "p1", kind: "pack-install", phase: "waiting-pack-files", status: "running", startedAtMs: Date.now(),
+              runtimeSteps: ["inspect","resolve","compare","download","extract","verify","commit"].map((s,i) => ({
+                id: "pack-" + s, status: i === 0 ? "completed" : i === 1 ? "running" : "pending", elapsedMs: 0
+              })),
+              pendingFiles: [1, 2].map(id => ({ name: "file" + id + ".jar", size: 123, mismatch: id === 1, page: "https://www.curseforge.com/minecraft/mc-mods/demo/files/" + id })) };
+            events["launcher://task"]({ payload: window.pendingPack });
+            await new Promise(resolve => { window.resumePack = resolve; });
+            events["launcher://task"]({ payload: { ...window.pendingPack, status: "completed", phase: "completed", finishedAtMs: Date.now(), pendingFiles: [],
+              runtimeSteps: window.pendingPack.runtimeSteps.map(s => ({ ...s, status: "completed", elapsedMs: 58 })),
+              recovery: { cachedFiles: 17, switches: 0, resumedBytes: 0, repairedFiles: 0 } } });
+            window.pendingPack = null;
+            return { ...instance, ...args.request, id: "pack-id" };
+          }
+          case "list_tasks": return window.pendingPack ? [window.pendingPack] : [];
+          case "list_instance_mod_counts": return [];
           case "get_instance_preferences": return {};
           case "change_distance_trial":
             window.trialRequest = args;
@@ -288,6 +327,12 @@ async function checkDesktopEvents(benchmark = false) {
     } });
     window.emitInstall = (id, status, instanceId = failedInstance.id) => events["launcher://task"]({ payload: {
       ...task, id, instanceId, kind: "game-install", status, startedAtMs: Date.now(), finishedAtMs: Date.now(),
+      runtimeSteps: [
+        { id: "detect", status: "completed", elapsedMs: 8 },
+        { id: "metadata", status: "completed", elapsedMs: 320 },
+        { id: "base", status, elapsedMs: 1250 },
+        { id: "loader", status: status === "failed" ? "skipped" : "completed", elapsedMs: 0 },
+      ],
       recovery: { switches: 1, resumedBytes: 262144, repairedFiles: 2 },
       error: status === "failed" ? { code: "network", message: "依赖下载超时" } : null,
     } });
@@ -494,6 +539,10 @@ async function checkDesktopEvents(benchmark = false) {
   assert.equal(await page.getByRole("button", { name: "重试安装" }).count(), 0);
   await page.evaluate(() => window.emitInstall("b1", "failed"));
   await page.getByText("安装游戏 · 另一个实例", { exact: true }).waitFor();
+  const steps = page.locator(".task-history-item").filter({ hasText: "安装游戏 · 另一个实例" }).locator(".runtime-steps");
+  await steps.locator("summary").filter({ hasText: "原版文件失败" }).click();
+  await steps.getByText("已跳过", { exact: true }).waitFor();
+  await steps.getByText("1.3 秒", { exact: true }).waitFor();
   await page.getByText("待恢复的安装", { exact: true }).waitFor({ state: "hidden" });
   await page.getByText("自动换源 1 次 · 续传节省 256 KiB · 已修复 2 个文件").first().waitFor();
   await click("下载设置");
@@ -598,6 +647,68 @@ async function checkDesktopEvents(benchmark = false) {
   assert.equal(await page.evaluate(() => window.leftSession), 2);
   await click("移除");
   await page.getByText("常用好友", { exact: true }).waitFor({ state: "hidden" });
+  await click("实例列表");
+  await click("创建实例");
+  await page.getByRole("tab", { name: /导入整合包/ }).click();
+  await click("在线整合包");
+  await page.getByText("modrinth demo", { exact: true }).waitFor();
+  await page.getByLabel("整合包平台").selectOption("curseforge");
+  await page.getByText("curseforge demo", { exact: true }).click();
+  await page.getByText("1.20.1, Forge", { exact: true }).waitFor();
+  await click("下一页");
+  await page.getByText("Sample 1.0", { exact: true }).waitFor();
+  await page.getByText("下载预览", { exact: true }).click();
+  await page.getByText("Java 17 已匹配", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.packDownload.version), "445");
+  assert.equal(await page.evaluate(() => window.packDownload.offset), 24);
+  assert.equal(await page.evaluate(() => window.packRequest), undefined);
+  await page.getByRole("checkbox", { name: /此实例使用 7000 MB/ }).check();
+  await click("创建并安装");
+  const modal = page.getByRole("dialog").last();
+  await modal.getByText("等待补齐 2 个文件", { exact: true }).waitFor();
+  await modal.getByText(/同名文件未通过校验/).waitFor();
+  assert.equal(await modal.getByText(/官方文件页/).count(), 2);
+  assert.equal(await page.evaluate(() => window.packRequest.memoryMb), 7000);
+  assert.equal(await page.evaluate(() => window.packRequest.packPath), "C:/test/demo.zip");
+  await page.evaluate(() => window.resumePack());
+  await page.getByRole("button", { name: "取消新建实例" }).waitFor({state:"hidden"});
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("mossbridge-instance-preferences:pack-id")).memoryMb), 7000);
+  await click("下载与任务");
+  await page.getByRole("tab", { name: "全部", exact: true }).first().click();
+  const packHistory = page.locator(".task-history-item").filter({ hasText: "复用校验 17 个文件" });
+  await packHistory.locator("summary").filter({hasText:"安装步骤 7/7"}).click();
+  await packHistory.getByText("解析文件引用", {exact:true}).waitFor();
+  await packHistory.getByText("提交整合包", {exact:true}).waitFor();
+  await click("实例列表");
+  await page.setViewportSize({width:760,height:520});
+  const more = page.locator('button[aria-controls="more-test"]');
+  if (await more.getAttribute("aria-expanded") !== "true") await more.click();
+  await click("切换版本与加载器");
+  const dialog = page.getByRole("dialog").last();
+  await dialog.getByLabel("加载器版本", {exact:true}).locator("option").filter({ hasText:"21.1.268" }).waitFor({state:"attached"});
+  assert.equal(await dialog.getByRole("button",{name:"检查兼容性"}).isDisabled(),true);
+  await dialog.getByLabel("目标加载器").selectOption("vanilla");
+  await dialog.getByLabel("目标 Minecraft 版本").selectOption("1.20.1");
+  await dialog.getByLabel("配置文件", {exact:true}).check();
+  assert.ok(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+  await click("检查兼容性");
+  await dialog.getByText("模组将在副本中全部禁用").waitFor();
+  assert.equal(await page.evaluate(() => window.runtimeChange),undefined);
+  await click("返回修改");
+  await dialog.getByLabel("新实例名称").fill("1.20.1 测试副本");
+  await click("检查兼容性");
+  await click("安装副本并切换");
+  await page.waitForFunction(() => !!window.runtimeChange);
+  const change = await page.evaluate(() => window.runtimeChange);
+  assert.deepEqual(change.migration.selection,{sourceId:"test",game:"1.20.1",loader:null,mods:true,config:true,resources:false});
+  assert.equal(change.migration.disableMods,true);
+  assert.equal(change.migration.fingerprint,"reviewed");
+  assert.equal(change.request.isolation,"modded");
+  assert.equal(change.request.autoJoin,false);
+  assert.equal(change.request.name,"1.20.1 测试副本");
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("mossbridge-instance-preferences:migrated"))),
+    { memoryMode:"manual",memoryMb:6144 });
   await page.close();
   console.log("PASS desktop IPC simulation");
 }
