@@ -1376,6 +1376,17 @@ export function useLauncherState(): LauncherController {
     [adoptInstance, busy, instanceBusy, phase, pushActivity, tauriRuntime],
   );
 
+  // Launch reads the per-instance preference, not the manifest's memory hint.
+  const applyInitialMemory = useCallback((id: string, prefs: InstancePreferences) => {
+    if (!prefs.memoryMode) return;
+    try {
+      writePreferences(id, { memoryMode: prefs.memoryMode, memoryMb: prefs.memoryMb });
+      setPreferenceRevision(value => value + 1);
+    } catch {
+      setError("实例已创建，但未能保存独立内存设置。请在实例管理中重新设置。");
+    }
+  }, []);
+
   const handleCreateGameInstance = useCallback(
     async (
       request: CreateInstanceRequest,
@@ -1712,6 +1723,7 @@ export function useLauncherState(): LauncherController {
           current ? withActiveInstance(current, next) : current,
         );
         await adoptInstance(next);
+        if (request.memoryMb != null) applyInitialMemory(next.id, { memoryMode: "manual", memoryMb: request.memoryMb });
         pushActivity(
           "preparing",
           loaderKind && loaderKind !== "vanilla"
@@ -1747,7 +1759,7 @@ export function useLauncherState(): LauncherController {
         setInstanceBusy(false);
       }
     },
-    [adoptInstance, busy, instanceBusy, phase, pushActivity, tauriRuntime],
+    [adoptInstance, applyInitialMemory, busy, instanceBusy, phase, pushActivity, tauriRuntime],
   );
 
   // --- launch / sync / java / account --------------------------------------

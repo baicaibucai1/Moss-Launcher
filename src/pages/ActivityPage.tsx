@@ -1,3 +1,4 @@
+import { PendingPackFiles } from "../components/PackError";
 import { InstanceModsDialog } from "../components/InstanceModsDialog";
 import { useViewState, type Navigate } from "../hooks/useWorkspace";
 import { RecentCrash } from "../components/CrashDialog";
@@ -226,6 +227,7 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
           )
         }
       >
+        <PendingPackFiles task={activeTask} />
         {currentTask ? (
           <div className="task-card">
             <div className="task-card-head">
@@ -413,6 +415,39 @@ export function ActivityPage({ controller, onNavigate }: { controller: LauncherC
   );
 }
 
+const installStepLabels: Record<string, string> = {
+  detect: "环境检查", metadata: "版本信息", base: "原版文件", loader: "加载器",
+};
+const stepStatusLabels = {
+  pending: "等待中", running: "进行中", completed: "已完成",
+  failed: "失败", skipped: "已跳过", cancelled: "已取消",
+};
+
+function InstallSteps({ steps }: { steps: TaskSnapshot["runtimeSteps"] }) {
+  if (!steps?.length) return null;
+  const current = steps.find(step => step.status === "failed" || step.status === "running");
+  const done = steps.filter(step => step.status === "completed").length;
+  return (
+    <details className="runtime-steps">
+      <summary>
+        安装步骤 {done}/{steps.length}
+        {current && <span className={current.status}> · {installStepLabels[current.id] ?? taskPhaseLabel(current.id)}{stepStatusLabels[current.status]}</span>}
+      </summary>
+      <ol>
+        {steps.map(step => (
+          <li key={step.id} className={step.status}>
+            <span>{installStepLabels[step.id] ?? taskPhaseLabel(step.id)}</span>
+            <span>{stepStatusLabels[step.status]}</span>
+            <span>{step.status === "completed" || step.status === "failed" || step.elapsedMs > 0
+              ? step.elapsedMs < 1000 ? step.elapsedMs + " 毫秒" : (step.elapsedMs / 1000).toFixed(1) + " 秒"
+              : "—"}</span>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
 function TaskHistoryItem({
   onRetry,
   task,
@@ -440,6 +475,7 @@ function TaskHistoryItem({
   const javaIssue = task.phase === "java-runtime" || /便携 Java|配置的 Java|运行环境中配置 Java/.test(task.error?.message ?? "");
   const recovery = task.recovery;
   const recovered = recovery && [
+    (recovery.cachedFiles ?? 0) > 0 && "复用校验 " + recovery.cachedFiles + " 个文件",
     recovery.switches > 0 && "自动换源 " + recovery.switches + " 次",
     recovery.resumedBytes > 0 && "续传节省 " + formatBytes(recovery.resumedBytes),
     recovery.repairedFiles > 0 && "已修复 " + recovery.repairedFiles + " 个文件",
@@ -477,6 +513,7 @@ function TaskHistoryItem({
           indeterminate={!terminal && progress.value === null}
         />
       ) : null}
+      <InstallSteps steps={task.runtimeSteps} />
       {recovered && <p className="task-history-message">{recovered}</p>}
       {task.error ? (
         <p className="task-history-message is-error">

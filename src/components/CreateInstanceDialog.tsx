@@ -2,6 +2,7 @@ import { ServerPackConnection } from "../components/ServerPackConnection";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getInstances,
+  getSystemMemory,
   getLoaderVersions,
   getJavaMatch,
   getMinecraftVersionJavaMajor,
@@ -29,6 +30,8 @@ import {
   StatusBadge,
 } from "./Primitives";
 import { PackInspectionPanel } from "./PackInspectionPanel";
+import { PackCatalog } from "./PackCatalog";
+import { PackError, PendingPackFiles } from "./PackError";
 
 type Source = "download" | "pack" | "server";
 type IsolationMode = "shared" | "modded" | "full";
@@ -40,7 +43,7 @@ const SOURCES: Array<{
   icon: typeof DownloadIcon;
 }> = [
   { id: "download", label: "下载游戏", hint: "选择版本与加载器", icon: DownloadIcon },
-  { id: "pack", label: "导入整合包", hint: "本地 .mrpack / .zip", icon: PackageIcon },
+  { id: "pack", label: "导入整合包", hint: "在线搜索 / 本地文件", icon: PackageIcon },
   { id: "server", label: "从服务器获取", hint: "Moss Server CLI", icon: ServerIcon },
 ];
 
@@ -100,7 +103,17 @@ export function CreateInstanceDialog({
   const [javaCheckError, setJavaCheckError] = useState<string | null>(null);
   const [javaProbeRevision, setJavaProbeRevision] = useState(0);
 
+  const [online, setOnline] = useState(false);
+  const [fetchingPack, setFetchingPack] = useState(false);
+  const [memoryMb, setMemoryMb] = useState<number>();
+  const [packHint, setPackHint] = useState<{java:string; ram?:number; capped?:boolean}>({java:"正在检测 Java…"});
+  const lastPackName=useRef("");
   const locked = instanceBusy;
+  const pendingNotice = useRef<HTMLDivElement>(null);
+  const waitingFor = activeTask?.pendingFiles?.length ? activeTask.id : undefined;
+  useEffect(() => {
+    if (open && waitingFor) pendingNotice.current?.scrollIntoView({ block: "nearest" });
+  }, [open, waitingFor]);
   const [savingName, setSavingName] = useState(false);
   const [installTarget, setInstallTarget] = useState<{ id: string; name: string; draft: string } | null>(null);
   const renameTaskId = open && locked && source === "download" && controller.derived.canRenameDuringInstall
@@ -139,16 +152,43 @@ export function CreateInstanceDialog({
     tauriRuntime,
     locked,
     onSelected: (inspection: PackInspection) => {
-      setName((current) => current.trim() || inspection.name);
-      setServer((current) =>
-        source === "server" ? inspection.server?.trim() || "" : current.trim() || inspection.server?.trim() || "",
-      );
+      const previous = lastPackName.current;
+      const suggested = Array.from(inspection.name).slice(0,40).join("");
+      lastPackName.current = suggested;
+      setName((current) => !current.trim() || current === previous ? suggested : current);
+      setOnline(false);
+      setMemoryMb(undefined);
+      setLocalError(null);
+      clearInstanceError();
+      setServer(inspection.server?.trim() || "");
       setAutoJoin(
         Boolean(inspection.server?.trim()) && inspection.autoJoin,
       );
     },
   });
   const selectedPack = packSource.selectedPack;
+  useEffect(() => {
+    if (!open || !tauriRuntime || !selectedPack) return;
+    let stale = false;
+    setPackHint({java:"正在检测 Java…"});
+    const info = selectedPack.inspection;
+    const requested = info.recommendedMemoryMb || (Math.max(info.clientFileCount, info.packageCount) >= 150 ? 8192 :
+      Math.max(info.clientFileCount, info.packageCount) >= 60 || info.overrideCount >= 2000 ? 6144 : 4096);
+    void getSystemMemory().then(m => {
+      const safe = Math.min(16384, Math.floor(m.totalMb / 2 / 256) * 256, Math.floor(m.availableMb * 0.8 / 256) * 256);
+      if (!stale && safe >= 1024) setPackHint(h => ({...h, ram:Math.min(requested,safe),capped:requested>safe}));
+    }).catch(() => undefined);
+    const detect = async () => {
+      const major = info.gameVersion && await getMinecraftVersionJavaMajor(info.gameVersion);
+      if (!major) return "首次准备游戏时再检测 Java";
+      const match = await getJavaMatch(major);
+      return "Java " + major + (match.found ? " 已匹配" : " 未找到，请在启动前准备");
+    };
+    void detect().catch(() => "首次准备游戏时再检测 Java").then(java => {
+      if (!stale) setPackHint(h => ({ ...h, java }));
+    });
+    return () => { stale = true; };
+  }, [selectedPack, open, tauriRuntime]);
   const effectiveServer = server.trim();
   const effectiveAutoJoin = Boolean(effectiveServer) && autoJoin;
 
@@ -380,8 +420,20 @@ export function CreateInstanceDialog({
     setPanel(null);
   }
 
+  const runtimePanel = selectedPack && (
+              <div className="pack-runtime">
+                <strong>{packHint.java}</strong>
+                {selectedPack.inspection.recommendedMemoryMb && <span>作者建议 {selectedPack.inspection.recommendedMemoryMb} MB</span>}
+                {packHint.ram && <label className="checkbox">
+                  <input type="checkbox" disabled={locked} checked={memoryMb != null} onChange={e => setMemoryMb(e.target.checked ? packHint.ram : undefined)}/>
+                  此实例使用 {packHint.ram} MB{packHint.capped ? "（按本机可用内存下调）" : ""}，不勾选沿用全局设置
+                </label>}
+                <small>{(packHint.capped || (packHint.ram || 0) >= 6144) ? "建议先用较低视距，确认能进入世界后再开启光影。" : "建议首次启动保留原包画质，按实测帧率调整。"}</small>
+              </div>
+  );
+
   const close = () => {
-    if (!locked) {
+    if (!locked && !fetchingPack) {
       onClose();
     }
   };
@@ -439,6 +491,7 @@ export function CreateInstanceDialog({
         server: effectiveServer,
         autoJoin: effectiveAutoJoin,
         packPath: selectedPack.path,
+        memoryMb,
         ownerId: selectedPack.ownerId,
       },
       selectedPack.inspection.loader?.kind ?? null,
@@ -452,7 +505,7 @@ export function CreateInstanceDialog({
   };
 
   const canSubmit =
-    !locked &&
+    !locked && !fetchingPack && !packSource.busy &&
     tauriRuntime &&
     (source === "download"
       ? Boolean(catalog && minecraftVersion) && !catalogBusy && !choosingGame &&
@@ -468,7 +521,7 @@ export function CreateInstanceDialog({
       size="large"
       closeLabel="取消新建实例"
       dirty={!!(name.trim() || server.trim() || customName?.trim()) && !installTarget}
-      closeDisabled={locked}
+      closeDisabled={locked || fetchingPack}
       footer={
         <>
           {locked && activeTask && progress && (
@@ -484,12 +537,12 @@ export function CreateInstanceDialog({
           <button
             className="button button-secondary"
             type="button"
-            disabled={locked && (!activeTask || activeTask.status === "cancelling")}
+            disabled={fetchingPack || locked && (!activeTask || activeTask.status === "cancelling")}
             onClick={() => locked ? void cancelActiveTask() : close()}
           >
             {locked ? "取消任务" : "取消"}
           </button>
-          {!choosingGame && !locked && <button
+          {!choosingGame && !(online && source === "pack") && !locked && <button
             className="button button-primary"
             type="button"
             disabled={!canSubmit}
@@ -517,7 +570,7 @@ export function CreateInstanceDialog({
             role="tab"
             aria-selected={source === id}
             className={`source-tab${source === id ? " is-active" : ""}`}
-            disabled={locked}
+            disabled={locked || fetchingPack || packSource.busy}
             onClick={() => {
               setSource(id);
               setLocalError(null);
@@ -807,7 +860,12 @@ export function CreateInstanceDialog({
       ) : null}
 
 
-      {source === "pack" ? (
+      {source === "pack" && <div className="pack-toolbar pack-source-switch" role="group" aria-label="整合包来源">
+        <button className="text-button" type="button" disabled={locked || fetchingPack || packSource.busy} aria-pressed={!online} onClick={() => setOnline(false)}>本地文件</button>
+        <button className="text-button" type="button" disabled={locked || fetchingPack || packSource.busy} aria-pressed={online} onClick={() => setOnline(true)}>在线整合包</button>
+      </div>}
+      {source === "pack" && online && <PackCatalog onSelect={packSource.inspectPath} onBusy={setFetchingPack} task={activeTask} cancel={() => void cancelActiveTask()}/>}
+      {source === "pack" && !online ? (
         <div className="form-stack">
           <button
             className={`pack-dropzone${packSource.dragActive ? " is-dragging" : ""}`}
@@ -832,6 +890,7 @@ export function CreateInstanceDialog({
           {selectedPack ? (
             <>
               <PackInspectionPanel inspection={selectedPack.inspection} compact />
+              {runtimePanel}
               <PackDestinationFields
                 name={name}
                 setName={setName}
@@ -846,7 +905,7 @@ export function CreateInstanceDialog({
           ) : (
             <EmptyState
               title="尚未选择整合包"
-              description="支持 Modrinth .mrpack、CurseForge 整合包和完整实例 ZIP。"
+              description="支持 Modrinth、CurseForge、MultiMC、Prism、HMCL 及完整实例 ZIP。"
               icon={<PackageIcon />}
             />
           )}
@@ -882,6 +941,7 @@ export function CreateInstanceDialog({
           {selectedPack ? (
             <>
               <PackInspectionPanel inspection={selectedPack.inspection} compact />
+              {runtimePanel}
               <PackDestinationFields
                 name={name}
                 setName={setName}
@@ -903,9 +963,10 @@ export function CreateInstanceDialog({
         </div>
       ) : null}
 
+      {waitingFor && <div ref={pendingNotice}><PendingPackFiles task={activeTask} /></div>}
       {sourceError ? (
         <Notice tone="danger" title="操作失败" role="alert">
-          {sourceError}
+          <PackError message={sourceError} />
         </Notice>
       ) : null}
 

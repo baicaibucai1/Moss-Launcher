@@ -59,7 +59,16 @@ const TASK_PHASE_LABELS: Record<string, string> = {
   backup: "正在备份",
   restoring: "正在恢复",
   copying: "正在复制",
+  "waiting-pack-files": "等待补齐整合包文件",
   "pack-upgrade": "更新整合包",
+  "pack-inspect": "检查整合包",
+  "pack-resolve": "解析文件引用",
+  "pack-compare": "比对本地文件",
+  "pack-backup": "检查并保留更新前快照",
+  "pack-download": "安装引用文件",
+  "pack-extract": "解压覆盖文件",
+  "pack-verify": "校验安装结果",
+  "pack-commit": "提交整合包",
   "creating-instance": "创建实例",
   pending: "等待开始",
   metadata: "读取版本信息",
@@ -181,7 +190,9 @@ export function taskProgress(task: TaskSnapshot): {
   if (task.totalSteps > 0) {
     return {
       value: Math.min(100, (task.completedSteps / task.totalSteps) * 100),
-      detail: ["assets", "libraries"].includes(task.phase)
+      detail: ["pack-download", "pack-extract"].includes(task.phase)
+        ? task.completedSteps + " / " + task.totalSteps + " 个文件"
+        : ["assets", "libraries"].includes(task.phase)
         ? `${task.completedSteps} / ${task.totalSteps} 项 · 已下载 ${formatBytes(task.completedBytes)}`
         : `${task.completedSteps} / ${task.totalSteps} 步`,
     };

@@ -128,6 +128,7 @@ pub struct ExportInstanceRequest {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackInspection {
+    recommended_memory_mb: Option<u32>,
     path: String,
     file_name: String,
     format: PackFormat,
@@ -843,6 +844,7 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
     let install_supported = install_blocked_reason.is_none();
 
     Ok(PackInspection {
+        recommended_memory_mb: descriptor.recommended_memory_mb,
         path: display_path,
         file_name,
         format: descriptor.format,
@@ -877,10 +879,14 @@ pub(crate) fn pack_install_blocker(descriptor: &PackDescriptor) -> Option<String
     }
     match descriptor.format {
         PackFormat::Modrinth | PackFormat::CurseForge => None,
-        PackFormat::MultiMc => {
-            Some("MultiMC / Prism 实例导入尚未接入；当前仅支持识别。".to_string())
-        }
-        PackFormat::CompleteZip => {
+        PackFormat::MultiMc | PackFormat::CompleteZip => {
+            if descriptor
+                .missing
+                .iter()
+                .any(|v| matches!(v.as_str(), "gameDirectory" | "unsupportedComponent"))
+            {
+                return Some("MultiMC 缺少明确游戏目录或包含不支持的必要组件。".into());
+            }
             let contains_mods = descriptor
                 .content
                 .iter()

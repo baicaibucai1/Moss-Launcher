@@ -22,6 +22,7 @@ const MAX_FILE: u64 = 1024 * 1024 * 1024;
 #[derive(Debug, Deserialize, Copy, Clone, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
+    Modpack,
     Mod,
     Shader,
     Resourcepack,
@@ -29,6 +30,7 @@ enum Kind {
 impl Kind {
     fn class(self) -> u64 {
         match self {
+            Self::Modpack => 4471,
             Self::Mod => 6,
             Self::Shader => 6552,
             Self::Resourcepack => 12,
@@ -36,6 +38,7 @@ impl Kind {
     }
     fn slug(self) -> &'static str {
         match self {
+            Self::Modpack => "modpack",
             Self::Mod => "mod",
             Self::Shader => "shader",
             Self::Resourcepack => "resourcepack",
@@ -51,6 +54,7 @@ enum Platform {
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Query {
+    #[serde(default)]
     instance_id: String,
     platform: Platform,
     kind: Kind,
@@ -83,12 +87,19 @@ pub struct Project {
     restricted: bool,
 }
 #[derive(Serialize)]
+pub struct ReleasePage {
+    versions: Vec<File>,
+    more: bool,
+}
+
+#[derive(Serialize)]
 pub struct File {
     id: String,
     name: String,
     filename: String,
     size: u64,
     channel: String,
+    compatibility: String,
     date: String,
     dependencies: usize,
     #[serde(skip)]
@@ -98,6 +109,26 @@ pub struct File {
 }
 fn string(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
+}
+fn compatibility(fields: &[&Value]) -> String {
+    fields
+        .iter()
+        .filter_map(|field| field.as_array())
+        .map(|items| {
+            let mut values = items
+                .iter()
+                .filter_map(Value::as_str)
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if items.len() > 4 {
+                values.push('…');
+            }
+            values
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 fn contains(v: &Value, expected: &str) -> bool {
     v.as_array().is_some_and(|list| {
@@ -110,7 +141,10 @@ fn valid_id(id: &str) -> bool {
 }
 impl Catalog {
     fn new(q: Query, game: String, kind: Option<LoaderKind>) -> Result<Self> {
-        ensure!(!game.is_empty(), "请先设置实例的 Minecraft 版本");
+        ensure!(
+            q.kind == Kind::Modpack || !game.is_empty(),
+            "请先设置实例的 Minecraft 版本"
+        );
         let loader = if q.kind == Kind::Mod {
             ensure!(
                 q.platform == Platform::Curseforge,
@@ -191,7 +225,6 @@ impl Catalog {
             let mut args = vec![
                 ("gameId", "432"),
                 ("classId", &class),
-                ("gameVersion", &self.game),
                 ("pageSize", "24"),
                 ("index", &offset),
                 (
@@ -205,6 +238,9 @@ impl Catalog {
                 ),
                 ("sortOrder", "desc"),
             ];
+            if !self.game.is_empty() {
+                args.push(("gameVersion", &self.game));
+            }
             if !self.q.term.is_empty() {
                 args.push(("searchFilter", &self.q.term));
             }
@@ -213,11 +249,11 @@ impl Catalog {
             }
             self.get("mods/search", &args)?
         } else {
-            let facets = json!([
-                [format!("project_type:{}", self.q.kind.slug())],
-                [format!("versions:{}", self.game)]
-            ])
-            .to_string();
+            let mut filters = vec![vec![format!("project_type:{}", self.q.kind.slug())]];
+            if !self.game.is_empty() {
+                filters.push(vec![format!("versions:{}", self.game)]);
+            }
+            let facets = json!(filters).to_string();
             self.get(
                 "search",
                 &[
@@ -225,7 +261,14 @@ impl Catalog {
                     ("query", &self.q.term),
                     ("offset", &offset),
                     ("limit", "24"),
-                    ("index", "downloads"),
+                    (
+                        "index",
+                        match self.q.sort.as_str() {
+                            "updated" => "updated",
+                            "relevance" if !self.q.term.is_empty() => "relevance",
+                            _ => "downloads",
+                        },
+                    ),
                 ],
             )?["hits"]
                 .take()
@@ -276,7 +319,10 @@ impl Catalog {
             })
             .collect())
     }
-    fn files(&self) -> Result<Vec<File>> {
+    fn files(&self) -> Result<ReleasePage> {
+        const PAGE: usize = 24;
+        let offset = self.q.offset as usize;
+        let mut more = false;
         let id = &self.q.project;
         ensure!(valid_id(id), "无效的项目编号");
         let raw = if self.cf() {
@@ -292,21 +338,73 @@ impl Catalog {
                 project["allowModDistribution"] != false,
                 "作者限制了第三方下载，请前往 CurseForge 项目页"
             );
-            let mut args = vec![("gameVersion", self.game.as_str()), ("pageSize", "50")];
+            let index = offset.to_string();
+            let mut args = if self.q.kind == Kind::Modpack {
+                // Ask for one extra result, including entries that cannot be redistributed.
+                vec![("pageSize", "25"), ("index", index.as_str())]
+            } else {
+                vec![("pageSize", "50")]
+            };
+            if !self.game.is_empty() {
+                args.push(("gameVersion", self.game.as_str()));
+            }
             if let Some((_, loader)) = self.loader {
                 args.push(("modLoaderType", loader));
             }
-            self.get(&format!("mods/{number}/files"), &args)?
+            let mut raw = self.get(&format!("mods/{number}/files"), &args)?;
+            if self.q.kind == Kind::Modpack
+                && let Some(rows) = raw.as_array_mut()
+            {
+                more = rows.len() > PAGE;
+                rows.truncate(PAGE);
+            }
+            raw
         } else {
             let project = self.get(&format!("project/{id}"), &[])?;
             ensure!(
                 project["id"] == *id && project["project_type"] == self.q.kind.slug(),
                 "项目与请求类型不一致"
             );
-            self.get(
-                &format!("project/{id}/version"),
-                &[("game_versions", &json!([self.game]).to_string())],
-            )?
+            // Large modpacks may have hundreds of releases. Recheck the selected
+            // version and its project instead of downloading the entire list twice.
+            if self.q.kind == Kind::Modpack && !self.q.version.is_empty() {
+                let version = &self.q.version;
+                ensure!(valid_id(version), "无效的整合包版本编号");
+                let value = self.get(&format!("version/{version}"), &[])?;
+                ensure!(value["id"] == *version, "整合包版本编号不匹配");
+                Value::Array(vec![value])
+            } else if self.q.kind == Kind::Modpack {
+                // The full /project/.../version response contains every changelog.
+                // Fetch only the newest page of IDs and sort that page by release date.
+                let releases = project["versions"].as_array().context("项目缺少版本索引")?;
+                more = releases.len() > offset + PAGE;
+                let ids = releases
+                    .iter()
+                    .rev()
+                    .skip(offset)
+                    .take(PAGE)
+                    .map(|v| v.as_str().filter(|s| valid_id(s)).context("无效的版本编号"))
+                    .collect::<Result<Vec<_>>>()?;
+                if ids.is_empty() {
+                    Value::Array(vec![])
+                } else {
+                    let raw = self.get("versions", &[("ids", &json!(ids).to_string())])?;
+                    ensure!(
+                        raw.as_array().is_some_and(|rows| rows
+                            .iter()
+                            .all(|row| row["id"].as_str().is_some_and(|id| ids.contains(&id)))),
+                        "版本列表与项目索引不一致"
+                    );
+                    raw
+                }
+            } else if self.game.is_empty() {
+                self.get(&format!("project/{id}/version"), &[])?
+            } else {
+                self.get(
+                    &format!("project/{id}/version"),
+                    &[("game_versions", &json!([self.game]).to_string())],
+                )?
+            }
         };
         let mut files = raw
             .as_array()
@@ -315,13 +413,16 @@ impl Catalog {
             .filter_map(|v| self.file(v))
             .collect::<Vec<_>>();
         files.sort_by(|a, b| b.date.cmp(&a.date));
-        Ok(files)
+        Ok(ReleasePage {
+            versions: files,
+            more,
+        })
     }
     fn file(&self, v: &Value) -> Option<File> {
         let row = if self.cf() {
             if v["modId"].as_u64()?.to_string() != self.q.project
                 || v["isAvailable"] == false
-                || !contains(&v["gameVersions"], &self.game)
+                || (!self.game.is_empty() && !contains(&v["gameVersions"], &self.game))
                 || self
                     .loader
                     .is_some_and(|(name, _)| !contains(&v["gameVersions"], name))
@@ -338,6 +439,7 @@ impl Catalog {
                     v["hashes"].as_array()?.iter().find(|h| h["algo"] == 1)?,
                     "value",
                 ),
+                compatibility: compatibility(&[&v["gameVersions"]]),
                 date: string(v, "fileDate"),
                 channel: match v["releaseType"].as_u64() {
                     Some(1) => "正式版",
@@ -350,7 +452,9 @@ impl Catalog {
                 }),
             }
         } else {
-            if v["project_id"] != self.q.project || !contains(&v["game_versions"], &self.game) {
+            if v["project_id"] != self.q.project
+                || (!self.game.is_empty() && !contains(&v["game_versions"], &self.game))
+            {
                 return None;
             }
             let files = v["files"].as_array()?;
@@ -365,6 +469,7 @@ impl Catalog {
                 size: f["size"].as_u64()?,
                 url: string(f, "url"),
                 sha1: string(&f["hashes"], "sha1"),
+                compatibility: compatibility(&[&v["game_versions"], &v["loaders"]]),
                 date: string(v, "date_published"),
                 channel: match v["version_type"].as_str() {
                     Some("release") => "正式版",
@@ -375,7 +480,9 @@ impl Catalog {
                 dependencies: 0,
             }
         };
-        let ext = if self.q.kind == Kind::Mod {
+        let ext = if self.q.kind == Kind::Modpack && !self.cf() {
+            ".mrpack"
+        } else if self.q.kind == Kind::Mod {
             ".jar"
         } else {
             ".zip"
@@ -383,7 +490,12 @@ impl Catalog {
         if !row.filename.to_ascii_lowercase().ends_with(ext)
             || launcher_core::modrinth::sanitize_filename(&row.filename).ok()? != row.filename
             || !valid_id(&row.id)
-            || !(1..=MAX_FILE).contains(&row.size)
+            || !(1..=if self.q.kind == Kind::Modpack {
+                8 * MAX_FILE
+            } else {
+                MAX_FILE
+            })
+                .contains(&row.size)
             || row.sha1.len() != 40
             || !row.sha1.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -412,7 +524,15 @@ impl Catalog {
     }
 }
 
-fn catalog(state: &AppState, q: Query) -> Result<(Catalog, PathBuf)> {
+fn catalog(state: &AppState, mut q: Query) -> Result<(Catalog, PathBuf)> {
+    if q.kind == Kind::Modpack {
+        if launcher_core::game_sources::policy()
+            == launcher_core::game_sources::GameSource::Official
+        {
+            q.mirror = false;
+        }
+        return Ok((Catalog::new(q, String::new(), None)?, PathBuf::new()));
+    }
     let instance = state.instance_by_id(&q.instance_id)?;
     let c = Catalog::new(
         q,
@@ -438,15 +558,23 @@ pub async fn search_content(
     worker(move || catalog(&state, query)?.0.search()).await
 }
 #[tauri::command]
-pub async fn content_versions(
-    state: State<'_, AppState>,
-    query: Query,
-) -> Result<Vec<File>, String> {
+pub async fn content_versions(state: State<'_, AppState>, query: Query) -> Result<Value, String> {
     let state = state.inner().clone();
-    worker(move || catalog(&state, query)?.0.files()).await
+    worker(move || {
+        let c = catalog(&state, query)?.0;
+        let page = c.files()?;
+        // Existing add-on browsers consume a flat array.
+        Ok(if c.q.kind == Kind::Modpack {
+            serde_json::to_value(page)?
+        } else {
+            serde_json::to_value(page.versions)?
+        })
+    })
+    .await
 }
 #[derive(Serialize)]
 pub struct Outcome {
+    pack: Option<String>,
     installed: bool,
     jar: Option<String>,
 }
@@ -455,6 +583,7 @@ fn fetch(c: &Catalog, game: &Path, cache: &Path, ctx: &TaskContext) -> Result<Ou
     ctx.set_phase("checking");
     let file = c
         .files()?
+        .versions
         .into_iter()
         .find(|f| f.id == c.q.version)
         .context("文件已失效或不匹配当前实例，请刷新版本")?;
@@ -465,14 +594,29 @@ fn fetch(c: &Catalog, game: &Path, cache: &Path, ctx: &TaskContext) -> Result<Ou
         .with_max_bytes(file.size)
         .with_sha1(&file.sha1)
         .with_retries(0);
-    if c.q.mirror {
-        let url = Url::parse(&file.url)?;
+    if c.q.kind == Kind::Modpack && file.size > 32 * 1024 * 1024 {
+        item = item.with_timeout(std::time::Duration::from_secs(30 * 60));
+    }
+    let url = Url::parse(&file.url)?;
+    if c.q.mirror && (!c.cf() || url.host_str() == Some("edge.forgecdn.net")) {
         item = item.with_source(DownloadSource::new(
             format!("{MIRROR}{}", url.path()),
             DownloadSourceKind::Mirror,
         ));
     }
-    item = item.with_source(DownloadSource::new(&file.url, DownloadSourceKind::Official));
+    let mut official = DownloadSource::new(&file.url, DownloadSourceKind::Official);
+    if c.cf() && url.host_str() == Some("edge.forgecdn.net") {
+        if let Some(key) = launcher_core::configured_curseforge_api_key()? {
+            official = official
+                .with_header("x-api-key", key)
+                .with_origin(url.origin().ascii_serialization());
+            item = item.with_source(official);
+        } else if !c.q.mirror {
+            bail!("仅官方源下载需要 CurseForge API key");
+        }
+    } else {
+        item = item.with_source(official);
+    }
     ctx.set_phase("downloading");
     ctx.set_bytes(0, file.size);
     let report = download(&http::client()?, &item, &cancel, |p| {
@@ -486,8 +630,26 @@ fn fetch(c: &Catalog, game: &Path, cache: &Path, ctx: &TaskContext) -> Result<Ou
         report.attempts.last().map(|a| a.source)
     );
     let path = Path::new(&report.path);
+    if c.q.kind == Kind::Modpack {
+        let descriptor = launcher_core::inspect_pack(path)?;
+        let expected = if c.cf() {
+            launcher_core::PackFormat::CurseForge
+        } else {
+            launcher_core::PackFormat::Modrinth
+        };
+        ensure!(
+            descriptor.format == expected,
+            "下载的文件不是所选平台的整合包"
+        );
+        return Ok(Outcome {
+            installed: false,
+            jar: None,
+            pack: Some(report.path),
+        });
+    }
     if c.q.kind == Kind::Mod {
         return Ok(Outcome {
+            pack: None,
             installed: false,
             jar: Some(report.path),
         });
@@ -501,6 +663,7 @@ fn fetch(c: &Catalog, game: &Path, cache: &Path, ctx: &TaskContext) -> Result<Ou
         &cancel,
     )?;
     Ok(Outcome {
+        pack: None,
         installed,
         jar: None,
     })
@@ -553,6 +716,25 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn pack_versions_require_matching_project_format_and_public_download() {
+        let mut cf = sample(Platform::Curseforge, Kind::Modpack, "123");
+        cf.game.clear();
+        let mut f = json!({"modId":123,"id":555,"fileName":"example.zip","fileLength":22,"gameVersions":["1.20.1","Forge"],"downloadUrl":"https://edge.forgecdn.net/files/1/2/example.zip","hashes":[{"algo":1,"value":"a".repeat(40)}]});
+        assert_eq!(cf.file(&f).unwrap().compatibility, "1.20.1, Forge");
+        f["downloadUrl"] = Value::Null;
+        assert!(cf.file(&f).is_none());
+        let mut mr = sample(Platform::Modrinth, Kind::Modpack, "abc");
+        mr.game.clear();
+        let mut f = json!({"id":"xyz","project_id":"abc","game_versions":["1.20.1"],"loaders":["fabric"],"files":[{"filename":"example.mrpack","size":45,"hashes":{"sha1":"b".repeat(40)},"url":"https://cdn.modrinth.com/data/abc/versions/xyz/example.mrpack"}]});
+        assert_eq!(mr.file(&f).unwrap().compatibility, "1.20.1 · fabric");
+        f["files"][0]["filename"] = json!("example.jar");
+        assert!(mr.file(&f).is_none());
+        f["files"][0]["filename"] = json!("example.mrpack");
+        f["project_id"] = json!("mismatch");
+        assert!(mr.file(&f).is_none());
+    }
+
+    #[test]
     fn filters_loader_origin_game_and_file() {
         let c = sample(Platform::Curseforge, Kind::Mod, "123");
         let f = json!({"modId":123,"id":555,"fileName":"test.jar","fileLength":20,"gameVersions":["NeoForge","1.21.1"],"downloadUrl":"https://edge.forgecdn.net/files/1/2/test.jar","hashes":[{"algo":1,"value":"a".repeat(40)}]});
@@ -571,6 +753,40 @@ mod tests {
             assert!(c.file(&changed).is_none(), "{field}");
         }
     }
+    #[test]
+    #[ignore = "queries public metadata and previews one small Modrinth archive"]
+    fn live_modpack_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut catalog = sample(Platform::Modrinth, Kind::Modpack, "");
+        catalog.game.clear();
+        catalog.q.term = "Fabulously Optimized".into();
+        let started = std::time::Instant::now();
+        let hit = catalog
+            .search()?
+            .into_iter()
+            .find(|p| p.slug == "fabulously-optimized")
+            .context("missing sample pack")?;
+        println!("search {:?}", started.elapsed());
+        catalog.q.project = hit.id;
+        let version = catalog
+            .files()?
+            .versions
+            .into_iter()
+            .find(|v| v.size <= 2 * 1024 * 1024)
+            .context("no small release")?;
+        println!("through list {:?}", started.elapsed());
+        catalog.q.version = version.id;
+        let run = launcher_core::TaskRegistry::new(2).start("content-download");
+        let target = dir.path().join("untouched");
+        let result = fetch(&catalog, &target, &dir.path().join("cache"), &run.context())?;
+        assert!(!target.exists() && !result.installed);
+        let path = result.pack.context("no local archive")?;
+        assert_eq!(std::fs::metadata(path)?.len(), version.size);
+        println!("{} {} bytes, preview only", version.filename, version.size);
+        run.complete();
+        Ok(())
+    }
+
     #[test]
     #[ignore = "real MCIM and platform endpoints"]
     fn live_downloads() -> Result<()> {
@@ -593,7 +809,7 @@ mod tests {
             let mut c = sample(platform, kind, id);
             let hits = c.search()?;
             ensure!(!hits.is_empty(), "empty search");
-            let files = c.files()?;
+            let files = c.files()?.versions;
             let f = files.first().context("no file")?;
             println!("{kind:?} {} {}", c.q.project, f.filename);
             c.q.version = f.id.clone();

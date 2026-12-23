@@ -8,9 +8,8 @@ use crate::tasks::AppTask;
 use anyhow::{Context, Result, bail};
 use launcher_core::{
     CancelToken, DownloadItem, DownloadResourceKind, DownloadSource, DownloadSourceKind,
-    PackFormat, PackInstallOptions, TaskErrorCode, configured_curseforge_api_key, download,
-    install_pack_with_options_controlled_with_commit, is_cancelled_error, safe_absolute_directory,
-    task_failure,
+    PackFormat, PackInstallOptions, TaskErrorCode, download, is_cancelled_error,
+    safe_absolute_directory, task_failure,
 };
 use mossbridge_protocol::{PackCatalog, validate_pack_catalog};
 use reqwest::blocking::{Client, Response};
@@ -37,6 +36,8 @@ pub struct ServerPackDownload {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallPackInstanceRequest {
+    #[serde(default)]
+    memory_mb: Option<u32>,
     name: String,
     #[serde(default)]
     server: Option<String>,
@@ -165,22 +166,10 @@ pub async fn install_pack_instance(
             .map_err(|error| format!("服务器地址无效：{server}（{error}）"))?;
     }
     let auto_join = resolve_pack_auto_join(request.auto_join, descriptor.auto_join, &server);
-    let install_options = if descriptor.format == PackFormat::CurseForge {
-        let api_key = configured_curseforge_api_key()
-            .map_err(|error| format!("读取 CurseForge API key 失败: {error:#}"))?
-            .ok_or_else(|| {
-                "安装 CurseForge 整合包前，请先在设置中保存 CurseForge API key".to_string()
-            })?;
-        PackInstallOptions {
-            curseforge_api_key: Some(api_key),
-            owner_id: request.owner_id,
-            ..PackInstallOptions::default()
-        }
-    } else {
-        PackInstallOptions {
-            owner_id: request.owner_id,
-            ..PackInstallOptions::default()
-        }
+    let install_options = PackInstallOptions {
+        owner_id: request.owner_id,
+        seed_bundled_worlds: true,
+        ..PackInstallOptions::default()
     };
 
     let state = state.inner().clone();
@@ -201,7 +190,10 @@ pub async fn install_pack_instance(
     let context_for_task = context.clone();
     let pack_for_task = pack_path.clone();
     let pack_format = descriptor.format;
-    let install_options_for_task = install_options.clone();
+    let install_options_for_task = PackInstallOptions {
+        wait_for_downloads: Some(context.clone()),
+        ..install_options
+    };
     let request = CreateInstanceRequest {
         name: name.to_string(),
         server: server.clone(),
@@ -210,7 +202,7 @@ pub async fn install_pack_instance(
         loader: descriptor.loader.clone(),
         account: None,
         java: launcher_core::InstanceJavaConfig::default(),
-        memory_mb: None,
+        memory_mb: request.memory_mb.map(|m| m.clamp(1024, 16384)),
         jvm_args: Vec::new(),
         game_args: Vec::new(),
         isolation: launcher_core::IsolationMode::Modded,
@@ -226,12 +218,7 @@ pub async fn install_pack_instance(
             let created = state_for_task
                 .create_pending_pack_install(&request)
                 .context("创建实例失败")?;
-            let mut rollback = InstanceRollback {
-                state: state_for_task.clone(),
-                instance_id: created.id.clone(),
-                previous_active,
-                armed: true,
-            };
+            let mut rollback = InstanceRollback::new(&state_for_task, &created.id, previous_active);
             let game_root = PathBuf::from(&created.game_root);
             let install_result = (|| -> anyhow::Result<()> {
                 emit_task_stage(
@@ -248,30 +235,31 @@ pub async fn install_pack_instance(
                         &app_for_task,
                         &context_for_task,
                         "checking",
-                        "正在通过 CurseForge API 解析文件清单",
+                        "正在核对 CurseForge 文件清单与本地下载",
                         "info",
                     );
                 }
-                let cancel = context_for_task.cancel_token();
+                let progress_app = app_for_task.clone();
                 let progress_context = context_for_task.clone();
                 let commit_state = state_for_task.clone();
                 let commit_instance_id = created.id.clone();
-                let report = install_pack_with_options_controlled_with_commit(
+                let mut last_emit=std::time::Instant::now();
+                let report = launcher_core::packs::install_pack_planned(
                     &pack_for_task,
                     &game_root,
                     &install_options_for_task,
-                    &cancel,
+                    &context_for_task,
                     move |transaction| {
                         commit_state.prepare_pack_install_commit(
                             &commit_instance_id,
                             transaction,
                         )
                     },
-                    |progress| {
-                        progress_context.set_phase("downloading");
-                        progress_context.set_steps(progress.current as u64, progress.total as u64);
+                    move |progress| {
+                        if progress.current != 1 && progress.current != progress.total && last_emit.elapsed()<Duration::from_millis(200) {return;}
+                        last_emit=std::time::Instant::now();
                         emit_task_stage(
-                            &app_for_task,
+                            &progress_app,
                             &progress_context,
                             "downloading",
                             format!(
@@ -362,7 +350,7 @@ pub async fn install_pack_instance(
     }
 }
 
-struct InstanceRollback {
+pub(crate) struct InstanceRollback {
     state: AppState,
     instance_id: String,
     previous_active: String,
@@ -370,11 +358,20 @@ struct InstanceRollback {
 }
 
 impl InstanceRollback {
-    fn disarm(&mut self) {
+    pub(crate) fn new(state: &AppState, id: &str, previous_active: String) -> Self {
+        Self {
+            state: state.clone(),
+            instance_id: id.into(),
+            previous_active,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 
-    fn rollback(&mut self) -> Result<()> {
+    pub(crate) fn rollback(&mut self) -> Result<()> {
         if !self.armed {
             return Ok(());
         }

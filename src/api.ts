@@ -1245,6 +1245,7 @@ export interface PackContent {
 }
 
 export interface PackInspection {
+  recommendedMemoryMb?: number | null;
   path: string;
   fileName: string;
   format: PackFormat;
@@ -1311,6 +1312,7 @@ export interface ServerPackDownload {
 }
 
 export interface InstallPackInstanceRequest {
+  memoryMb?: number;
   name: string;
   server?: string | null;
   autoJoin?: boolean | null;
@@ -1393,8 +1395,16 @@ export type TaskErrorCode =
   | "unsupported"
   | "other";
 
+export interface RuntimeStep {
+  id: string;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled" | "skipped";
+  elapsedMs: number;
+}
+
 export interface TaskSnapshot {
-  recovery?: { switches: number; resumedBytes: number; repairedFiles: number };
+  runtimeSteps?: RuntimeStep[];
+  pendingFiles?: { name: string; page: string; size: number; mismatch: boolean }[];
+  recovery?: { cachedFiles?: number; switches: number; resumedBytes: number; repairedFiles: number };
   id: string;
   kind: string;
   instanceId?: string;

@@ -69,6 +69,13 @@ button[aria-busy=true] { cursor: progress; }
 .page-activity .task-idle .text-button { margin-left: auto; }
 .task-resume { flex-wrap: wrap; padding-block: 6px; }
 .task-resume strong { overflow-wrap: anywhere; color: var(--text); }
+.runtime-steps { color: var(--muted); font-size: var(--font-sm); font-variant-numeric: tabular-nums; }
+.runtime-steps summary { width: fit-content; padding-block: 4px; cursor: pointer; }
+.runtime-steps ol { max-width: 420px; padding: 0; margin: 4px 0; }
+.runtime-steps li { display: grid; grid-template-columns: 1fr 5em 7em; padding: 5px 0; border-top: 1px solid var(--border); }
+.runtime-steps li span:last-child { text-align: right; }
+.runtime-steps .failed { color: var(--danger); }
+.runtime-steps .running { color: var(--accent); }
 .task-recovery { margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
 .task-recovery > span { font-size: 13px; }
 .binding-form { display: grid; gap: var(--space-3); min-width: 0; }
@@ -133,3 +140,30 @@ button[aria-busy=true] { cursor: progress; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+.pack-required { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.pack-required-file { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.pack-required-file > span:first-child { flex: 1; min-width: 130px; }
+.pack-required-file > button { white-space: nowrap; }
+
+.pack-market, .pack-runtime, .pack-pending-list { display: grid; gap: 10px; min-width: 0; }
+.pack-market { margin-top: 12px; }
+.pack-market p, .pack-runtime small { color: var(--muted); margin: 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.pack-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.pack-toolbar > strong, .pack-toolbar .modrinth-search-input { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
+.pack-toolbar select { width: auto; padding: 8px 12px; }
+.pack-toolbar > small { margin-right: auto; color: var(--muted); }
+.pack-toolbar a, .pack-required-file a { color: inherit; font-size: 13px; text-underline-offset: 3px; }
+.pack-source-switch { gap: 4px; margin: 12px 0; }
+.pack-source-switch .text-button { padding: 7px 14px; border-radius: 8px; }
+.pack-source-switch [aria-pressed=true] { color: var(--highlight); background: color-mix(in srgb, var(--highlight) 10%, transparent); }
+.pack-results, .pack-pending-list { overflow: auto; max-height: clamp(170px, 38vh, 400px); }
+.pack-results > button { width: 100%; text-align: left; display: flex; align-items: center; gap: 14px; border: 0; color: inherit; background: transparent; border-radius: 9px; padding: 12px; cursor: pointer; }
+.pack-results > button:is(:hover,:focus-visible) { background: var(--surface); }
+.pack-results > button > span:first-child { display: grid; flex: 1; min-width: 0; gap: 4px; }
+.pack-results > button > span:last-child { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--highlight); }
+.pack-results > button > span:last-child svg { width: 16px; height: 16px; }
+.pack-results small, .pack-results strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pack-results small { color: var(--muted); }
+.pack-runtime { padding: 14px; background: var(--surface); border-radius: 10px; font-size: 13px; }
+.pack-pending-list { max-height: 190px; user-select: text; }
+.pack-required > button { justify-self: start; }

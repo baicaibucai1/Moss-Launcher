@@ -24,6 +24,7 @@ import {
   SectionCard,
 } from "../components/Primitives";
 import { PackInspectionPanel } from "../components/PackInspectionPanel";
+import { PackError, PendingPackFiles } from "../components/PackError";
 import { Spinner } from "../components/Icons";
 
 type CreateStep = "basics" | "source" | "review";
@@ -38,7 +39,6 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
   const {
     tauriRuntime,
     activeInstance,
-    status,
     instanceBusy,
     instanceError,
     clearInstanceError,
@@ -49,7 +49,6 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
   } = controller;
 
   const locked = instanceBusy || busy !== null || phase !== "idle";
-  const curseforgeKeyConfigured = status?.curseforgeKeyConfigured ?? false;
 
   const [name, setName] = useState("");
   const [server, setServer] = useState("");
@@ -85,9 +84,6 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
   const embeddedServer = selectedPack?.inspection.server?.trim() ?? "";
   const catalogServer = packSource.catalog?.server?.trim() ?? "";
   const effectiveServer = server.trim() || embeddedServer || catalogServer;
-  const curseforgeBlocked =
-    selectedPack?.inspection.format === "curseForge" &&
-    !curseforgeKeyConfigured;
   const installSupported = selectedPack?.inspection.installSupported ?? false;
 
   const [includeUserFiles, setIncludeUserFiles] = useState(false);
@@ -112,12 +108,10 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
     return (
       canContinueBasics &&
       Boolean(selectedPack) &&
-      installSupported &&
-      !curseforgeBlocked
+      installSupported
     );
   }, [
     canContinueBasics,
-    curseforgeBlocked,
     installSupported,
     selectedPack,
     step,
@@ -163,7 +157,6 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
       installPending ||
       !selectedPack ||
       !installSupported ||
-      curseforgeBlocked ||
       !name.trim()
     ) {
       return;
@@ -337,11 +330,6 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
                   "当前格式仅支持识别"}
               </Notice>
             ) : null}
-            {curseforgeBlocked ? (
-              <Notice tone="warning" title="缺少 CurseForge API key">
-                尚未配置 CurseForge API key。请先在设置中保存，再创建此实例。
-              </Notice>
-            ) : null}
           </div>
         ) : null}
       </SectionCard>
@@ -448,11 +436,6 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
                     <dd title={selectedPack.path}>{selectedPack.path}</dd>
                   </div>
                 </dl>
-                {curseforgeBlocked ? (
-                  <Notice tone="warning" title="缺少 CurseForge API key">
-                    请先在设置中保存 CurseForge API key，再确认安装。
-                  </Notice>
-                ) : null}
               </>
             ) : (
               <EmptyState
@@ -473,9 +456,10 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
           </div>
         ) : null}
 
+        <PendingPackFiles task={controller.activeTask} />
         {visibleError ? (
           <Notice tone="danger" title="操作失败" role="alert">
-            {visibleError}
+            <PackError message={visibleError} />
             <button
               className="text-button"
               type="button"
