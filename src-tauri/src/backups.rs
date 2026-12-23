@@ -176,12 +176,45 @@ fn roots(kind: &Kind, world: Option<&str>) -> Result<Vec<String>> {
     .collect())
 }
 
+fn copy_digest(
+    path: &Path,
+    meta: &fs::Metadata,
+    output: Option<&Path>,
+    buffer: &mut Vec<u8>,
+    cancel: &CancelToken,
+) -> Result<[u8; 32]> {
+    let mut source =
+        fs::File::open(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let mut output = output.map(fs::File::create_new).transpose()?;
+    let mut hash = Sha256::new();
+    buffer.resize(128 * 1024, 0);
+    let mut size = 0;
+    loop {
+        cancel.check()?;
+        let n = source.read(buffer)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(file) = &mut output {
+            file.write_all(&buffer[..n])?;
+        }
+        hash.update(&buffer[..n]);
+        size += n as u64;
+    }
+    ensure!(
+        size == meta.len() && source.metadata()?.modified()? == meta.modified()?,
+        "备份期间文件发生变化：{}",
+        path.display()
+    );
+    Ok(hash.finalize().into())
+}
+
 // Hash a deterministic sequence of typed, length-delimited paths and file hashes.
 // Traversal always starts at hard-coded roots, never paths provided by a manifest.
 #[derive(Default)]
 struct Tree {
     index: Option<Index>,
-    pool: Option<incremental::Pool>,
+    buffer: Vec<u8>,
     reused: u64,
     last_digest: [u8; 32],
     hash: Sha256,
@@ -202,68 +235,43 @@ impl Tree {
         let Some(meta) = metadata(&path)? else {
             return Ok(());
         };
-        self.hash.update((relative.len() as u64).to_le_bytes());
-        self.hash.update(relative.as_bytes());
-        self.hash.update([meta.is_dir() as u8]);
         if meta.is_dir() {
-            if let Some(index) = &mut self.index {
-                index.insert(relative.to_owned(), String::new());
-            }
+            self.record(relative, None);
             if let Some(dest) = to {
                 safe_directory(dest, relative)?;
             }
             for child in names(&path)? {
                 self.visit(from, to, &format!("{relative}/{child}"), cancel)?;
             }
-        } else if let (Some(pool), Some(dest)) = (&mut self.pool, to)
-            && let Some(digest) = pool.link(from, dest, relative, meta.len(), cancel)?
-        {
-            self.last_digest = digest;
-            self.hash.update(digest);
-            self.bytes += meta.len();
-            self.reused += meta.len();
-            self.files += 1;
         } else {
-            let mut source =
-                fs::File::open(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
-            let mut output = to
-                .map(|dest| -> Result<_> {
-                    Ok(fs::File::create_new(safe_destination(dest, relative)?)?)
-                })
+            let output = to
+                .map(|dest| safe_destination(dest, relative))
                 .transpose()?;
-            let mut hash = Sha256::new();
-            let mut buf = vec![0; 128 * 1024];
-            let mut size = 0;
-            loop {
-                cancel.check()?;
-                let n = source.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                if let Some(file) = output.as_mut() {
-                    file.write_all(&buf[..n])?;
-                }
-                hash.update(&buf[..n]);
-                size += n as u64;
-            }
-            ensure!(
-                size == meta.len() && source.metadata()?.modified()? == meta.modified()?,
-                "备份期间文件发生变化：{relative}"
-            );
-            self.last_digest = hash.finalize().into();
-            if let (Some(pool), Some(dest)) = (&mut self.pool, to) {
-                pool.remember(self.last_digest, size, dest.join(relative));
-            }
-            self.hash.update(self.last_digest);
-            self.bytes += size;
-            self.files += 1;
-        }
-        if meta.is_file()
-            && let Some(index) = &mut self.index
-        {
-            index.insert(relative.to_owned(), hex::encode(self.last_digest));
+            let digest = copy_digest(&path, &meta, output.as_deref(), &mut self.buffer, cancel)?;
+            self.record(relative, Some((digest, meta.len(), false)));
         }
         Ok(())
+    }
+
+    fn record(&mut self, relative: &str, file: Option<([u8; 32], u64, bool)>) {
+        self.hash.update((relative.len() as u64).to_le_bytes());
+        self.hash.update(relative.as_bytes());
+        self.hash.update([file.is_none() as u8]);
+        if let Some((digest, size, reused)) = file {
+            self.last_digest = digest;
+            self.hash.update(digest);
+            self.bytes += size;
+            self.files += 1;
+            if reused {
+                self.reused += size;
+            }
+        }
+        if let Some(index) = &mut self.index {
+            index.insert(
+                relative.to_owned(),
+                file.map_or_else(String::new, |(digest, _, _)| hex::encode(digest)),
+            );
+        }
     }
     fn digest(self) -> String {
         hex::encode(self.hash.finalize())
@@ -364,22 +372,42 @@ fn capture_with(
     preferences: Option<Preferences>,
 ) -> Result<()> {
     let scope = roots(&kind, world)?;
-    let tmp = tempfile::tempdir_in(dir)?;
-    let dest = tmp.path();
-    let mut tree = Tree::default();
+    cancel.check()?;
+    let mut backups = Vec::new();
+    let mut ownership = Vec::new();
     if kind != Kind::World {
-        tree.index = Some(Index::new());
-        tree.pool = Some(incremental::Pool::load(dir, i, cancel)?);
-    }
-    for root in &scope {
-        tree.visit(&i.game_root, Some(dest), root, cancel)?;
-    }
-    if kind != Kind::World {
+        backups = list(dir, i)?.0;
         let mut store = ManagedFileStore::snapshot(&i.game_root)?;
         store.files.retain(|r| scoped(&r.relative_path, &scope));
-        fs::write(dest.join("ownership.json"), serde_json::to_vec(&store)?)?;
+        ownership = serde_json::to_vec(&store)?;
+        // Detect verified retries before creating any temporary backup files.
+        if reason == "update"
+            && let Some(last) = backups
+                .iter()
+                .find(|v| v.kind == kind && v.reason == reason)
+            && last.environment == environment(i)
+            && last.preferences == preferences
+            && incremental::matches_last(dir, i, &scope, last, &ownership, cancel)?
+        {
+            return cancel.check();
+        }
+    }
+    cancel.check()?;
+    let tmp = tempfile::tempdir_in(dir)?;
+    let dest = tmp.path();
+    let mut tree = if kind != Kind::World {
+        let mut tree = incremental::capture_tree(dir, dest, i, &scope, &backups, cancel)?;
+        fs::write(dest.join("ownership.json"), &ownership)?;
         tree.visit(dest, None, "ownership.json", cancel)?;
-    } else if reason != "restore" {
+        tree
+    } else {
+        let mut tree = Tree::default();
+        for root in &scope {
+            tree.visit(&i.game_root, Some(dest), root, cancel)?;
+        }
+        tree
+    };
+    if kind == Kind::World && reason != "restore" {
         ensure!(
             metadata(&dest.join(&scope[0]).join("level.dat"))?.is_some_and(|m| m.is_file()),
             "找不到存档数据"
@@ -405,19 +433,6 @@ fn capture_with(
         environment: environment(i),
         digest: tree.digest(),
     };
-    // A retry that has changed nothing must not evict a distinct rollback point.
-    if reason == "update"
-        && let Some(last) = list(dir, i)?
-            .0
-            .into_iter()
-            .find(|v| v.kind == backup.kind && v.reason == reason)
-        && last.environment == backup.environment
-        && last.digest == backup.digest
-        && last.preferences == backup.preferences
-        && incremental::verified(dir, &last, cancel).is_ok()
-    {
-        return cancel.check();
-    }
     cancel.check()?;
     let data = serde_json::to_vec(&backup)?;
     ensure!(data.len() < 65536, "备份记录过大，未继续修改实例");
@@ -855,36 +870,36 @@ fn execute(
                 i.minecraft_version == descriptor.game_version && i.loader == descriptor.loader,
                 "游戏或加载器版本不匹配，请导入为新实例"
             );
-            let mut options = launcher_core::PackInstallOptions {
+            let options = launcher_core::PackInstallOptions {
                 update_owner: Some(owner),
+                wait_for_downloads: Some(context.clone()),
                 ..Default::default()
             };
-            if descriptor.format == launcher_core::PackFormat::CurseForge {
-                options.curseforge_api_key = Some(
-                    launcher_core::configured_curseforge_api_key()?
-                        .context("请先配置 CurseForge API key")?,
-                );
-            }
-            capture_with(
-                &dir,
-                i,
-                Kind::Snapshot,
-                None,
-                "update",
-                &cancel,
-                preferences,
-            )?;
+            let instance = i.clone();
             context.set_phase("pack-upgrade");
-            let r = launcher_core::packs::install_pack_with_options_controlled(
+            let r = launcher_core::packs::update_pack_planned(
                 &path,
                 &i.game_root,
                 &options,
-                &cancel,
-                |p| {
-                    context.set_steps(p.current as u64, p.total as u64);
+                context,
+                move || {
+                    capture_with(
+                        &dir,
+                        &instance,
+                        Kind::Snapshot,
+                        None,
+                        "update",
+                        &cancel,
+                        preferences,
+                    )
                 },
-            )
-            .context("整合包更新未完成。已保留更新前快照，可在「快照与回退」检查差异并恢复")?;
+            )?;
+            if !r.snapshot_ready {
+                return Ok(format!(
+                    "没有可应用的变更，跳过 {}，保护 {}，冲突 {}。未创建新快照",
+                    r.skipped_files, r.protected_files, r.conflict_files
+                ));
+            }
             Ok(format!(
                 "增量更新完成，安装 {}，覆盖文件 {}，跳过 {}，移除 {}，保护 {}，冲突 {}",
                 r.installed_files,
@@ -929,6 +944,7 @@ pub async fn manage_instance_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod bench;
     fn fixture(root: &Path, id: &str) -> ActiveInstance {
         let game_root = root.join(id);
         fs::create_dir_all(&game_root).unwrap();
@@ -951,6 +967,49 @@ mod tests {
             managed_files_version: 0,
         }
     }
+    #[test]
+    fn parallel_snapshot_preserves_tree_format_and_checks_retry_contents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let i = fixture(temp.path(), "large");
+        let dir = storage(&i.game_root, &i)?;
+        let cancel = CancelToken::new();
+        let files = safe_directory(&i.game_root, "mods/中文")?;
+        safe_directory(&i.game_root, "config/empty")?;
+        for n in 0..260u32 {
+            fs::write(files.join(format!("{n}.jar")), n.to_le_bytes())?;
+        }
+        let jar = files.join("0.jar");
+        capture(&dir, &i, Kind::Snapshot, None, "update", &cancel)?;
+        let first = list(&dir, &i)?.0.remove(0);
+        let mut serial = Tree::default();
+        for root in roots(&Kind::Snapshot, None)? {
+            serial.visit(&i.game_root, None, &root, &cancel)?;
+        }
+        serial.visit(&dir.join(&first.id), None, "ownership.json", &cancel)?;
+        assert_eq!(serial.digest(), first.digest);
+        let old = dir.join(&first.id).join("mods/中文/0.jar");
+        fs::write(&old, b"oops")?;
+        capture(&dir, &i, Kind::Snapshot, None, "update", &cancel)?;
+        let next = list(&dir, &i)?.0.remove(0);
+        assert_ne!(first.id, next.id);
+        incremental::verified(&dir, &next, &cancel)?;
+        let time = fs::metadata(&jar)?.modified()?;
+        fs::write(&jar, b"edit")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&jar)?
+            .set_modified(time)?;
+        capture(&dir, &i, Kind::Snapshot, None, "update", &cancel)?;
+        let latest = list(&dir, &i)?.0.remove(0);
+        assert_ne!(latest.digest, next.digest);
+        assert_eq!(
+            fs::read(dir.join(&latest.id).join("mods/中文/0.jar"))?,
+            b"edit"
+        );
+        assert!(dir.join(&latest.id).join("config/empty").is_dir());
+        Ok(())
+    }
+
     #[test]
     fn incremental_storage_reuses_content_across_names_and_survives_rotation() -> Result<()> {
         let temp = tempfile::tempdir()?;

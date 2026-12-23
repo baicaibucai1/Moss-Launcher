@@ -28,15 +28,25 @@ fn read_index(dir: &Path, b: &Backup) -> Result<Index> {
 }
 
 #[derive(Default)]
-pub(super) struct Pool {
-    paths: HashMap<[u8; 32], PathBuf>,
+struct Staged {
+    paths: HashMap<[u8; 32], String>,
     sizes: HashSet<u64>,
 }
-impl Pool {
-    pub(super) fn load(dir: &Path, i: &ActiveInstance, cancel: &CancelToken) -> Result<Self> {
-        let mut pool = Self::default();
-        let (backups, _) = list(dir, i)?;
-        // Limit the cost of discovering reusable files, even with years of manual backups.
+
+struct Pool<'a> {
+    dir: &'a Path,
+    dest: &'a Path,
+    previous: HashMap<[u8; 32], String>,
+    staged: std::sync::Mutex<Staged>,
+}
+impl<'a> Pool<'a> {
+    fn load(
+        dir: &'a Path,
+        dest: &'a Path,
+        backups: &[Backup],
+        cancel: &CancelToken,
+    ) -> Result<Self> {
+        let mut previous = HashMap::new();
         for b in backups
             .iter()
             .filter(|b| b.kind != Kind::World && b.index.is_some())
@@ -49,77 +59,205 @@ impl Pool {
             let roots = roots(&b.kind, None)?;
             for (path, digest) in index {
                 cancel.check()?;
-                if digest.is_empty()
-                    || !scoped(&path, &roots)
-                    || path.split('/').any(|v| component(v).is_err())
-                {
-                    continue;
-                }
                 let mut key = [0; 32];
-                if hex::decode_to_slice(digest, &mut key).is_err() || pool.paths.contains_key(&key)
+                if hex::decode_to_slice(digest, &mut key).is_ok()
+                    && scoped(&path, &roots)
+                    && path.split('/').all(|v| component(v).is_ok())
                 {
-                    continue;
-                }
-                let Ok(path) = inspect(dir, &format!("{}/{path}", b.id)) else {
-                    continue;
-                };
-                if let Ok(Some(m)) = metadata(&path)
-                    && m.is_file()
-                {
-                    pool.remember(key, m.len(), path);
+                    // Resolve and inspect only candidates actually requested.
+                    previous
+                        .entry(key)
+                        .or_insert_with(|| format!("{}/{path}", b.id));
                 }
             }
         }
-        Ok(pool)
+        Ok(Self {
+            dir,
+            dest,
+            previous,
+            staged: Default::default(),
+        })
     }
 
-    pub(super) fn remember(&mut self, key: [u8; 32], size: u64, path: PathBuf) {
-        self.sizes.insert(size);
-        self.paths.insert(key, path);
-    }
-
-    pub(super) fn link(
+    fn copy(
         &self,
-        from: &Path,
-        dest: &Path,
+        source: &Path,
+        meta: &fs::Metadata,
         relative: &str,
-        size: u64,
+        buffer: &mut Vec<u8>,
         cancel: &CancelToken,
-    ) -> Result<Option<[u8; 32]>> {
-        if !self.sizes.contains(&size) {
-            return Ok(None);
-        }
-        let mut live = Tree::default();
-        live.visit(from, None, relative, cancel)?;
-        ensure!(live.files == 1 && live.bytes == size, "快照期间文件已变化");
-        let Some(previous) = self.paths.get(&live.last_digest) else {
-            return Ok(None);
+    ) -> Result<([u8; 32], bool)> {
+        let target = safe_destination(self.dest, relative)?;
+        let staged = || {
+            self.staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let target = safe_destination(dest, relative)?;
-        if fs::hard_link(previous, &target).is_err() {
-            // Filesystems without hard links fall back to an independent copy.
-            return Ok(None);
+        if !self.previous.is_empty() || staged().sizes.contains(&meta.len()) {
+            let key = copy_digest(source, meta, None, buffer, cancel)?;
+            let candidate = if let Some(name) = self.previous.get(&key) {
+                inspect(self.dir, name).ok()
+            } else {
+                let name = staged().paths.get(&key).cloned();
+                name.and_then(|s| inspect(self.dest, &s).ok())
+            };
+            if let Some(path) = candidate
+                && let Ok(Some(m)) = metadata(&path)
+                && m.is_file()
+                && m.len() == meta.len()
+                && fs::hard_link(path, &target).is_ok()
+            {
+                // Verify the actual linked file, never just the index or timestamp.
+                let linked = metadata(&target)?.context("复用文件已消失")?;
+                if linked.is_file() && copy_digest(&target, &linked, None, buffer, cancel)? == key {
+                    return Ok((key, true));
+                }
+                fs::remove_file(&target)?;
+            }
         }
-        // Always verify the linked bytes, even if the index itself was intact.
-        let mut check = Tree::default();
-        check.visit(dest, None, relative, cancel)?;
-        if check.files == 1 && check.last_digest == live.last_digest {
-            return Ok(Some(live.last_digest));
-        }
-        fs::remove_file(target)?;
-        Ok(None)
+        let digest = copy_digest(source, meta, Some(&target), buffer, cancel)?;
+        let mut staged = staged();
+        staged.sizes.insert(meta.len());
+        staged.paths.insert(digest, relative.to_owned());
+        Ok((digest, false))
     }
+}
+
+// Preserve depth-first order including empty directories. Check each source
+// again in the worker before opening it. Only the private backup is writable.
+fn collect(
+    from: &Path,
+    dest: Option<&Path>,
+    relative: &str,
+    entries: &mut Vec<(String, bool)>,
+    cancel: &CancelToken,
+) -> Result<()> {
+    cancel.check()?;
+    ensure!(relative.split('/').count() <= 96, "目录层级过深");
+    let path = inspect(from, relative)?;
+    let Some(meta) = metadata(&path)? else {
+        return Ok(());
+    };
+    entries.push((relative.into(), meta.is_dir()));
+    if meta.is_dir() {
+        if let Some(dest) = dest {
+            safe_directory(dest, relative)?;
+        }
+        let mut children = Vec::new();
+        for child in fs::read_dir(&path)? {
+            cancel.check()?;
+            let child = child?;
+            let name = child
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("文件名编码无效"))?;
+            component(&name)?;
+            children.push((name, child.file_type()?.is_file()));
+        }
+        children.sort_unstable();
+        for (name, file) in children {
+            let name = format!("{relative}/{name}");
+            ensure!(name.split('/').count() <= 96, "目录层级过深");
+            if file {
+                entries.push((name, false));
+            } else {
+                collect(from, dest, &name, entries, cancel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan(
+    from: &Path,
+    scope: &[String],
+    pool: Option<&Pool<'_>>,
+    cancel: &CancelToken,
+) -> Result<Tree> {
+    let mut entries = Vec::new();
+    for root in scope {
+        collect(from, pool.map(|p| p.dest), root, &mut entries, cancel)?;
+    }
+    let checked = launcher_core::integrity::ordered_file_checks(
+        &entries,
+        Vec::new,
+        |buffer, (relative, is_dir)| {
+            cancel.check()?;
+            if *is_dir {
+                return Ok(None);
+            }
+            let path = inspect(from, relative)?;
+            let meta = metadata(&path)?
+                .filter(|m| m.is_file())
+                .context("快照期间文件已变化")?;
+            let (digest, reused) = match pool {
+                Some(pool) => pool.copy(&path, &meta, relative, buffer, cancel)?,
+                None => (copy_digest(&path, &meta, None, buffer, cancel)?, false),
+            };
+            Ok(Some((digest, meta.len(), reused)))
+        },
+    )?;
+    let mut tree = Tree {
+        index: Some(Index::new()),
+        ..Default::default()
+    };
+    for ((relative, _), file) in entries.into_iter().zip(checked) {
+        tree.record(&relative, file);
+    }
+    Ok(tree)
+}
+
+pub(super) fn capture_tree(
+    dir: &Path,
+    dest: &Path,
+    i: &ActiveInstance,
+    scope: &[String],
+    backups: &[Backup],
+    cancel: &CancelToken,
+) -> Result<Tree> {
+    let pool = Pool::load(dir, dest, backups, cancel)?;
+    scan(&i.game_root, scope, Some(&pool), cancel)
+}
+
+pub(super) fn matches_last(
+    dir: &Path,
+    i: &ActiveInstance,
+    scope: &[String],
+    last: &Backup,
+    ownership: &[u8],
+    cancel: &CancelToken,
+) -> Result<bool> {
+    // A different ledger rules out a retry without reading the live tree twice.
+    let Ok(index) = read_index(dir, last) else {
+        return Ok(false);
+    };
+    if index.get("ownership.json") != Some(&hash(ownership)) {
+        return Ok(false);
+    }
+    let mut tree = scan(&i.game_root, scope, None, cancel)?;
+    tree.record(
+        "ownership.json",
+        Some((
+            Sha256::digest(ownership).into(),
+            ownership.len() as u64,
+            false,
+        )),
+    );
+    Ok(tree.digest() == last.digest && verified(dir, last, cancel).is_ok())
 }
 
 pub(super) fn verified(dir: &Path, b: &Backup, cancel: &CancelToken) -> Result<Index> {
     let src = dir.join(&b.id);
-    let mut tree = Tree {
-        index: (b.kind != Kind::World).then(Index::new),
-        ..Default::default()
+    let scope = roots(&b.kind, b.world.as_deref())?;
+    let mut tree = if b.kind == Kind::World {
+        let mut tree = Tree::default();
+        for root in scope {
+            tree.visit(&src, None, &root, cancel)?;
+        }
+        tree
+    } else {
+        scan(&src, &scope, None, cancel)?
     };
-    for root in roots(&b.kind, b.world.as_deref())? {
-        tree.visit(&src, None, &root, cancel)?;
-    }
     if b.kind != Kind::World {
         tree.visit(&src, None, "ownership.json", cancel)?;
     }
@@ -191,13 +329,7 @@ pub(super) fn selected(b: &Backup, request: Option<&Selection>) -> Result<Vec<St
     })
 }
 fn current(i: &ActiveInstance, scope: &[String], cancel: &CancelToken) -> Result<Index> {
-    let mut tree = Tree {
-        index: Some(Index::new()),
-        ..Default::default()
-    };
-    for root in scope {
-        tree.visit(&i.game_root, None, root, cancel)?;
-    }
+    let mut tree = scan(&i.game_root, scope, None, cancel)?;
     let mut files = tree.index.take().unwrap_or_default();
     let mut store = ManagedFileStore::snapshot(&i.game_root)?;
     store.files.retain(|r| scoped(&r.relative_path, scope));

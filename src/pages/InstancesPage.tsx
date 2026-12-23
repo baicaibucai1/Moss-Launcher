@@ -503,7 +503,7 @@ export function InstancesPage({
         controller={controller}
       />
 
-      {libraryTarget && <InstanceLibrary instance={libraryTarget} instances={instances}
+      {libraryTarget && <InstanceLibrary task={activeTask} cancel={() => void controller.cancelActiveTask()} instance={libraryTarget} instances={instances}
         onPreferences={async () => {
           if (libraryTarget.id === activeInstance?.id) {
             const result = await controller.refreshInstanceState(libraryTarget.id);

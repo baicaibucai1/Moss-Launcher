@@ -1,3 +1,5 @@
+import { PendingPackFiles } from "./PackError";
+import type { TaskSnapshot } from "../api";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { choosePackFile, inspectPack, type GameInstance, type PackInspection } from "../api";
@@ -48,7 +50,9 @@ type Operation =
 const labels = { manual: "手动", restore: "恢复前", auto: "自动", update: "更新前" };
 const tabs = ["世界存档", "快照与回退", "跨实例复制", "整合包更新"];
 
-export function InstanceLibrary({ instance, instances, onClose, onPreferences }: {
+export function InstanceLibrary({ instance, instances, onClose, onPreferences, task, cancel }: {
+  task?: TaskSnapshot | null;
+  cancel: () => void;
   instance: GameInstance;
   instances: GameInstance[];
   onClose: () => void;
@@ -157,6 +161,10 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences }:
             setTab(index); setMessage(""); setError(""); setConfirmation(undefined); setPreview(undefined);
           }}>{name}</button>)}
       </div>
+      {busy && task?.kind === "instance-files" && task.pendingFiles?.length ? <>
+        <PendingPackFiles task={task} />
+        <button type="button" className="text-button" disabled={task.status === "cancelling"} onClick={cancel}>取消更新</button>
+      </> : null}
       {data && <fieldset className="library-body" disabled={!!busy}>
         {data.warnings?.map(w => <Notice key={w} tone="warning">{w}</Notice>)}
         {shared && <Notice tone="warning">此实例使用共享游戏目录，恢复会影响共用此目录的其他实例。</Notice>}
@@ -251,7 +259,7 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences }:
             <strong>{pack.name} · {pack.version}</strong>
             <p>Minecraft {pack.gameVersion} · {pack.loader ? LOADER_LABELS[pack.loader.kind] + " " + pack.loader.version : "原版"} · {pack.fileName}</p>
             {pack.warnings.map((w,index) => <p key={index}>{w}</p>)}
-            {compatible ? <Notice tone="warning">请确认这是原包的可信新版。部分整合包没有项目编号，无法自动核实来源。更新前将创建实例快照。</Notice>
+            {compatible ? <Notice tone="warning">请确认这是原包的可信新版。部分整合包没有项目编号，无法自动核实来源。比对后如有需要应用的变更，会先保留实例快照。</Notice>
               : <Notice tone="danger">{pack.installBlockedReason || "游戏或加载器版本不一致，请导入为新实例。"}</Notice>}
             <button className="button button-primary" disabled={!compatible}
               onClick={() => void run({ type: "update", path: pack.path }, "正在备份并增量更新")}>确认同一项目并更新</button>
