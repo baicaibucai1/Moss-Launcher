@@ -2,17 +2,16 @@ mod cancel_control;
 mod release_plan;
 
 use anyhow::{Context, Result, bail};
+use launcher_core::install_recovery::with_retry;
+use launcher_core::runtime_install::{RuntimeTarget, install_runtime};
 use launcher_core::{
     GamePaths, LaunchConfig, LoaderKind, LoaderRef, PackExportOptions, PackInstallOptions,
     TaskErrorCode, TaskFailure, TaskHandle, TaskRegistry, TaskRun, TaskSnapshot,
     apply_server_sync_with_context, authenticate_with_device_code, check_server_sync_with_manifest,
-    classify_task_error, configured_curseforge_api_key, detect_java, discover_server,
-    export_instance_mrpack_with_control, http, inspect_java, inspect_pack,
-    install_loader_with_control, install_pack_with_options_controlled,
-    install_temurin_jre_with_control, install_version_with_control, is_cancelled_error, launch,
+    classify_task_error, detect_java, discover_server, export_instance_mrpack_with_control, http,
+    inspect_java, inspect_pack, install_temurin_jre_with_control, is_cancelled_error, launch,
     microsoft_client_id, ping_server, plan_server_sync, plan_server_sync_with_cancel,
-    prepare_launch, prepare_local_version_with_control, refresh_saved_account, saved_profile,
-    sign_out,
+    prepare_launch, refresh_saved_account, saved_profile, sign_out,
 };
 use std::collections::HashMap;
 use std::env;
@@ -432,9 +431,17 @@ fn loader_install(args: &[String]) -> Result<()> {
     let kind = flag(&flags, "loader", "neoforge");
     let kind = parse_loader_kind(&kind)?;
     let minecraft = flag(&flags, "minecraft", DEFAULT_VERSION);
-    let loader_version = flags
-        .get("loader-version")
-        .context("missing --loader-version for loader install")?;
+    let loader = if kind == LoaderKind::Vanilla {
+        None
+    } else {
+        Some(LoaderRef {
+            kind,
+            version: flags
+                .get("loader-version")
+                .context("missing --loader-version for loader install")?
+                .clone(),
+        })
+    };
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
     let paths = GamePaths::new(root.clone());
     let client = http::client()?;
@@ -443,34 +450,36 @@ fn loader_install(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let loader = LoaderRef {
-        kind,
-        version: loader_version.clone(),
-    };
     let registry = TaskRegistry::new(8);
     let run = registry.start("loader-install");
     let task = run.task().clone();
     report_task_start(&task, json);
     let context = run.context();
     context.set_phase("checking");
-    context.set_steps(0, 3);
     let cancel = context.cancel_token();
     let _cancellation = cancel_control::register(&cancel);
-    let result = install_loader_with_control(
-        &client,
-        &paths,
-        &minecraft,
-        &loader,
-        java.as_deref(),
-        |progress| {
-            context.set_phase(progress.stage);
-            eprintln!("{}", progress.message);
-        },
+    let result = with_retry(
         &cancel,
+        || {
+            install_runtime(
+                &client,
+                &paths,
+                RuntimeTarget::Official {
+                    game: minecraft.clone(),
+                    loader: loader.clone(),
+                    java: java.clone(),
+                },
+                &context,
+                |event| eprintln!("{}", event.message),
+            )
+        },
+        |reason| {
+            context.set_phase("retrying");
+            eprintln!("{reason}");
+        },
     );
     if result.is_ok() {
         context.set_phase("completed");
-        context.set_steps(3, 3);
     }
     let (result, snapshot) = settle_task(run, task, result)?;
     if json {
@@ -635,12 +644,9 @@ fn pack_install(args: &[String]) -> Result<()> {
     };
     let json = flag_enabled(&flags, "json")?;
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
-    let api_key = match flags.get("curseforge-api-key") {
-        Some(value) => Some(value.clone()),
-        None => configured_curseforge_api_key()?,
-    };
     let options = PackInstallOptions {
-        curseforge_api_key: api_key,
+        curseforge_api_key: flags.get("curseforge-api-key").cloned(),
+        seed_bundled_worlds: !root.try_exists()?,
         owner_id: flags.get("owner-id").cloned(),
         ..PackInstallOptions::default()
     };
@@ -652,15 +658,19 @@ fn pack_install(args: &[String]) -> Result<()> {
     context.set_phase("preparing");
     let cancel = context.cancel_token();
     let _cancellation = cancel_control::register(&cancel);
-    let result =
-        install_pack_with_options_controlled(&path, &root, &options, &cancel, |progress| {
-            context.set_phase("downloading");
-            context.set_steps(progress.current as u64, progress.total as u64);
+    let result = launcher_core::packs::install_pack_planned(
+        &path,
+        &root,
+        &options,
+        &context,
+        |_| Ok(()),
+        |progress| {
             eprintln!(
                 "installing {}/{}: {}",
                 progress.current, progress.total, progress.path
             );
-        });
+        },
+    );
     if result.is_ok() {
         context.set_phase("completed");
     }
@@ -1039,7 +1049,23 @@ fn install(args: &[String]) -> Result<()> {
     context.set_phase("downloading metadata");
     let cancel = context.cancel_token();
     let _cancellation = cancel_control::register(&cancel);
-    let result = install_version_with_control(&client, &paths, &version, &cancel);
+    let result = with_retry(
+        &cancel,
+        || {
+            install_runtime(
+                &client,
+                &paths,
+                RuntimeTarget::vanilla(&version),
+                &context,
+                |_| {},
+            )
+            .map(|r| r.version)
+        },
+        |reason| {
+            context.set_phase("retrying");
+            eprintln!("{reason}");
+        },
+    );
     if result.is_ok() {
         context.set_phase("completed");
     }
@@ -1117,18 +1143,20 @@ fn launch_command(args: &[String]) -> Result<()> {
         None
     };
     let registry = TaskRegistry::new(8);
-    let run = registry.start("version-install");
+    let run = registry.start("version-launch");
     let task = run.task().clone();
     report_task_start(&task, false);
     let context = run.context();
     context.set_phase("preparing version");
     let cancel = context.cancel_token();
     let _cancellation = cancel_control::register(&cancel);
-    let installed_result = if paths.version_json(&version).is_file() {
-        prepare_local_version_with_control(&client, &paths, &version, &cancel)
+    let target = if paths.version_json(&version).is_file() {
+        RuntimeTarget::Local(version.clone())
     } else {
-        install_version_with_control(&client, &paths, &version, &cancel)
+        RuntimeTarget::vanilla(&version)
     };
+    let installed_result =
+        install_runtime(&client, &paths, target, &context, |_| {}).map(|r| r.version);
     if installed_result.is_ok() {
         context.set_phase("completed");
     }
