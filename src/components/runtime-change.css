@@ -1,0 +1,40 @@
+.runtime-change, .runtime-change fieldset {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.runtime-change { font-size: 14px; }
+.runtime-change p, .runtime-origin span {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0;
+  line-height: 1.6;
+}
+.runtime-origin {
+  background: var(--surface);
+  border-radius: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 14px;
+}
+.runtime-origin.is-target { border-inline-start: 3px solid var(--highlight); }
+.runtime-origin.is-target strong { color: var(--highlight); }
+.runtime-loader { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.runtime-loader .field:only-child { grid-column: 1 / -1; }
+.runtime-change .field, .runtime-change select { min-width: 0; width: 100%; }
+.runtime-options { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+.runtime-change details { margin-top: 8px; max-height: 170px; overflow: auto; }
+.runtime-change summary { cursor: pointer; }
+.runtime-change ul { padding-left: 18px; }
+.runtime-change li { margin-block: 5px; }
+.runtime-change .notice .checkbox { margin-top: 10px; }
+@media (max-width: 600px) {
+  .runtime-loader { grid-template-columns: minmax(0,1fr); }
+}

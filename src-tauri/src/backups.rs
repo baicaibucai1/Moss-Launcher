@@ -278,6 +278,60 @@ impl Tree {
     }
 }
 
+/// Read exactly the same file set for preview and for the isolated copy.
+/// Exclude launch metadata, saves, scripts and old runtime files.
+pub(crate) fn migration_tree(
+    source: &Path,
+    dest: Option<&Path>,
+    mods: bool,
+    config: bool,
+    resources: bool,
+    cancel: &CancelToken,
+) -> Result<(String, u64, u64, Vec<String>)> {
+    let mut tree = Tree::default();
+    let mut jars = Vec::new();
+    if mods {
+        let root = inspect(source, "mods")?;
+        if metadata(&root)?.is_some() {
+            for name in names(&root)? {
+                let lower = name.to_ascii_lowercase();
+                if !lower.ends_with(".jar") && !lower.ends_with(".jar.disabled") {
+                    continue;
+                }
+                let relative = format!("mods/{name}");
+                ensure!(
+                    metadata(&root.join(&name))?.is_some_and(|m| m.is_file()),
+                    "模组文件不可用：{name}"
+                );
+                tree.visit(source, dest, &relative, cancel)?;
+                if lower.ends_with(".jar") {
+                    jars.push(relative);
+                }
+            }
+        }
+    }
+    for (include, path) in [
+        (config, "config"),
+        (config, "defaultconfigs"),
+        (resources, "resourcepacks"),
+        (resources, "shaderpacks"),
+    ] {
+        if include {
+            ensure!(
+                metadata(&inspect(source, path)?)?.is_none_or(|m| m.is_dir()),
+                "目录格式异常：{path}"
+            );
+            tree.visit(source, dest, path, cancel)?;
+        }
+    }
+    Ok((
+        hex::encode(tree.hash.finalize()),
+        tree.files,
+        tree.bytes,
+        jars,
+    ))
+}
+
 pub(crate) fn copy_trial_files(
     source: &Path,
     dest: &Path,

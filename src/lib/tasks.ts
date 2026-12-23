@@ -21,6 +21,7 @@ export function gameInstallLabel(state: GameInstance["installState"]): string | 
 }
 
 export const TASK_TITLES: Record<string, string> = {
+  "runtime-preview": "检查目标版本兼容性",
   "content-download": "下载游戏资源",
   "mod-batch-plan": "检查模组下载计划",
   "mod-batch-install": "批量安装模组",
@@ -54,6 +55,7 @@ const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 const TASK_PHASE_LABELS: Record<string, string> = {
+  migrating: "迁移实例文件",
   "java-runtime": "准备便携 Java",
   retrying: "正在自动重试",
   backup: "正在备份",

@@ -661,6 +661,7 @@ pub fn run() {
             commands::copy_instance,
             commands::delete_instance,
             library::create_game_instance,
+            library::migration::preview_runtime_change,
             backups::instance_library,
             backups::incremental::preview_snapshot,
             backups::manage_instance_files,

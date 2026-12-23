@@ -31,6 +31,7 @@ import {
   StatusBadge,
 } from "../components/Primitives";
 import type { GameInstance } from "../api";
+const RuntimeChangeDialog = lazy(() => import("../components/RuntimeChangeDialog"));
 const SettingsDialog = lazy(() => import("../components/InstanceSettingsDialog").then(m => ({ default: m.InstanceSettingsDialog })));
 
 function CurrentSettings({ instance, controller, onClose }: {
@@ -70,6 +71,7 @@ export function InstancesPage({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [query, setQuery] = useViewState(onReturnToRoom ? "friends.instanceQuery" : "instances.query", "");
+  const [runtimeSource, setRuntimeSource] = useState<GameInstance | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [modsTarget, setModsTarget] = useState<GameInstance | null>(null);
   const [libraryTarget, setLibraryTarget] = useState<GameInstance | null>(null);
@@ -435,6 +437,9 @@ export function InstancesPage({
                     <div className="instance-row-tools instance-more" id={"more-" + instance.id} role="group" aria-label={instance.name + "的更多操作"}>
                       {instance.installState === "ready" && <button type="button" className="text-button" disabled={locked || !tauriRuntime}
                         onClick={() => void handleInstallInstance(instance.id)}>修复游戏</button>}
+                      <button type="button" className="text-button"
+                        disabled={locked || !tauriRuntime || !!recoveryIssue || !!instance.manifestError || instance.installState === "installing"}
+                        onClick={() => { clearInstanceError(); setRuntimeSource(instance); }}>切换版本与加载器</button>
                       <button type="button" className="text-button" onClick={() => setCoverTarget(instance)}>
                         编辑首页
                       </button>
@@ -496,6 +501,16 @@ export function InstancesPage({
       {coverTarget && <PostcardEditor instance={coverTarget}
         accounts={[{ id: accountId ?? "local", name: controller.settings.username.trim() || "当前玩家" }]}
         onClose={() => setCoverTarget(null)} />}
+
+      {runtimeSource && <Suspense fallback={<p role="status">正在读取版本工具…</p>}>
+        <RuntimeChangeDialog source={runtimeSource} controller={controller} onClose={() => setRuntimeSource(null)}
+          onSuccess={created => {
+            setExpanded(null);
+            setQuery("");
+            setRuntimeSource(null);
+            notify("已切换到「" + created.name + "」，可在实例列表切回原实例");
+          }} />
+      </Suspense>}
 
       <CreateInstanceDialog
         open={createOpen}

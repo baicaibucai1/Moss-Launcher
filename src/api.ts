@@ -98,7 +98,31 @@ export interface InstanceRecoveryIssue {
   message: string;
 }
 
+export interface RuntimeSelection {
+  sourceId: string;
+  game: string;
+  loader: PackLoader | null;
+  mods: boolean;
+  config: boolean;
+  resources: boolean;
+}
+
+export interface RuntimePreview {
+  fingerprint: string;
+  files: number;
+  bytes: number;
+  enabled: number;
+  forceDisabled: boolean;
+  javaMajor: number | null;
+  report: ModCompatibilityReport | null;
+}
+
+export function previewRuntimeChange(selection: RuntimeSelection) {
+  return invoke<RuntimePreview>("preview_runtime_change", { selection });
+}
+
 export interface CreateInstanceRequest {
+  migration?: { selection: RuntimeSelection; fingerprint: string; disableMods: boolean };
   name: string;
   server?: string;
   autoJoin?: boolean;
@@ -1321,6 +1345,7 @@ export interface InstallPackInstanceRequest {
 }
 
 export type StageKind =
+  | "migrating"
   | "java-runtime"
   | "retrying"
   | "metadata"
@@ -2002,7 +2027,8 @@ export async function createGameInstance(
     throw new Error("创建实例需要在桌面应用中使用");
   }
 
-  return invoke<GameInstance>("create_game_instance", { request, install });
+  const { migration, ...instance } = request;
+  return invoke<GameInstance>("create_game_instance", { request: instance, install, migration });
 }
 
 export async function installInstance(

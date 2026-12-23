@@ -1,3 +1,4 @@
+pub(crate) mod migration;
 mod recovery;
 use crate::commands::{
     emit_stage_with_task, emit_task_snapshot, emit_task_stage, prepare_instance_runtime,
@@ -392,6 +393,7 @@ pub async fn create_game_instance(
     state: State<'_, AppState>,
     request: CreateInstanceRequest,
     install: Option<bool>,
+    migration: Option<migration::Approval>,
 ) -> Result<InstanceView, String> {
     let state = state.inner().clone();
     let task = AppTask::begin(&state, "game-install")?;
@@ -404,6 +406,24 @@ pub async fn create_game_instance(
     let joined =
         tauri::async_runtime::spawn_blocking(move || -> (AppTask, anyhow::Result<InstanceView>) {
             let result = (|| -> anyhow::Result<InstanceView> {
+                if let Some(approval) = migration {
+                    let context = task.context();
+                    context.set_phase("migrating");
+                    emit_task_stage(
+                        &app_for_task,
+                        &context,
+                        "migrating",
+                        "正在校验并复制选定的实例文件",
+                        "info",
+                    );
+                    return migration::apply(
+                        &state_for_task,
+                        request,
+                        approval,
+                        &context.cancel_token(),
+                        |id| install_task(&app_for_task, &state_for_task, &task, id),
+                    );
+                }
                 let created = state_for_task.create_instance(&request)?;
                 if !install {
                     return Ok(created);

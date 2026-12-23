@@ -95,6 +95,7 @@ import type {
 } from "../types";
 
 export const STAGE_LABELS: Record<StageKind, string> = {
+  migrating: "迁移实例文件",
   "java-runtime": "准备便携 Java",
   retrying: "自动重试",
   metadata: "获取运行时信息",
@@ -206,6 +207,7 @@ function phaseFromStage(stage: StageKind): GamePhase | null {
   }
   if (
     stage === "checking" ||
+    stage === "migrating" ||
     stage === "java-runtime" ||
     stage === "retrying" ||
     stage === "downloading" ||
@@ -246,7 +248,7 @@ function taskBusyState(kind: string): BusyState {
   if (kind === "server-sync") {
     return "syncing";
   }
-  if (kind === "pack-install" || kind === "instance-files") {
+  if (kind === "pack-install" || kind === "instance-files" || kind === "runtime-preview") {
     return "preparing";
   }
   if (
@@ -1412,6 +1414,7 @@ export function useLauncherState(): LauncherController {
           current ? withActiveInstance(current, next) : current,
         );
         await adoptInstance(next);
+        if (request.migration) applyInitialMemory(next.id, readPreferences(request.migration.selection.sourceId));
         pushActivity(
           "preparing",
           `实例「${next.name}」已创建并完成游戏文件安装`,
@@ -1449,7 +1452,7 @@ export function useLauncherState(): LauncherController {
         setInstanceBusy(false);
       }
     },
-    [adoptInstance, busy, instanceBusy, phase, pushActivity, tauriRuntime],
+    [adoptInstance, applyInitialMemory, busy, instanceBusy, phase, pushActivity, tauriRuntime],
   );
 
   const handleInstallInstance = useCallback(
