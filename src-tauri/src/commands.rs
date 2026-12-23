@@ -4,11 +4,11 @@ use crate::tasks::AppTask;
 use crate::{AppState, BusyGuard};
 use anyhow::Context;
 use launcher_core::{
-    CancelToken, GamePaths, InstalledVersion, IsolationMode, LaunchConfig, LoaderKind, LoaderRef,
+    GamePaths, InstalledVersion, IsolationMode, LaunchConfig, LoaderKind, LoaderRef,
     MinecraftProfile, PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
     TaskId, TaskSnapshot, authenticate_with_device_code, find_java, http, inspect_java,
-    inspect_pack, install_loader_with_control, install_version_with_control, microsoft_client_id,
-    ping_server, prepare_launch, refresh_saved_account, saved_profile, sign_out,
+    inspect_pack, microsoft_client_id, ping_server, prepare_launch, refresh_saved_account,
+    saved_profile, sign_out,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -1232,7 +1232,6 @@ pub async fn prepare_game(
                 let java_path = resolve_instance_java(&state, &instance)
                     .map(|runtime| runtime.path)
                     .ok();
-                let cancel = context_for_task.cancel_token();
                 context_for_task.set_phase("downloading");
                 let instance_root = instance.game_root.clone();
                 let paths = GamePaths::with_runtime_root(
@@ -1245,10 +1244,8 @@ pub async fn prepare_game(
                     &paths,
                     &instance,
                     java_path.as_deref(),
-                    |stage, message| {
-                        emit_task_stage(&app_for_task, &context_for_task, stage, message, "info");
-                    },
-                    &cancel,
+                    &app_for_task,
+                    &context_for_task,
                 )?;
                 context_for_task.set_phase("preparing");
                 emit_task_stage(
@@ -1439,10 +1436,8 @@ pub async fn launch_game(
             &paths,
             &instance,
             Some(&java_path),
-            |stage, message| {
-                report(stage, stage, &message);
-            },
-            &cancel,
+            &app_for_task,
+            &context,
         )?;
         cancel.check()?;
         report("arguments", "preparing", "正在生成启动参数");
@@ -1799,59 +1794,37 @@ pub(crate) fn resolve_instance_java_for_major(
     })
 }
 
-pub(crate) fn prepare_instance_runtime<F>(
+pub(crate) fn prepare_instance_runtime(
     client: &reqwest::blocking::Client,
     paths: &GamePaths,
     instance: &crate::instances::ActiveInstance,
     java: Option<&std::path::Path>,
-    mut emit: F,
-    cancel: &CancelToken,
-) -> anyhow::Result<InstalledVersion>
-where
-    F: FnMut(&str, String),
-{
-    recover_instance_before_launch(&instance.game_root)?;
+    app: &AppHandle,
+    task: &launcher_core::TaskContext,
+) -> anyhow::Result<InstalledVersion> {
+    use launcher_core::runtime_install::{RuntimeTarget, install_runtime};
+    task.check_cancelled()?;
     if paths.runtime_root != instance.game_root {
-        launcher_core::transaction::FileTransaction::recover(&paths.runtime_root)
-            .context("恢复实例运行时中断事务失败")?;
+        recover_instance_before_launch(&instance.game_root)?;
     }
-    let minecraft_version = instance
-        .minecraft_version
-        .as_deref()
-        .unwrap_or(GAME_VERSION);
-    let loader = instance.loader.as_ref();
-    cancel.check()?;
-
-    match loader.map(|loader| loader.kind) {
-        None | Some(LoaderKind::Vanilla) => {
-            emit(
-                "downloading",
-                format!("正在校验 Minecraft {minecraft_version} 版本、资源与运行库"),
-            );
-            install_version_with_control(client, paths, minecraft_version, cancel)
-        }
-        Some(kind) => {
-            let loader = loader.expect("loader kind came from loader reference");
-            emit(
-                "checking",
-                format!(
-                    "正在准备 Minecraft {minecraft_version} + {} {}",
-                    loader_label(kind),
-                    loader.version
-                ),
-            );
-            let result = install_loader_with_control(
-                client,
-                paths,
-                minecraft_version,
-                loader,
-                java,
-                |progress| emit(progress.stage, progress.message),
-                cancel,
-            )?;
-            Ok(result.version)
-        }
-    }
+    let target = RuntimeTarget::Official {
+        game: instance
+            .minecraft_version
+            .as_deref()
+            .unwrap_or(GAME_VERSION)
+            .into(),
+        loader: instance
+            .loader
+            .clone()
+            .filter(|l| l.kind != LoaderKind::Vanilla),
+        java: java.map(std::path::Path::to_path_buf),
+    };
+    let app = app.clone();
+    let context = task.clone();
+    let result = install_runtime(client, paths, target, task, move |event| {
+        emit_task_stage(&app, &context, event.stage, event.message, "info");
+    })?;
+    Ok(result.version)
 }
 
 fn friend_join_args(args: &mut Vec<String>, address: &str) -> anyhow::Result<()> {
@@ -1894,16 +1867,6 @@ fn friend_join_args(args: &mut Vec<String>, address: &str) -> anyhow::Result<()>
 fn recover_instance_before_launch(root: &std::path::Path) -> anyhow::Result<()> {
     launcher_core::transaction::FileTransaction::recover(root).context("恢复实例中断事务失败")?;
     Ok(())
-}
-
-fn loader_label(kind: LoaderKind) -> &'static str {
-    match kind {
-        LoaderKind::Vanilla => "Vanilla",
-        LoaderKind::Fabric => "Fabric",
-        LoaderKind::Quilt => "Quilt",
-        LoaderKind::Forge => "Forge",
-        LoaderKind::NeoForge => "NeoForge",
-    }
 }
 
 fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest, String> {

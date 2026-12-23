@@ -5,9 +5,7 @@ use crate::paths::{self, GamePaths};
 use crate::process::hide_console_window;
 use crate::task::{CancelToken, TaskErrorCode, task_failure};
 use crate::transaction::FileTransaction;
-use crate::version::{
-    InstalledVersion, install_version_with_control, prepare_local_version_with_control,
-};
+use crate::version::{InstalledVersion, install_version_with_control, prepare_inherited_version};
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
@@ -79,13 +77,60 @@ where
     F: FnMut(LoaderInstallProgress),
 {
     cancel.check()?;
+    validate_loader(minecraft_version, loader, java)?;
+    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
+    let mut progress = progress;
+    progress(LoaderInstallProgress {
+        stage: "checking",
+        message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
+    });
+    let base = install_version_with_control(client, paths, minecraft_version, cancel)?;
+    install_on_base(client, paths, &base, loader, java, progress, cancel)
+}
+
+fn forge_version<'a>(game: &str, version: &'a str) -> &'a str {
+    version
+        .trim()
+        .strip_prefix(&format!("{game}-"))
+        .unwrap_or(version.trim())
+}
+
+pub(crate) fn validate_loader(game: &str, loader: &LoaderRef, java: Option<&Path>) -> Result<()> {
+    validate_version_component(game, "Minecraft 版本")?;
+    let version = match loader.kind {
+        LoaderKind::Vanilla => bail!("LoaderRef 不能是 Vanilla"),
+        LoaderKind::Forge => forge_version(game, &loader.version),
+        _ => &loader.version,
+    };
+    validate_version_component(version, "加载器版本")?;
+    if matches!(loader.kind, LoaderKind::Forge | LoaderKind::NeoForge) {
+        let java = java.with_context(|| {
+            format!("安装 {} 需要兼容的 Java 运行时", loader_label(loader.kind))
+        })?;
+        if !java.is_file() {
+            bail!("Java 可执行文件不存在：{}", java.display());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install_on_base(
+    client: &Client,
+    paths: &GamePaths,
+    base: &InstalledVersion,
+    loader: &LoaderRef,
+    java: Option<&Path>,
+    progress: impl FnMut(LoaderInstallProgress),
+    cancel: &CancelToken,
+) -> Result<LoaderInstallResult> {
+    cancel.check()?;
     match loader.kind {
         LoaderKind::NeoForge => {
             let java = java.context("安装 NeoForge 需要兼容的 Java 运行时")?;
             install_neoforge_controlled(
                 client,
                 paths,
-                minecraft_version,
+                base,
                 &loader.version,
                 java,
                 progress,
@@ -94,20 +139,12 @@ where
         }
         LoaderKind::Forge => {
             let java = java.context("安装 Forge 需要兼容的 Java 运行时")?;
-            install_forge_controlled(
-                client,
-                paths,
-                minecraft_version,
-                &loader.version,
-                java,
-                progress,
-                cancel,
-            )
+            install_forge_controlled(client, paths, base, &loader.version, java, progress, cancel)
         }
         LoaderKind::Fabric => install_profile_loader_controlled(
             client,
             paths,
-            minecraft_version,
+            base,
             &loader.version,
             ProfileLoader::Fabric,
             progress,
@@ -116,7 +153,7 @@ where
         LoaderKind::Quilt => install_profile_loader_controlled(
             client,
             paths,
-            minecraft_version,
+            base,
             &loader.version,
             ProfileLoader::Quilt,
             progress,
@@ -137,21 +174,23 @@ pub fn install_neoforge<F>(
 where
     F: FnMut(LoaderInstallProgress),
 {
-    install_neoforge_controlled(
+    install_loader(
         client,
         paths,
         minecraft_version,
-        loader_version,
-        java,
+        &LoaderRef {
+            kind: LoaderKind::NeoForge,
+            version: loader_version.into(),
+        },
+        Some(java),
         progress,
-        &CancelToken::new(),
     )
 }
 
 fn install_neoforge_controlled<F>(
     client: &Client,
     paths: &GamePaths,
-    minecraft_version: &str,
+    base: &InstalledVersion,
     loader_version: &str,
     java: &Path,
     mut progress: F,
@@ -160,24 +199,10 @@ fn install_neoforge_controlled<F>(
 where
     F: FnMut(LoaderInstallProgress),
 {
-    cancel.check()?;
-    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
-    validate_version_component(minecraft_version, "Minecraft 版本")?;
-    validate_version_component(loader_version, "NeoForge 版本")?;
-    if !java.is_file() {
-        bail!("Java 可执行文件不存在：{}", java.display());
-    }
-
+    let minecraft_version = base.id.as_str();
     let loader_id = format!("neoforge-{loader_version}");
     let version_dir = paths.version_dir(&loader_id);
     let version_json = paths.version_json(&loader_id);
-
-    progress(LoaderInstallProgress {
-        stage: "checking",
-        message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
-    });
-    let vanilla = install_version_with_control(client, paths, minecraft_version, cancel)?;
-    cancel.check()?;
 
     if usable_profile(&version_json, minecraft_version, &loader_id)
         && neoforge::reusable(paths, &version_dir, loader_version)
@@ -186,7 +211,7 @@ where
             stage: "preparing",
             message: format!("NeoForge {loader_version} 已安装，正在校验运行库"),
         });
-        let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
+        let version = prepare_inherited_version(client, paths, &loader_id, cancel, Some(base))?;
         return Ok(LoaderInstallResult {
             version,
             loader_id,
@@ -242,7 +267,7 @@ where
         .context("NeoForge 安装清单没有声明客户端补丁文件，请检查加载器版本")?;
     let patched_client = neoforge::client_path(paths, loader_version, coordinate)?;
     let mut mapping_cache = None;
-    if let Some(mapping) = vanilla.version_json.pointer("/downloads/client_mappings")
+    if let Some(mapping) = base.version_json.pointer("/downloads/client_mappings")
         && let Some(mapping_version) = neoforge::mapping_version(&profile, minecraft_version)
     {
         progress(LoaderInstallProgress {
@@ -253,7 +278,6 @@ where
             .context("校验或修复 Minecraft 客户端映射文件失败，请检查下载源后重试")?;
         mapping_cache = Some(neoforge::mapping_cache(minecraft_version, &verified)?);
     }
-    drop(vanilla);
     neoforge::prepare_libraries(client, paths, &profile, &mut progress, cancel)?;
 
     let mut transaction = FileTransaction::new(&paths.runtime_root, "neoforge-loader")?;
@@ -295,7 +319,7 @@ where
         stage: "preparing",
         message: "NeoForge 已安装，正在校验加载器运行库".to_string(),
     });
-    let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
+    let version = prepare_inherited_version(client, paths, &loader_id, cancel, Some(base))?;
     fs::write(
         version_dir.join(COMPLETE_MARKER),
         format!("NeoForge\n{loader_version}\n{coordinate}\n"),
@@ -357,21 +381,23 @@ pub fn install_forge<F>(
 where
     F: FnMut(LoaderInstallProgress),
 {
-    install_forge_controlled(
+    install_loader(
         client,
         paths,
         minecraft_version,
-        loader_version,
-        java,
+        &LoaderRef {
+            kind: LoaderKind::Forge,
+            version: loader_version.into(),
+        },
+        Some(java),
         progress,
-        &CancelToken::new(),
     )
 }
 
 fn install_forge_controlled<F>(
     client: &Client,
     paths: &GamePaths,
-    minecraft_version: &str,
+    base: &InstalledVersion,
     loader_version: &str,
     java: &Path,
     mut progress: F,
@@ -380,26 +406,8 @@ fn install_forge_controlled<F>(
 where
     F: FnMut(LoaderInstallProgress),
 {
-    cancel.check()?;
-    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
-    validate_version_component(minecraft_version, "Minecraft 版本")?;
-    let loader_version = loader_version
-        .trim()
-        .strip_prefix(&format!("{minecraft_version}-"))
-        .unwrap_or(loader_version.trim())
-        .to_string();
-    validate_version_component(&loader_version, "Forge 版本")?;
-    if !java.is_file() {
-        bail!("Java 可执行文件不存在：{}", java.display());
-    }
-
-    progress(LoaderInstallProgress {
-        stage: "checking",
-        message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
-    });
-    install_version_with_control(client, paths, minecraft_version, cancel)?;
-    cancel.check()?;
-
+    let minecraft_version = base.id.as_str();
+    let loader_version = forge_version(minecraft_version, loader_version).to_string();
     if let Some(existing) =
         installed_loader_version_id(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
         && usable_profile(&paths.version_json(&existing), minecraft_version, &existing)
@@ -413,7 +421,7 @@ where
             stage: "preparing",
             message: format!("Forge {loader_version} 已安装，正在校验运行库"),
         });
-        let version = prepare_local_version_with_control(client, paths, &existing, cancel)?;
+        let version = prepare_inherited_version(client, paths, &existing, cancel, Some(base))?;
         return Ok(LoaderInstallResult {
             version,
             loader_id: existing,
@@ -470,7 +478,7 @@ where
         stage: "preparing",
         message: "Forge 已安装，正在校验加载器运行库".to_string(),
     });
-    let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
+    let version = prepare_inherited_version(client, paths, &loader_id, cancel, Some(base))?;
     write_complete_marker(
         &paths.version_dir(&loader_id),
         LoaderKind::Forge,
@@ -495,7 +503,7 @@ enum ProfileLoader {
 fn install_profile_loader_controlled<F>(
     client: &Client,
     paths: &GamePaths,
-    minecraft_version: &str,
+    base: &InstalledVersion,
     loader_version: &str,
     loader: ProfileLoader,
     mut progress: F,
@@ -504,10 +512,7 @@ fn install_profile_loader_controlled<F>(
 where
     F: FnMut(LoaderInstallProgress),
 {
-    cancel.check()?;
-    FileTransaction::recover(&paths.runtime_root).context("恢复上次中断的加载器安装失败")?;
-    validate_version_component(minecraft_version, "Minecraft 版本")?;
-    validate_version_component(loader_version, "加载器版本")?;
+    let minecraft_version = base.id.as_str();
     let (kind, prefix, meta) = match loader {
         ProfileLoader::Fabric => (LoaderKind::Fabric, "fabric-loader", FABRIC_META),
         ProfileLoader::Quilt => (LoaderKind::Quilt, "quilt-loader", QUILT_META),
@@ -515,16 +520,6 @@ where
     let loader_id = format!("{prefix}-{loader_version}-{minecraft_version}");
     let version_dir = paths.version_dir(&loader_id);
     let version_json = paths.version_json(&loader_id);
-
-    progress(LoaderInstallProgress {
-        stage: "checking",
-        message: format!(
-            "正在准备 Minecraft {minecraft_version} + {}",
-            loader_label(kind)
-        ),
-    });
-    install_version_with_control(client, paths, minecraft_version, cancel)?;
-    cancel.check()?;
 
     if usable_profile(&version_json, minecraft_version, &loader_id)
         && complete_marker_matches(&version_dir, kind, loader_version)
@@ -536,7 +531,7 @@ where
                 loader_label(kind)
             ),
         });
-        let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
+        let version = prepare_inherited_version(client, paths, &loader_id, cancel, Some(base))?;
         return Ok(LoaderInstallResult {
             version,
             loader_id,
@@ -600,7 +595,7 @@ where
         stage: "preparing",
         message: format!("{} 已下载，正在准备运行库", loader_label(kind)),
     });
-    let version = prepare_local_version_with_control(client, paths, &loader_id, cancel)?;
+    let version = prepare_inherited_version(client, paths, &loader_id, cancel, Some(base))?;
     write_complete_marker(&version_dir, kind, loader_version)?;
     cancel.check()?;
     transaction.commit()?;

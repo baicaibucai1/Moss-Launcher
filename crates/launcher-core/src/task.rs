@@ -191,7 +191,19 @@ pub fn task_failure(code: TaskErrorCode, message: impl Into<String>) -> anyhow::
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RuntimeStep {
+    pub id: String,
+    pub status: crate::plan::StepStatus,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_steps: Vec<RuntimeStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_files: Vec<PendingPackFile>,
     pub id: TaskId,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,12 +231,25 @@ impl TaskSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryStats {
+    #[serde(default)]
+    pub cached_files: u64,
     pub switches: u32,
     pub resumed_bytes: u64,
     pub repaired_files: u32,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPackFile {
+    pub name: String,
+    pub page: String,
+    pub size: u64,
+    pub mismatch: bool,
+}
+
 struct TaskData {
+    runtime_steps: Vec<RuntimeStep>,
+    pending_files: Vec<PendingPackFile>,
     recovery: RecoveryStats,
     instance_id: Option<String>,
     // Fixed-size time buckets count actual network bytes, never cached files.
@@ -295,7 +320,9 @@ impl TaskInner {
             id: self.id.clone(),
             kind: self.kind.clone(),
             instance_id: data.instance_id.clone(),
+            runtime_steps: data.runtime_steps.clone(),
             recovery: data.recovery.clone(),
+            pending_files: data.pending_files.clone(),
             status: data.status,
             phase: data.phase.clone(),
             completed_steps: data.completed_steps,
@@ -436,6 +463,7 @@ impl TaskInner {
     }
 
     fn finish(&self, data: &mut TaskData) {
+        data.pending_files.clear();
         self.record_speed(data);
         if data.finished_at_ms.is_none() {
             data.finished_at_ms = Some(unix_millis());
@@ -533,6 +561,19 @@ pub struct TaskContext {
 }
 
 impl TaskContext {
+    pub(crate) fn set_pending_files(&self, files: Vec<PendingPackFile>) {
+        self.task.inner.update_active_data(|data| {
+            if data.status != TaskStatus::Cancelling {
+                data.phase = if files.is_empty() {
+                    "checking"
+                } else {
+                    "waiting-pack-files"
+                }
+                .into();
+                data.pending_files = files;
+            }
+        });
+    }
     pub fn id(&self) -> TaskId {
         self.task.id().clone()
     }
@@ -545,11 +586,28 @@ impl TaskContext {
         self.task.inner.cancel.is_cancelled()
     }
 
+    pub(crate) fn record_cache_hits(&self, count: u64) {
+        self.task.inner.update_active_data(|data| {
+            data.recovery.cached_files = data.recovery.cached_files.saturating_add(count)
+        });
+    }
+
+    pub(crate) fn update_runtime_steps(&self, update: impl FnOnce(&mut Vec<RuntimeStep>)) {
+        self.task
+            .inner
+            .update_active_data(|data| update(&mut data.runtime_steps));
+    }
+
     pub fn cancel_token(&self) -> CancelToken {
         let mut token = self.task.inner.cancel.clone();
         if matches!(
             self.task.inner.kind.as_str(),
-            "game-install" | "prepare-game" | "game-launch"
+            "game-install"
+                | "prepare-game"
+                | "game-launch"
+                | "version-install"
+                | "loader-install"
+                | "version-launch"
         ) {
             token.progress = Arc::downgrade(&self.task.inner);
         }
@@ -694,6 +752,26 @@ impl CancelToken {
         }
     }
 
+    pub(crate) fn record_cache_hits(&self, count: u64) {
+        if count > 0
+            && let Some(task) = self.progress.upgrade()
+        {
+            task.update_active_data(|data| {
+                data.recovery.cached_files = data.recovery.cached_files.saturating_add(count)
+            });
+        }
+    }
+
+    // An explicit install or repair always verifies the full asset set.
+    pub(crate) fn reuse_assets(&self) -> bool {
+        self.progress.upgrade().is_some_and(|t| {
+            matches!(
+                t.kind.as_str(),
+                "game-launch" | "prepare-game" | "version-launch"
+            )
+        })
+    }
+
     pub(crate) fn record_download(&self, switched: bool, repaired: bool, resumed: u64) {
         if (switched || repaired || resumed > 0)
             && let Some(task) = self.progress.upgrade()
@@ -785,7 +863,9 @@ impl TaskRegistry {
                 id: id.clone(),
                 kind,
                 data: Mutex::new(TaskData {
+                    runtime_steps: Vec::new(),
                     recovery: RecoveryStats::default(),
+                    pending_files: Vec::new(),
                     instance_id: None,
                     transfer: None,
                     status: TaskStatus::Pending,

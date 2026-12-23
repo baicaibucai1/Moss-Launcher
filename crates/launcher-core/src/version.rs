@@ -69,12 +69,21 @@ pub fn install_version_with_control(
     version_id: &str,
     cancel: &CancelToken,
 ) -> Result<InstalledVersion> {
-    paths.ensure()?;
-    validate_version_id(version_id)?;
-    cancel.check()?;
+    let json = official_metadata(client, paths, version_id, cancel)?;
+    prepare_version_json(client, paths, version_id, version_id, json, cancel, None)
+}
 
+pub(crate) fn official_metadata(
+    client: &Client,
+    paths: &GamePaths,
+    version_id: &str,
+    cancel: &CancelToken,
+) -> Result<Value> {
+    cancel.check()?;
+    validate_version_id(version_id)?;
+    paths.ensure()?;
     cancel.begin_stage("metadata", 0);
-    println!("Fetching Mojang version manifest...");
+    eprintln!("Fetching Mojang version manifest...");
     let manifest = crate::version_catalog::fetch_version_catalog(client)?;
     cancel.check()?;
     let summary = manifest
@@ -85,7 +94,7 @@ pub fn install_version_with_control(
 
     let version_relative = format!("versions/{version_id}/{version_id}.json");
     let version_json_path = paths::safe_destination(&paths.runtime_root, &version_relative)?;
-    println!("Downloading version metadata for {version_id}...");
+    eprintln!("Downloading version metadata for {version_id}...");
     download_verified(
         client,
         paths,
@@ -103,7 +112,7 @@ pub fn install_version_with_control(
     ))
     .context("parse version JSON")?;
 
-    prepare_version_json(client, paths, version_id, version_id, version_json, cancel)
+    Ok(version_json)
 }
 
 pub fn prepare_local_version(
@@ -120,9 +129,19 @@ pub fn prepare_local_version_with_control(
     version_id: &str,
     cancel: &CancelToken,
 ) -> Result<InstalledVersion> {
-    paths.ensure()?;
-    validate_version_id(version_id)?;
+    prepare_inherited_version(client, paths, version_id, cancel, None)
+}
+
+pub(crate) fn prepare_inherited_version(
+    client: &Client,
+    paths: &GamePaths,
+    version_id: &str,
+    cancel: &CancelToken,
+    verified: Option<&InstalledVersion>,
+) -> Result<InstalledVersion> {
     cancel.check()?;
+    validate_version_id(version_id)?;
+    paths.ensure()?;
     let (version_json, base_version) = load_merged_version(paths, version_id)?;
     prepare_version_json(
         client,
@@ -131,6 +150,7 @@ pub fn prepare_local_version_with_control(
         &base_version,
         version_json,
         cancel,
+        verified,
     )
 }
 
@@ -335,13 +355,36 @@ fn write_game_install_marker(state_root: &Path, instance_id: &str, state: &str) 
     .with_context(|| format!("write game installation state {}", marker.display()))
 }
 
-fn prepare_version_json(
+// Only a base prepared in the same operation may vouch for asset objects.
+// The index file itself is still verified against the child metadata.
+pub(super) fn same_asset_index(
+    base: &InstalledVersion,
+    parent: &str,
+    id: &str,
+    index: &Value,
+) -> bool {
+    let Some(hash) = index["sha1"].as_str() else {
+        return false;
+    };
+    base.id == parent
+        && base.asset_index_id == id
+        && hash.len() == 40
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && base
+            .version_json
+            .pointer("/assetIndex/sha1")
+            .and_then(Value::as_str)
+            == Some(hash)
+}
+
+pub(crate) fn prepare_version_json(
     client: &Client,
     paths: &GamePaths,
     version_id: &str,
     client_jar_version: &str,
     version_json: Value,
     cancel: &CancelToken,
+    verified: Option<&InstalledVersion>,
 ) -> Result<InstalledVersion> {
     cancel.check()?;
     validate_version_id(client_jar_version)?;
@@ -371,7 +414,7 @@ fn prepare_version_json(
     if base_client_jar != client_jar {
         if !base_client_jar.is_file() {
             cancel.check()?;
-            println!("Downloading base client jar...");
+            eprintln!("Downloading base client jar...");
             download_verified(
                 client,
                 paths,
@@ -394,7 +437,7 @@ fn prepare_version_json(
             })?;
         }
     }
-    println!("Downloading client jar...");
+    eprintln!("Downloading client jar...");
     download_verified(
         client,
         paths,
@@ -421,7 +464,7 @@ fn prepare_version_json(
         &format!("assets/indexes/{asset_index_id}.json"),
     )?;
     cancel.begin_stage("asset-index", 0);
-    println!("Downloading asset index {asset_index_id}...");
+    eprintln!("Downloading asset index {asset_index_id}...");
     download_verified(
         client,
         paths,
@@ -433,12 +476,17 @@ fn prepare_version_json(
         cancel,
     )?;
     cancel.check()?;
-    let asset_index_json: Value = serde_json::from_reader(io::BufReader::new(
-        File::open(&asset_index_path)
-            .with_context(|| format!("open {}", asset_index_path.display()))?,
-    ))
-    .context("parse asset index")?;
-    download_assets(client, paths, &asset_index_json, cancel)?;
+    if !verified.is_some_and(|base| {
+        same_asset_index(base, client_jar_version, &asset_index_id, asset_index)
+    }) {
+        let asset_index_json: Value = serde_json::from_reader(io::BufReader::new(
+            File::open(&asset_index_path)
+                .with_context(|| format!("open {}", asset_index_path.display()))?,
+        ))
+        .context("parse asset index")?;
+        download_assets(client, paths, &asset_index_json, cancel)?;
+    }
+    cancel.check()?;
 
     let libraries = version_json
         .get("libraries")
@@ -459,7 +507,7 @@ fn prepare_version_json(
         .filter(|library| rules_allow(library.get("rules"), &features, &os))
         .collect();
     cancel.begin_stage("libraries", libraries.len());
-    println!("Downloading {} libraries...", libraries.len());
+    eprintln!("Downloading {} libraries...", libraries.len());
     for (index, library) in libraries.iter().enumerate() {
         cancel.check()?;
 
@@ -485,7 +533,7 @@ fn prepare_version_json(
 
         cancel.finish_file();
         if index % 20 == 0 {
-            println!("libraries {}/{}", index, libraries.len());
+            eprintln!("libraries {}/{}", index, libraries.len());
         }
     }
     classpath.push(client_jar.clone());
@@ -494,7 +542,7 @@ fn prepare_version_json(
     let logging_config = download_logging(client, paths, &version_json, cancel)?;
     cancel.check()?;
 
-    println!(
+    eprintln!(
         "Ready: {version_id}, Java {required_java_major}+, {} classpath entries",
         classpath.len()
     );
@@ -513,7 +561,7 @@ fn prepare_version_json(
     })
 }
 
-fn load_merged_version(paths: &GamePaths, version_id: &str) -> Result<(Value, String)> {
+pub(crate) fn load_merged_version(paths: &GamePaths, version_id: &str) -> Result<(Value, String)> {
     let mut visiting = HashSet::new();
     load_merged_version_inner(paths, version_id, &mut visiting, 0)
 }
@@ -869,7 +917,15 @@ fn download_assets(
     let assets = Arc::new(unique.into_iter().collect::<Vec<_>>());
     let total = assets.len();
     cancel.begin_stage("assets", total);
-    println!("Downloading {total} unique asset objects with 4 workers...");
+    eprintln!("Downloading {total} unique asset objects with 4 workers...");
+    if total == 0 {
+        return Ok(());
+    }
+    let cache = Arc::new(std::sync::Mutex::new(
+        crate::integrity::IntegrityCache::assets(&paths.runtime_root),
+    ));
+    let allow_cache = cancel.reuse_assets();
+    let hits = Arc::new(AtomicUsize::new(0));
     let next = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicBool::new(false));
@@ -880,6 +936,8 @@ fn download_assets(
         let client = client.clone();
         let paths = paths.clone();
         let assets = assets.clone();
+        let cache = Arc::clone(&cache);
+        let hits = Arc::clone(&hits);
         let next = Arc::clone(&next);
         let completed = Arc::clone(&completed);
         let failed = Arc::clone(&failed);
@@ -899,25 +957,56 @@ fn download_assets(
                 let prefix = &hash[..2];
                 let relative = format!("assets/objects/{prefix}/{hash}");
                 let url = format!("{ASSET_BASE_URL}/{prefix}/{hash}");
-                if let Err(error) = download_verified(
-                    &client,
-                    &paths,
-                    &relative,
-                    &url,
-                    Some(hash),
-                    Some(*size),
-                    DownloadResourceKind::MinecraftMetadata,
-                    &cancel,
-                ) {
-                    failed.store(true, Ordering::Relaxed);
-                    return Err(error);
+                // Only content-addressed Minecraft assets are eligible. The SHA-1
+                // from the verified index is part of the exact relative path.
+                let destination =
+                    paths::safe_destination_for_inspection(&paths.runtime_root, &relative)?;
+                let previous = fs::symlink_metadata(&destination).ok();
+                let cached = allow_cache
+                    && previous.as_ref().is_some_and(|metadata| {
+                        metadata.len() == *size
+                            && cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .matching_record(&relative, metadata)
+                                .is_some()
+                    });
+                if cached {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let (path, digest) = download_verified_digest(
+                        &client,
+                        &paths,
+                        &relative,
+                        &url,
+                        Some(hash),
+                        Some(*size),
+                        DownloadResourceKind::MinecraftMetadata,
+                        &cancel,
+                    )
+                    .inspect_err(|_| {
+                        failed.store(true, Ordering::Relaxed);
+                    })?;
+                    if let Ok(metadata) = fs::symlink_metadata(path)
+                        && metadata.is_file()
+                        && !paths::is_link_or_reparse(&metadata)
+                        && metadata.len() == *size
+                        && previous
+                            .as_ref()
+                            .is_none_or(|before| before.modified().ok() == metadata.modified().ok())
+                    {
+                        cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remember(&relative, &metadata, &digest);
+                    }
                 }
                 cancel.check()?;
 
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                 cancel.finish_file();
                 if done.checked_rem(200) == Some(0) || done == total {
-                    println!("assets {done}/{total}");
+                    eprintln!("assets {done}/{total}");
                 }
             }
             Ok(())
@@ -946,6 +1035,15 @@ fn download_assets(
     }
     if panicked {
         bail!("asset download worker panicked");
+    }
+    cancel.check()?;
+    cancel.record_cache_hits(hits.load(Ordering::Relaxed) as u64);
+    if let Err(e) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .save()
+    {
+        eprintln!("无法保存资源校验缓存，下次将重新校验：{e}");
     }
     Ok(())
 }
@@ -1186,6 +1284,30 @@ pub(crate) fn download_verified(
     resource: DownloadResourceKind,
     cancel: &CancelToken,
 ) -> Result<PathBuf> {
+    download_verified_digest(
+        client,
+        paths,
+        relative,
+        url,
+        expected_sha1,
+        size,
+        resource,
+        cancel,
+    )
+    .map(|(path, _)| path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_verified_digest(
+    client: &Client,
+    paths: &GamePaths,
+    relative: &str,
+    url: &str,
+    expected_sha1: Option<&str>,
+    size: Option<u64>,
+    resource: DownloadResourceKind,
+    cancel: &CancelToken,
+) -> Result<(PathBuf, String)> {
     cancel.check()?;
     let destination = paths::safe_destination(&paths.runtime_root, relative)?;
     let expected_sha1 = expected_sha1.with_context(|| {
@@ -1213,8 +1335,8 @@ pub(crate) fn download_verified(
 
     let result = download::download(client, &item, cancel, |_| {});
     crate::game_sources::record_download(url, &result);
-    result.map_err(map_download_error)?;
-    Ok(destination)
+    let report = result.map_err(map_download_error)?;
+    Ok((destination, report.sha256))
 }
 
 fn map_download_error(error: download::DownloadError) -> anyhow::Error {
@@ -1291,6 +1413,53 @@ mod tests {
     }
 
     #[test]
+    fn asset_cache_survives_new_tasks_and_repairs_force_full_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = GamePaths::new(dir.path());
+        paths.ensure().unwrap();
+        let source = dir.path().join("fixture");
+        fs::write(&source, b"synthetic").unwrap();
+        let hash = crate::http::sha1_file(&source).unwrap();
+        let dest = paths
+            .assets_dir()
+            .join("objects")
+            .join(&hash[..2])
+            .join(&hash);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(&source, &dest).unwrap();
+        let index = serde_json::json!({"objects":{"first":{"hash":hash,"size":9},"duplicate":{"hash":hash,"size":9}}});
+        let registry = crate::TaskRegistry::new(8);
+        let client = crate::http::client().unwrap();
+        let run = |kind: &str| {
+            let job = registry.start(kind);
+            super::download_assets(&client, &paths, &index, &job.context().cancel_token()).unwrap();
+            let hits = job.task().snapshot().recovery.cached_files;
+            job.complete();
+            hits
+        };
+        assert_eq!(run("game-install"), 0);
+        assert_eq!(run("game-launch"), 1);
+        assert_eq!(run("prepare-game"), 1);
+        assert_eq!(run("game-install"), 0);
+        fs::write(
+            dir.path().join(".mossbridge/asset-integrity-v1.json"),
+            b"broken",
+        )
+        .unwrap();
+        assert_eq!(run("game-launch"), 0);
+        assert_eq!(run("game-launch"), 1);
+        let modified =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(run("game-launch"), 0);
+    }
+
+    #[test]
     fn pre_cancelled_version_install_stops_before_network_access() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1309,7 +1478,7 @@ mod tests {
             .expect_err("pre-cancelled install must stop");
 
         assert!(is_cancelled_error(&error));
-        fs::remove_dir_all(root).expect("remove temporary root");
+        assert!(!root.exists(), "pre-cancelled install created files");
     }
 
     #[test]

@@ -8,6 +8,59 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Process independent file checks in bounded chunks. Keep the original order
+/// for deterministic tree hashes and commit the results only on the caller.
+pub fn ordered_file_checks<T: Sync, R: Send, S>(
+    items: &[T],
+    init: impl Fn() -> S + Sync,
+    check: impl Fn(&mut S, &T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(items.len().div_ceil(64));
+    let stopped = AtomicBool::new(false);
+    let run = |chunk: &[T]| -> Result<Vec<R>> {
+        let mut state = init();
+        let mut results = Vec::with_capacity(chunk.len());
+        for entry in chunk {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            results.push(
+                check(&mut state, entry).inspect_err(|_| stopped.store(true, Ordering::Relaxed))?,
+            );
+        }
+        Ok(results)
+    };
+    if workers <= 1 {
+        return run(items);
+    }
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in items.chunks(items.len().div_ceil(workers)) {
+            let run = &run;
+            handles.push(
+                thread::Builder::new()
+                    .name("file-check".into())
+                    .spawn_scoped(scope, move || run(chunk))?,
+            );
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for handle in handles {
+            results.extend(
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("文件检查线程意外退出"))??,
+            );
+        }
+        anyhow::ensure!(results.len() == items.len(), "文件检查未完成");
+        Ok(results)
+    })
+}
+
 pub const INTEGRITY_CACHE_SCHEMA_VERSION: u32 = 1;
 pub const INTEGRITY_CACHE_DIR: &str = ".mossbridge";
 pub const INTEGRITY_CACHE_FILE: &str = "integrity-cache.json";
@@ -19,6 +72,8 @@ pub struct IntegrityRecord {
     pub relative_path: String,
     pub size: u64,
     pub modified_at_ms: u64,
+    #[serde(default)]
+    pub modified_ns: Option<u64>,
     #[serde(default)]
     pub file_id: Option<u64>,
     pub sha256: String,
@@ -84,6 +139,13 @@ struct CacheFile {
     records: BTreeMap<String, IntegrityRecord>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheView<'a> {
+    schema_version: u32,
+    records: &'a BTreeMap<String, IntegrityRecord>,
+}
+
 #[derive(Debug)]
 pub struct IntegrityCache {
     root: PathBuf,
@@ -94,7 +156,26 @@ pub struct IntegrityCache {
 
 impl IntegrityCache {
     pub fn load(root: &Path) -> Self {
-        let path = cache_path(root);
+        Self::load_file(root, cache_path(root))
+    }
+
+    pub(crate) fn assets(root: &Path) -> Self {
+        Self::load_file(
+            root,
+            root.join(INTEGRITY_CACHE_DIR)
+                .join("asset-integrity-v1.json"),
+        )
+    }
+
+    pub(crate) fn pack(root: &Path) -> Self {
+        Self::load_file(
+            root,
+            root.join(INTEGRITY_CACHE_DIR)
+                .join("pack-integrity-v1.json"),
+        )
+    }
+
+    fn load_file(root: &Path, path: PathBuf) -> Self {
         let mut cache = Self {
             root: root.to_path_buf(),
             path,
@@ -120,9 +201,13 @@ impl IntegrityCache {
             return cache;
         }
 
-        let parsed = File::open(&cache.path)
+        let parsed = File::open(&cache.path).ok().and_then(|file| {
+            serde_json::from_reader::<_, CacheFile>(std::io::BufReader::with_capacity(
+                64 * 1024,
+                file,
+            ))
             .ok()
-            .and_then(|file| serde_json::from_reader::<_, CacheFile>(file).ok());
+        });
         let Some(parsed) = parsed else {
             let _ = fs::remove_file(&cache.path);
             return cache;
@@ -214,22 +299,17 @@ impl IntegrityCache {
             });
         };
         let expected_sha256 = validate_sha256(expected_sha256)?;
-        let (modified_at_ms, file_id) = file_identity(&metadata);
-
         if mode == IntegrityMode::AllowCache
-            && let Some(record) = self.records.get(relative_path)
-            && record.size == size
-            && record.modified_at_ms == modified_at_ms
-            && record.file_id == file_id
-            && record.sha256.eq_ignore_ascii_case(&expected_sha256)
+            && self
+                .matching_record(relative_path, &metadata)
+                .is_some_and(|record| record.sha256.eq_ignore_ascii_case(&expected_sha256))
         {
             return Ok(IntegrityCheck::Match {
                 level: IntegrityLevel::CachedDigest,
             });
         }
-
         let actual = hash_file_sha256(&path)?;
-        self.record_known(relative_path, size, modified_at_ms, file_id, &actual);
+        self.remember(relative_path, &metadata, &actual);
         if actual.eq_ignore_ascii_case(&expected_sha256) {
             Ok(IntegrityCheck::Match {
                 level: IntegrityLevel::Recomputed,
@@ -251,14 +331,7 @@ impl IntegrityCache {
         if !metadata.file_type().is_file() || is_link_or_reparse(&metadata) {
             bail!("verified path is not a regular file: {relative_path}");
         }
-        let (modified_at_ms, file_id) = file_identity(&metadata);
-        self.record_known(
-            relative_path,
-            metadata.len(),
-            modified_at_ms,
-            file_id,
-            &sha256,
-        );
+        self.remember(relative_path, &metadata, &sha256);
         Ok(())
     }
 
@@ -300,20 +373,23 @@ impl IntegrityCache {
             std::process::id(),
             unix_nanos()
         ));
+        let file = File::create_new(&temporary)
+            .with_context(|| format!("create integrity cache {}", temporary.display()))?;
         let result = (|| -> Result<()> {
-            let file = File::create(&temporary)
-                .with_context(|| format!("create integrity cache {}", temporary.display()))?;
             let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(
+            serde_json::to_writer(
                 &mut writer,
-                &CacheFile {
+                &CacheView {
                     schema_version: INTEGRITY_CACHE_SCHEMA_VERSION,
-                    records: self.records.clone(),
+                    records: &self.records,
                 },
             )
             .context("serialize integrity cache")?;
             writer.write_all(b"\n")?;
             writer.flush()?;
+            if writer.get_ref().metadata()?.len() > MAX_INTEGRITY_CACHE_BYTES {
+                bail!("integrity cache size limit exceeded");
+            }
             writer.get_ref().sync_all()?;
             drop(writer);
             fs::rename(&temporary, &self.path).with_context(|| {
@@ -333,20 +409,42 @@ impl IntegrityCache {
         Ok(())
     }
 
-    fn record_known(
-        &mut self,
+    // Only called after inspecting all parents and rejecting links.
+    pub(crate) fn matching_record(
+        &self,
         relative_path: &str,
-        size: u64,
-        modified_at_ms: u64,
-        file_id: Option<u64>,
-        sha256: &str,
-    ) {
+        metadata: &fs::Metadata,
+    ) -> Option<&IntegrityRecord> {
+        let record = self.records.get(relative_path)?;
+        let (modified_at_ms, file_id) = file_identity(metadata);
+        if !metadata.is_file()
+            || is_link_or_reparse(metadata)
+            || metadata.len() != record.size
+            || modified_at_ms != record.modified_at_ms
+            || record.file_id != file_id
+            || record.modified_ns? != modified_ns(metadata)?
+        {
+            return None;
+        }
+        Some(record)
+    }
+
+    pub(crate) fn remember(&mut self, relative_path: &str, metadata: &fs::Metadata, sha256: &str) {
+        if self
+            .matching_record(relative_path, metadata)
+            .is_some_and(|r| r.sha256 == sha256)
+        {
+            return;
+        }
+        let (modified_at_ms, file_id) = file_identity(metadata);
+        let size = metadata.len();
         self.records.insert(
             relative_path.to_string(),
             IntegrityRecord {
                 relative_path: relative_path.to_string(),
                 size,
                 modified_at_ms,
+                modified_ns: modified_ns(metadata),
                 file_id,
                 sha256: sha256.to_string(),
                 updated_at_ms: unix_millis(),
@@ -416,6 +514,17 @@ fn validate_sha256(value: &str) -> Result<String> {
     Ok(value)
 }
 
+fn modified_ns(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
 fn file_identity(metadata: &fs::Metadata) -> (u64, Option<u64>) {
     let modified_at_ms = metadata
         .modified()
@@ -430,7 +539,12 @@ fn file_identity(metadata: &fs::Metadata) -> (u64, Option<u64>) {
         // which complements modification time for same-size edits.
         (modified_at_ms, Some(metadata.creation_time()))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (modified_at_ms, Some(metadata.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         (modified_at_ms, None)
     }

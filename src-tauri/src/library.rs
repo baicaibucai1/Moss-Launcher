@@ -321,14 +321,14 @@ fn install_task(
         context.set_phase(stage);
         emit_task_stage(app, &context, stage, message, "info");
     };
-    let installed: InstalledVersion = recovery::with_retry(
+    let installed: InstalledVersion = launcher_core::install_recovery::with_retry(
         &cancel,
         || {
             let java = recovery::installer_java(state, &instance, &cancel, emit, |done, total| {
                 context.set_bytes(done, total)
             })?;
             context.set_bytes(0, 0);
-            prepare_instance_runtime(&client, &paths, &instance, java.as_deref(), emit, &cancel)
+            prepare_instance_runtime(&client, &paths, &instance, java.as_deref(), app, &context)
         },
         |reason| {
             context.set_phase("retrying");

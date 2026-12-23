@@ -14,6 +14,8 @@ const MAX_PARALLEL_STEPS: usize = 8;
 #[serde(rename_all = "snake_case")]
 pub enum InstallStepKind {
     Detect,
+    Resolve,
+    Compare,
     EnsureBase,
     EnsureLoader,
     Download,
@@ -181,12 +183,20 @@ impl InstallPlan {
     }
 
     pub fn run(self, task: &TaskContext) -> Result<InstallPlanSnapshot, PlanError> {
+        self.run_with_progress(task, |done, total| task.set_steps(done, total))
+    }
+
+    pub(crate) fn run_with_progress(
+        self,
+        task: &TaskContext,
+        progress: impl Fn(u64, u64),
+    ) -> Result<InstallPlanSnapshot, PlanError> {
         validate_steps(&self.steps)?;
         let runtime = PlanRuntime::new(&self.id, &self.steps);
-        task.set_steps(0, self.steps.len() as u64);
+        progress(0, self.steps.len() as u64);
 
         if task.cancel_requested() {
-            runtime.cancel_all(task);
+            runtime.cancel_all(&progress);
             return Err(PlanError::Cancelled(runtime.snapshot()));
         }
 
@@ -215,12 +225,12 @@ impl InstallPlan {
             {
                 runtime.finish(TaskStatus::Completed);
                 let snapshot = runtime.snapshot();
-                task.set_steps(snapshot.completed_steps as u64, snapshot.total_steps as u64);
+                progress(snapshot.completed_steps as u64, snapshot.total_steps as u64);
                 return Ok(snapshot);
             }
 
             if task.cancel_requested() {
-                runtime.cancel_all(task);
+                runtime.cancel_all(&progress);
                 return Err(PlanError::Cancelled(runtime.snapshot()));
             }
 
@@ -330,9 +340,96 @@ impl InstallPlan {
                 .values()
                 .filter(|status| **status == StepStatus::Completed)
                 .count();
-            task.set_steps(completed as u64, steps.len() as u64);
+            progress(completed as u64, steps.len() as u64);
         }
     }
+}
+
+/// Execute a dependent chain while retaining the operation's file counters.
+/// The state owns any live transaction and drops it on failure or cancellation.
+pub(crate) fn run_tracked<T: Send + 'static>(
+    name: &str,
+    stages: Vec<(&'static str, InstallStepKind)>,
+    task: &TaskContext,
+    initial: T,
+    action: impl Fn(&mut T, InstallStepKind, &TaskContext) -> Result<()> + Send + Sync + 'static,
+) -> Result<T> {
+    use crate::task::{RuntimeStep, TaskCancelled, task_failure};
+    use std::time::Instant;
+    task.update_runtime_steps(|steps| {
+        *steps = stages
+            .iter()
+            .map(|(id, _)| RuntimeStep {
+                id: (*id).into(),
+                status: StepStatus::Pending,
+                elapsed_ms: 0,
+            })
+            .collect();
+    });
+    // Keep the original typed cause for the caller's retry and cancellation policy.
+    let state = Arc::new(Mutex::new((initial, None)));
+    let action = Arc::new(action);
+    let mut plan = InstallPlan::new(name);
+    let mut previous = None::<&str>;
+    for (index, (id, kind)) in stages.into_iter().enumerate() {
+        let shared = state.clone();
+        let action = action.clone();
+        plan = plan.add_step(InstallStep::new(id, kind, previous, move |step| {
+            let task = step.task();
+            let start = Instant::now();
+            task.update_runtime_steps(|steps| steps[index].status = StepStatus::Running);
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = action(&mut state.0, kind, task);
+            task.update_runtime_steps(|steps| {
+                let step = &mut steps[index];
+                step.elapsed_ms = start.elapsed().as_millis() as u64;
+                step.status = if result.as_ref().is_err_and(is_cancelled_error) {
+                    StepStatus::Cancelled
+                } else if result.is_ok() {
+                    StepStatus::Completed
+                } else {
+                    StepStatus::Failed
+                };
+            });
+            result.map_err(|err| {
+                let failure = task_failure(classify_task_error(&err), format!("{err:#}"));
+                state.1 = Some(err);
+                failure
+            })
+        }));
+        previous = Some(id);
+    }
+    // Asset/library counters are file counts. The plan has its own runtimeSteps
+    // display and must not overwrite file counts on failure or cancellation.
+    let result = plan.run_with_progress(task, |_, _| {});
+    let mut state = Arc::into_inner(state)
+        .expect("all step workers joined")
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = result {
+        let snapshot = match &error {
+            PlanError::Execution(f) => &f.snapshot,
+            PlanError::Cancelled(snapshot) => snapshot,
+            _ => return Err(error.into()),
+        };
+        task.update_runtime_steps(|steps| {
+            for step in steps {
+                if let Some(final_step) = snapshot.steps.iter().find(|s| s.id == step.id) {
+                    step.status = final_step.status;
+                }
+            }
+        });
+        if matches!(error, PlanError::Cancelled(_)) {
+            return Err(TaskCancelled.into());
+        }
+        if let Some(cause) = state.1.take() {
+            return Err(cause);
+        }
+        return Err(error.into());
+    }
+    Ok(state.0)
 }
 
 fn validate_steps(steps: &[InstallStep]) -> Result<(), PlanError> {
@@ -580,7 +677,7 @@ impl PlanRuntime {
         }
     }
 
-    fn cancel_all(&self, task: &TaskContext) {
+    fn cancel_all(&self, progress: &impl Fn(u64, u64)) {
         let mut state = self.lock();
         for step in state.steps.values_mut() {
             if !step.status.is_terminal() {
@@ -593,14 +690,14 @@ impl PlanRuntime {
         }
         state.status = TaskStatus::Cancelled;
         state.finished_at_ms = Some(unix_millis());
-        task.set_steps(
-            state
-                .steps
-                .values()
-                .filter(|step| step.status == StepStatus::Completed)
-                .count() as u64,
-            state.steps.len() as u64,
-        );
+        let completed = state
+            .steps
+            .values()
+            .filter(|step| step.status == StepStatus::Completed)
+            .count();
+        let total = state.steps.len();
+        drop(state);
+        progress(completed as u64, total as u64);
     }
 
     fn finish(&self, status: TaskStatus) {
