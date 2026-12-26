@@ -587,7 +587,11 @@ where
             plan.validate_write(&file.relative_path, game_root, cancel)?;
             let destination = safe_destination(target, &file.relative_path)?;
             if stage.is_none() {
-                transaction.prepare_path(&destination)?;
+                prepare_pack_path(
+                    &mut transaction,
+                    &destination,
+                    plan.entries_for(&file.relative_path),
+                )?;
             }
             cancel.check()?;
             if let Some(source) = &file.local_path {
@@ -664,16 +668,8 @@ where
                 plan.validate_write(relative, game_root, cancel)?;
             }
             if !fresh {
-                use crate::transaction::ExpectedPath;
                 let destination = safe_destination(game_root, relative)?;
-                let expected = match plan.entries_for(relative) {
-                    Some(entry) if entry.change == UpdateChange::Changed => {
-                        let record = entry.existing.as_ref().context("缺少整合包文件归属")?;
-                        ExpectedPath::FileSha256(record.applied_sha256.clone())
-                    }
-                    _ => ExpectedPath::Absent,
-                };
-                transaction.prepare_path_verified(&destination, expected)?;
+                prepare_pack_path(transaction, &destination, plan.entries_for(relative))?;
                 cancel.check()?;
                 fs::rename(&source, &destination)
                     .with_context(|| format!("写入整合包文件 {relative} 失败"))?;

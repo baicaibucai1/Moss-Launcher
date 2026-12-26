@@ -2754,6 +2754,26 @@ fn record_plan_skip(
     }
 }
 
+// Recheck the file actually moved into the transaction, not only the
+// pathname seen during planning. A competing save must survive rollback.
+fn prepare_pack_path(
+    transaction: &mut FileTransaction,
+    destination: &Path,
+    entry: Option<&crate::ownership::UpdatePlanEntry>,
+) -> Result<()> {
+    use crate::transaction::ExpectedPath;
+    let expected = match entry {
+        Some(e) if matches!(e.change, UpdateChange::Changed | UpdateChange::Deleted) => {
+            let old = e.existing.as_ref().context("缺少整合包文件归属")?;
+            ExpectedPath::FileSha256(old.applied_sha256.clone())
+        }
+        Some(e) if e.change == UpdateChange::Added => ExpectedPath::Absent,
+        None => ExpectedPath::Absent, // first-install world or options seed
+        _ => bail!("计划未允许改动该整合包文件"),
+    };
+    transaction.prepare_path_verified(destination, expected)
+}
+
 fn remove_deleted_files(
     game_root: &Path,
     plan: &UpdatePlan,
@@ -2766,7 +2786,7 @@ fn remove_deleted_files(
         let destination = safe_destination(game_root, &entry.relative_path)?;
         match fs::symlink_metadata(&destination) {
             Ok(metadata) if metadata.is_file() && !crate::paths::is_link_or_reparse(&metadata) => {
-                transaction.prepare_path(&destination)?;
+                prepare_pack_path(transaction, &destination, Some(entry))?;
                 deleted += 1;
             }
             Ok(_) => bail!("受管理文件不是普通文件：{}", destination.display()),
@@ -4602,6 +4622,64 @@ mod tests {
 
         fs::remove_file(pack).expect("remove test pack");
         fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn concurrent_saves_between_validation_and_backup_survive_pack_mutations() -> anyhow::Result<()>
+    {
+        use crate::ownership::{ManagedFileRecord, UpdateChange, UpdatePlan, UpdatePlanEntry};
+        use crate::transaction::FileTransaction;
+        for change in [
+            UpdateChange::Added,
+            UpdateChange::Changed,
+            UpdateChange::Deleted,
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let name = "pack.dat";
+            let file = root.join(name);
+            let old = if change == UpdateChange::Added {
+                None
+            } else {
+                fs::write(&file, b"original")?;
+                let digest = crate::download::hash_file_sha256(&file)?;
+                Some(ManagedFileRecord {
+                    relative_path: name.into(),
+                    owner: "pack:test".into(),
+                    source: "v1".into(),
+                    applied_sha256: digest.clone(),
+                    expected_sha256: digest,
+                    protection: Default::default(),
+                    updated_at: 1,
+                })
+            };
+            let plan = UpdatePlan {
+                entries: vec![UpdatePlanEntry {
+                    relative_path: name.into(),
+                    existing: old,
+                    change,
+                    desired: None,
+                    reason: String::new(),
+                }],
+            };
+            let cancel = CancelToken::new();
+            let mut tx = FileTransaction::new(root, "concurrent-save")?;
+            let prior = root.join("prior");
+            fs::write(&prior, b"before")?;
+            tx.prepare_path(&prior)?;
+            fs::write(&prior, b"tentative")?;
+            if change == UpdateChange::Deleted {
+                plan.validate_deletion(&plan.entries[0], root, &cancel)?;
+            } else {
+                plan.validate_write(name, root, &cancel)?;
+            }
+            fs::write(&file, b"new edit")?;
+            assert!(super::prepare_pack_path(&mut tx, &file, plan.entries_for(name)).is_err());
+            drop(tx);
+            assert_eq!(fs::read(&file)?, b"new edit");
+            assert_eq!(fs::read(&prior)?, b"before");
+        }
+        Ok(())
     }
 
     #[test]
