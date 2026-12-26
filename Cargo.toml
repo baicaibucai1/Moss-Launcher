@@ -4,6 +4,7 @@ members = [
     "crates/server-core",
     "crates/launcher-core",
     "src-tauri",
+    "apps/service/src-tauri",
     "tools/launcher-cli",
     "tools/server-cli",
 ]

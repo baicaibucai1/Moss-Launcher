@@ -13,7 +13,10 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "service:dev": "vite apps/service --config apps/service/vite.config.ts",
+    "service:build": "tsc -p apps/service --noEmit && vite build apps/service --config apps/service/vite.config.ts",
+    "service:tauri": "cd apps/service && tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

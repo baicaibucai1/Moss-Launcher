@@ -139,6 +139,9 @@ jobs:
       - name: Build frontend
         run: pnpm build
 
+      - name: Build independent Moss Service desktop
+        run: pnpm service:tauri build --no-bundle -- --locked
+
       - name: Tauri build smoke test
         run: pnpm tauri build --no-bundle
 

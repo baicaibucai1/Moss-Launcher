@@ -1,0 +1,29 @@
+{
+  "$schema": "../../../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Moss Service",
+  "version": "0.1.0",
+  "identifier": "com.mossbridge.service",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:1430",
+    "beforeDevCommand": "pnpm --dir ../.. service:dev",
+    "beforeBuildCommand": "pnpm --dir ../.. service:build"
+  },
+  "app": {
+    "windows": [{
+      "title": "Moss Service",
+      "width": 1120, "height": 740, "minWidth": 760, "minHeight": 520,
+      "center": true, "preventOverflow": true, "decorations": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1430"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "Moss",
+    "targets": ["nsis"],
+    "icon": ["../../../src-tauri/icons/32x32.png", "../../../src-tauri/icons/128x128.png", "../../../src-tauri/icons/icon.ico"],
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}

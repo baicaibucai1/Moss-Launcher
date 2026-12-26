@@ -2908,6 +2908,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "moss-service"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "serde",
+ "tauri",
+ "tauri-build",
+ "tokio",
+]
+
+[[package]]
 name = "mossbridge-app"
 version = "0.1.4"
 dependencies = [
