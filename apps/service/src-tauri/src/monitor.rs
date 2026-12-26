@@ -134,7 +134,7 @@ fn ssh_base_command(target: &Target) -> Result<Command, String> {
             .ok_or("无法读取用户主目录。".to_string())?
             .join(".ssh")
             .join(&target.identity);
-        command.arg("-i").arg(key);
+        command.args(["-oIdentitiesOnly=yes", "-i"]).arg(key);
     }
     Ok(command)
 }
@@ -325,6 +325,72 @@ pub async fn sample(target: &Target) -> Result<Sample, String> {
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+mod ssh_command_tests {
+    use super::*;
+
+    #[test]
+    fn configured_private_key_disables_agent_identity_fallback() {
+        let target = Target {
+            host: "mc.example.org".into(),
+            user: "monitor".into(),
+            port: 35382,
+            identity: "example_key".into(),
+            game: "game.service".into(),
+            update: "update.service".into(),
+            rcon_port: 25575,
+        };
+        let command = ssh_base_command(&target).unwrap();
+        let arguments: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            arguments
+                .iter()
+                .any(|value| value == "-oIdentitiesOnly=yes")
+        );
+        let key_option = arguments.iter().position(|value| value == "-i").unwrap();
+        let key = std::path::Path::new(&arguments[key_option + 1]);
+        assert_eq!(key.file_name().unwrap(), "example_key");
+        assert_eq!(key.parent().unwrap().file_name().unwrap(), ".ssh");
+    }
+
+    #[test]
+    fn rcon_forward_options_precede_the_ssh_destination() {
+        let target = Target {
+            host: "mc.example.org".into(),
+            user: "monitor".into(),
+            port: 35382,
+            identity: String::new(),
+            game: "game.service".into(),
+            update: "update.service".into(),
+            rcon_port: 25575,
+        };
+        let command = rcon_ssh_command(&target, 42000).unwrap();
+        let arguments: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        let destination = arguments
+            .iter()
+            .position(|value| value == "monitor@mc.example.org")
+            .unwrap();
+        let forward = arguments.iter().position(|value| value == "-L").unwrap();
+        assert!(forward < destination);
+        assert_eq!(arguments[forward + 1], "127.0.0.1:42000:127.0.0.1:25575");
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|value| *value == "monitor@mc.example.org")
+                .count(),
+            1
+        );
+    }
 }
 
 pub fn validate_operation(operation: &str) -> Result<(), String> {
