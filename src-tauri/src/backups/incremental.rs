@@ -33,7 +33,7 @@ struct Staged {
     sizes: HashSet<u64>,
 }
 
-struct Pool<'a> {
+pub(super) struct Pool<'a> {
     dir: &'a Path,
     dest: &'a Path,
     previous: HashMap<[u8; 32], String>,
@@ -61,7 +61,8 @@ impl<'a> Pool<'a> {
                 cancel.check()?;
                 let mut key = [0; 32];
                 if hex::decode_to_slice(digest, &mut key).is_ok()
-                    && scoped(&path, &roots)
+                    && (scoped(&path, &roots)
+                        || (b.pack_files && path.starts_with(pack_files::PREFIX)))
                     && path.split('/').all(|v| component(v).is_ok())
                 {
                     // Resolve and inspect only candidates actually requested.
@@ -79,7 +80,7 @@ impl<'a> Pool<'a> {
         })
     }
 
-    fn copy(
+    pub(super) fn copy(
         &self,
         source: &Path,
         meta: &fs::Metadata,
@@ -213,10 +214,13 @@ pub(super) fn capture_tree(
     i: &ActiveInstance,
     scope: &[String],
     backups: &[Backup],
+    store: &ManagedFileStore,
     cancel: &CancelToken,
 ) -> Result<Tree> {
     let pool = Pool::load(dir, dest, backups, cancel)?;
-    scan(&i.game_root, scope, Some(&pool), cancel)
+    let mut tree = scan(&i.game_root, scope, Some(&pool), cancel)?;
+    pack_files::scan(&mut tree, &i.game_root, store, false, Some(&pool), cancel)?;
+    Ok(tree)
 }
 
 pub(super) fn matches_last(
@@ -224,21 +228,23 @@ pub(super) fn matches_last(
     i: &ActiveInstance,
     scope: &[String],
     last: &Backup,
-    ownership: &[u8],
+    store: &ManagedFileStore,
     cancel: &CancelToken,
 ) -> Result<bool> {
     // A different ledger rules out a retry without reading the live tree twice.
     let Ok(index) = read_index(dir, last) else {
         return Ok(false);
     };
-    if index.get("ownership.json") != Some(&hash(ownership)) {
+    let ownership = serde_json::to_vec(store)?;
+    if index.get("ownership.json") != Some(&hash(&ownership)) {
         return Ok(false);
     }
     let mut tree = scan(&i.game_root, scope, None, cancel)?;
+    pack_files::scan(&mut tree, &i.game_root, store, false, None, cancel)?;
     tree.record(
         "ownership.json",
         Some((
-            Sha256::digest(ownership).into(),
+            Sha256::digest(&ownership).into(),
             ownership.len() as u64,
             false,
         )),
@@ -249,6 +255,7 @@ pub(super) fn matches_last(
 pub(super) fn verified(dir: &Path, b: &Backup, cancel: &CancelToken) -> Result<Index> {
     let src = dir.join(&b.id);
     let scope = roots(&b.kind, b.world.as_deref())?;
+    let stored_index = b.index.as_ref().map(|_| read_index(dir, b)).transpose()?;
     let mut tree = if b.kind == Kind::World {
         let mut tree = Tree::default();
         for root in scope {
@@ -256,15 +263,32 @@ pub(super) fn verified(dir: &Path, b: &Backup, cancel: &CancelToken) -> Result<I
         }
         tree
     } else {
-        scan(&src, &scope, None, cancel)?
+        let mut tree = scan(&src, &scope, None, cancel)?;
+        if b.pack_files {
+            let path = inspect(&src, "ownership.json")?;
+            ensure!(
+                metadata(&path)?.is_some_and(|m| m.is_file()),
+                "快照缺少归属文件"
+            );
+            let bytes = fs::read(path)?;
+            let index = stored_index.as_ref().context("扩展文件快照缺少索引")?;
+            ensure!(
+                index.get("ownership.json") == Some(&hash(&bytes)),
+                "快照归属记录已损坏"
+            );
+            let store: ManagedFileStore = serde_json::from_slice(&bytes)?;
+            store.validate()?;
+            pack_files::scan(&mut tree, &src, &store, true, None, cancel)?;
+        }
+        tree
     };
     if b.kind != Kind::World {
         tree.visit(&src, None, "ownership.json", cancel)?;
     }
     let index = tree.index.take().unwrap_or_default();
     ensure!(tree.digest() == b.digest, "备份已损坏，未改动当前实例");
-    if b.index.is_some() {
-        ensure!(read_index(dir, b)? == index, "快照目录与文件不符");
+    if let Some(stored) = stored_index {
+        ensure!(stored == index, "快照目录与文件不符");
     }
     Ok(index)
 }
@@ -296,6 +320,7 @@ pub enum Part {
     Config,
     Graphics,
     Resources,
+    Pack,
     Launch,
 }
 #[derive(Deserialize)]
@@ -319,6 +344,10 @@ pub(super) fn selected(b: &Backup, request: Option<&Selection>) -> Result<Vec<St
         Part::Config => CONFIG.iter().map(|x| x.to_string()).collect(),
         Part::Graphics => vec![OPTIONS.into()],
         Part::Resources => vec!["resourcepacks".into(), "shaderpacks".into()],
+        Part::Pack => {
+            ensure!(b.pack_files, "此快照不包含扩展整合包文件");
+            Vec::new()
+        }
         Part::Launch => {
             ensure!(
                 b.preferences.is_some() && r.preferences.is_some(),
@@ -328,11 +357,12 @@ pub(super) fn selected(b: &Backup, request: Option<&Selection>) -> Result<Vec<St
         }
     })
 }
-fn current(i: &ActiveInstance, scope: &[String], cancel: &CancelToken) -> Result<Index> {
+fn current(i: &ActiveInstance, b: &Backup, cancel: &CancelToken) -> Result<Index> {
+    let scope = &roots(&b.kind, None)?;
     let mut tree = scan(&i.game_root, scope, None, cancel)?;
+    let store = pack_files::ledger(i, scope, b.pack_files)?;
+    pack_files::scan(&mut tree, &i.game_root, &store, false, None, cancel)?;
     let mut files = tree.index.take().unwrap_or_default();
-    let mut store = ManagedFileStore::snapshot(&i.game_root)?;
-    store.files.retain(|r| scoped(&r.relative_path, scope));
     files.insert("ownership.json".into(), hash(&serde_json::to_vec(&store)?));
     Ok(files)
 }
@@ -345,7 +375,7 @@ pub(super) fn check_current(
     request: &Selection,
     cancel: &CancelToken,
 ) -> Result<()> {
-    let index = current(i, &roots(&b.kind, None)?, cancel)?;
+    let index = current(i, b, cancel)?;
     ensure!(
         request.token == token(b, &index, request.preferences.as_ref())?,
         "实例或启动偏好已变化，请重新预览差异"
@@ -355,6 +385,7 @@ pub(super) fn check_current(
 
 fn part(path: &str) -> Part {
     match path.split('/').next().unwrap_or_default() {
+        "pack-files" => Part::Pack,
         "mods" => Part::Mods,
         "resourcepacks" | "shaderpacks" => Part::Resources,
         OPTIONS => Part::Graphics,
@@ -389,11 +420,7 @@ pub(super) fn preview(
             other.preferences.as_ref(),
         )
     } else {
-        (
-            current(i, &roots(&b.kind, None)?, cancel)?,
-            i.game_root.clone(),
-            prefs,
-        )
+        (current(i, &b, cancel)?, i.game_root.clone(), prefs)
     };
     let stamp = if compare.is_none() {
         Some(token(&b, &existing, prefs)?)
@@ -401,7 +428,18 @@ pub(super) fn preview(
         None
     };
     let mut groups = Vec::new();
-    for group in [Part::Mods, Part::Config, Part::Resources, Part::Graphics] {
+    for group in [
+        Part::Mods,
+        Part::Config,
+        Part::Resources,
+        Part::Graphics,
+        Part::Pack,
+    ] {
+        if group == Part::Pack
+            && (!b.pack_files || comparison.as_ref().is_some_and(|v| !v.pack_files))
+        {
+            continue;
+        }
         if b.kind == Kind::Mods && group != Part::Mods {
             continue;
         }
@@ -431,7 +469,8 @@ pub(super) fn preview(
                 _ => continue,
             };
             if examples.len() < 60 {
-                examples.push(format!("{label} · {path}"));
+                let display = path.strip_prefix(pack_files::PREFIX).unwrap_or(path);
+                examples.push(format!("{label} · {display}"));
             }
         }
         let mut fields = vec![];
@@ -460,6 +499,9 @@ pub(super) fn preview(
                     }
                 }
             }
+        }
+        if group == Part::Pack && add + remove + change == 0 {
+            continue;
         }
         groups.push(json!({"part":group,"add":add,"remove":remove,"change":change,"examples":examples,"fields":fields}));
     }

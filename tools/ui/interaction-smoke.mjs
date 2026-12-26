@@ -226,12 +226,13 @@ async function checkDesktopEvents(benchmark = false) {
           case "get_instances": return { activeId: instance.id, installRoot: "test", instances: [instance, failedInstance] };
           case "instance_library":
             return { warnings: [], worlds: ["world"], invalid: 0, automatic: false, backups: ["first", "second"].map((id, index) => ({
-              id, kind: "snapshot", reason: "manual", created: 1700000000000 - index * 10000, bytes: 1024, reused: 512,
+              id, kind: "snapshot", packFiles: index === 0, reason: "manual", created: 1700000000000 - index * 10000, bytes: 1024, reused: 512,
               preferences: { memoryMode: "manual", memoryMb: 6144, windowSize: "1600×900" },
             })) };
           case "preview_snapshot":
             return { token: args.compare ? null : "current-stamp", launch: ["窗口大小 · 默认 → 1600×900"], groups: [
               { part: "mods", add: 1, change: 0, remove: 0, examples: ["补回 · mods/example.jar"], fields: [] },
+              ...args.compare ? [] : [{ part: "pack", add: 0, change: 1, remove: 1, examples: ["替换 · patchouli_books/demo/book.json"], fields: [] }],
               { part: "graphics", add: 0, change: 1, remove: 0, examples: ["替换 · options.txt"], fields: ["渲染距离 · 12 → 8"] },
             ] };
           case "manage_instance_files":
@@ -599,7 +600,12 @@ async function checkDesktopEvents(benchmark = false) {
   await preview();
   await page.getByText(/模组 · 补回 1/).click();
   await page.getByText("补回 · mods/example.jar").waitFor();
+  await page.getByText(/其他整合包文件 · 补回 0/).click();
+  await page.getByText("替换 · patchouli_books/demo/book.json").waitFor();
+  await page.getByLabel("恢复范围").selectOption("pack");
+  await page.getByRole("button", { name: "确认恢复其他整合包文件" }).waitFor();
   await page.getByLabel("对比基准").selectOption("second");
+  await page.getByText(/对比基准是旧版快照/).waitFor();
   await page.getByText(/正在比较两份快照/).waitFor();
   assert.equal(await page.getByLabel("恢复范围").count(), 0);
   await page.getByLabel("对比基准").selectOption("");

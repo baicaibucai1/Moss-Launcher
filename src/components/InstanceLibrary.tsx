@@ -16,11 +16,12 @@ interface Backup {
   reason: "manual" | "restore" | "auto" | "update";
   bytes: number;
   reused?: number;
+  packFiles?: boolean;
   preferences?: InstancePreferences;
   created: number;
 }
 
-const partNames = { all: "全部快照文件", mods: "模组", config: "配置与脚本", graphics: "画质六项", resources: "资源包与光影", launch: "启动偏好" };
+const partNames = { all: "全部快照文件", mods: "模组", config: "配置与脚本", graphics: "画质六项", resources: "资源包与光影", pack: "其他整合包文件", launch: "启动偏好" };
 type Part = keyof typeof partNames;
 interface Difference {
   token: string | null;
@@ -184,7 +185,7 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
           <div className="library-row"><strong>实例快照</strong>
             <button className="button button-primary button-compact"
               onClick={() => void run({ type: "snapshot" }, "正在创建实例快照")}>创建快照</button></div>
-          <p>相同文件可复用近期快照的内容。模组变更和整合包更新前各保留最近 5 份回退点。世界存档独立备份。</p>
+          <p>快照包含模组、配置、脚本、资源包、光影、游戏选项和其他由整合包管理的文件。相同内容可复用近期快照。模组变更和整合包更新前各保留最近 5 份回退点。世界存档独立备份。</p>
         </>}
         {tab < 2 && <>
           <strong>备份记录 · {backups.length} 份 · 逻辑大小 {formatBytes(backups.reduce((n,b) => n + b.bytes, 0))}</strong>
@@ -206,6 +207,9 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
                   <option key={other.id} value={other.id}>{new Date(other.created).toLocaleString("zh-CN")} · {labels[other.reason]} · {other.id.slice(0,6)}</option>)}
               </select></label>
               <p>以下变化从对比基准指向所选快照。展开分类可检查文件路径，每类最多显示 60 条。</p>
+              {b.kind === "snapshot" && !b.packFiles && <p>旧版快照只覆盖原有目录和游戏选项，无法回退其他目录中的整合包文件。</p>}
+              {b.packFiles && preview.compare && !backups.find(other => other.id === preview.compare)?.packFiles &&
+                <p>对比基准是旧版快照，已略过其他整合包文件。</p>}
               {preview.data.groups.map(g => <details key={g.part}>
                 <summary>{g.part === "graphics" ? "游戏选项" : partNames[g.part]} · 补回 {g.add} · 替换 {g.change} · 移除 {g.remove}</summary>
                 <div>{[...g.examples, ...g.fields].map(text => <p key={text}>{text}</p>)}
@@ -221,6 +225,7 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
                   {b.preferences && <option value="launch">启动偏好</option>}
                 </select></label>
                 <p>{part === "graphics" ? "只恢复视距、模拟距离、帧率、图像品质、粒子与阴影。保留键位和音量。" :
+                  part === "pack" ? "仅回退常规目录之外由整合包管理的文件。遇到本地修改或同名文件时停止恢复。" :
                   part === "launch" ? "只恢复实例的内存、窗口、语言、音量和鼠标偏好。未覆盖的设置随全局默认值。" :
                   "将替换所选范围并移除新增文件。" + (part === "all" ? "包括整个 options.txt。启动偏好需单独恢复。" : "")}
                   恢复前保留回退点，世界存档不受影响。</p>

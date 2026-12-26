@@ -207,6 +207,8 @@ Pending ──start──> Running ──complete──> Completed
 - `server_sync.rs` 使用 `detect → 每文件 download → verify → commit` 的 `InstallPlan`；文件写入仍由外部的 `FileTransaction` 包裹，失败或取消会回滚整个同步。同步开始时会先执行 `FileTransaction::recover`，即使本次清单没有更新也会恢复上次中断事务。
 - `packs/install.rs` 让桌面导入、增量更新、CLI 安装共用 `pack-inspect → pack-resolve → pack-compare → pack-download → pack-extract → pack-verify → pack-commit`。桌面端在解析阶段等待受限文件，期间不持有写入事务。下载、解压、校验、实例标记和归属记录共享一个事务，提交失败时随计划状态一起回滚。兼容旧回调的底层函数按同一顺序调用各步。
 - 桌面增量更新通过 `update_pack_planned` 在 `pack-compare` 后插入 `pack-backup`。快照回调在新事务开始前执行，失败或取消不会进入写入步骤。单独变更整合包来源版本也保留快照。没有可应用的变更时跳过快照写入和归属记录持久化，仍执行最终摘要校验。
+- 整合包的下载替换、本地补件、覆盖文件和删除复用 `prepare_pack_path`。新增路径必须仍为空，替换或删除已有文件时在事务移走原文件后再次检查其 SHA-256。摘要不符时撤销已执行的写入，保留并发保存的内容。
+- 新实例快照的 `packFiles` 标志开启常规目录之外的整合包文件回退。根据归属记录逐文件复制到快照内部的 `pack-files/`，避免与快照元数据重名。预览令牌、去重、内容摘要、恢复校验都覆盖这份文件清单。恢复取旧版与当前受管路径的并集，不递归替换这些路径的父目录。无标志的旧快照保持原范围。
 - `integrity::ordered_file_checks` 将独立检查分给最多四个线程，按输入顺序合并。比对阶段共享 ZIP 目录，每个线程独立解压并计算 SHA-256。快照写入只发生在私有临时目录，候选硬链接来自已有备份或已完成的快照内文件，链接后重新读取并验证。文件树按原有深度优先顺序计算摘要，兼容旧快照。重试先比对归属记录，再核对当前文件树和上次备份，无法验证时重新备份。提交阶段并行读取文件并重算摘要，协调线程串行更新缓存和归属记录。
 - `plan::run_tracked` 在依赖步骤间传递安装状态，保留错误类型和文件进度，并同步任务快照的 `runtimeSteps`。失败时后续依赖会跳过。
 - `runtime_install.rs` 在桌面新建、修复、启动准备和 CLI 中执行 `detect → metadata → base → loader`。无加载器时省去末步。CLI 启动已有版本会先从本地合并继承链，无需获取远程版本清单。实例目录恢复、Java 选择、安装标记和版本切换副本的回滚仍由外层管理。

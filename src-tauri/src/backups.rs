@@ -1,4 +1,5 @@
 pub(crate) mod incremental;
+mod pack_files;
 use crate::{
     AppState,
     commands::{emit_task_snapshot, pack_install_blocker},
@@ -65,6 +66,8 @@ struct Backup {
     index: Option<String>,
     #[serde(default)]
     reused: u64,
+    #[serde(default)]
+    pack_files: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferences: Option<Preferences>,
 }
@@ -379,6 +382,10 @@ fn read_backup(dir: &Path, id: &str, i: &ActiveInstance) -> Result<Backup> {
     let mut b: Backup = serde_json::from_slice(&data)?;
     ensure!(b.instance == i.id, "备份所属实例不匹配");
     roots(&b.kind, b.world.as_deref())?;
+    ensure!(
+        !b.pack_files || (b.kind == Kind::Snapshot && b.index.is_some()),
+        "扩展文件快照缺少有效索引"
+    );
     b.id = id.into();
     Ok(b)
 }
@@ -427,13 +434,13 @@ fn capture_with(
 ) -> Result<()> {
     let scope = roots(&kind, world)?;
     cancel.check()?;
-    let mut backups = Vec::new();
-    let mut ownership = Vec::new();
-    if kind != Kind::World {
-        backups = list(dir, i)?.0;
-        let mut store = ManagedFileStore::snapshot(&i.game_root)?;
-        store.files.retain(|r| scoped(&r.relative_path, &scope));
-        ownership = serde_json::to_vec(&store)?;
+
+    let tmp;
+    let pack_files = kind == Kind::Snapshot;
+    let mut tree = if kind != Kind::World {
+        let backups = list(dir, i)?.0;
+        let store = pack_files::ledger(i, &scope, pack_files)?;
+        let ownership = serde_json::to_vec(&store)?;
         // Detect verified retries before creating any temporary backup files.
         if reason == "update"
             && let Some(last) = backups
@@ -441,26 +448,28 @@ fn capture_with(
                 .find(|v| v.kind == kind && v.reason == reason)
             && last.environment == environment(i)
             && last.preferences == preferences
-            && incremental::matches_last(dir, i, &scope, last, &ownership, cancel)?
+            && last.pack_files == pack_files
+            && incremental::matches_last(dir, i, &scope, last, &store, cancel)?
         {
             return cancel.check();
         }
-    }
-    cancel.check()?;
-    let tmp = tempfile::tempdir_in(dir)?;
-    let dest = tmp.path();
-    let mut tree = if kind != Kind::World {
-        let mut tree = incremental::capture_tree(dir, dest, i, &scope, &backups, cancel)?;
+        cancel.check()?;
+        tmp = tempfile::tempdir_in(dir)?;
+        let dest = tmp.path();
+        let mut tree = incremental::capture_tree(dir, dest, i, &scope, &backups, &store, cancel)?;
         fs::write(dest.join("ownership.json"), &ownership)?;
         tree.visit(dest, None, "ownership.json", cancel)?;
         tree
     } else {
+        tmp = tempfile::tempdir_in(dir)?;
+        let dest = tmp.path();
         let mut tree = Tree::default();
         for root in &scope {
             tree.visit(&i.game_root, Some(dest), root, cancel)?;
         }
         tree
     };
+    let dest = tmp.path();
     if kind == Kind::World && reason != "restore" {
         ensure!(
             metadata(&dest.join(&scope[0]).join("level.dat"))?.is_some_and(|m| m.is_file()),
@@ -473,6 +482,7 @@ fn capture_with(
         .map(|entries| incremental::save_index(dest, &entries))
         .transpose()?;
     let backup = Backup {
+        pack_files,
         index,
         reused: tree.reused,
         preferences,
@@ -545,7 +555,9 @@ fn restore_selected(
         let old: ManagedFileStore = serde_json::from_slice(&bytes)?;
         old.validate()?;
         ensure!(
-            old.files.iter().all(|r| scoped(&r.relative_path, &all)),
+            old.files
+                .iter()
+                .all(|r| scoped(&r.relative_path, &all) || (b.pack_files && pack_files::extra(r))),
             "备份范围不一致"
         );
         store = Some(old);
@@ -573,6 +585,9 @@ fn restore_selected(
     if request.is_some_and(|r| r.part == incremental::Part::Launch) {
         return tx.commit();
     }
+    let include_pack = b.pack_files
+        && request
+            .is_none_or(|r| matches!(r.part, incremental::Part::All | incremental::Part::Pack));
     let mut copied = Tree {
         index: (b.kind != Kind::World).then(Index::new),
         ..Default::default()
@@ -591,17 +606,30 @@ fn restore_selected(
     if let Some(old) = store {
         copied.visit(&src, None, "ownership.json", cancel)?;
         let mut current = ManagedFileStore::snapshot(&i.game_root)?;
-        current.files.retain(|r| !scoped(&r.relative_path, &scope));
-        current.files.extend(
-            old.files
-                .into_iter()
-                .filter(|r| scoped(&r.relative_path, &scope)),
-        );
+        if include_pack {
+            pack_files::Restore {
+                root: &i.game_root,
+                archive: &src,
+                index: &source,
+                previous: &old,
+                current: &current,
+            }
+            .apply(&mut tx, &mut copied, cancel)?;
+        }
+        let selected = |r: &launcher_core::ownership::ManagedFileRecord| {
+            scoped(&r.relative_path, &scope) || (include_pack && pack_files::extra(r))
+        };
+        current.files.retain(|r| !selected(r));
+        current.files.extend(old.files.into_iter().filter(selected));
         current.validate()?;
         current.persist_in_transaction(&i.game_root, &mut tx)?;
     }
     let mut expected = source;
-    expected.retain(|p, _| p == "ownership.json" || scoped(p, &scope));
+    expected.retain(|p, _| {
+        p == "ownership.json"
+            || scoped(p, &scope)
+            || (include_pack && p.starts_with(pack_files::PREFIX))
+    });
     if b.kind == Kind::World {
         ensure!(copied.digest() == b.digest, "恢复期间存档发生变化，已撤销");
     } else {
@@ -999,6 +1027,7 @@ pub async fn manage_instance_files(
 mod tests {
     use super::*;
     mod bench;
+    mod pack_restore;
     fn fixture(root: &Path, id: &str) -> ActiveInstance {
         let game_root = root.join(id);
         fs::create_dir_all(&game_root).unwrap();
