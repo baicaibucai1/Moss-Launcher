@@ -1,6 +1,6 @@
 # Moss Service 与 ServiceLink 设计方案及操作流程
 
-**设计基线 · 依据本地源码 `de7a8c5`，附首批服务端验证进度**
+**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L1 与 MS-P2A**
 
 适用于 Moss Launcher、服务器端 Moss Service、管理端 Moss ServiceLink、管理员 CLI 与受限 Agent 会话。本文记录产品决策与目标流程。现阶段可执行的命令、运维步骤和限制见 [Moss Service 服务端管理入口](../tools/mossctl/README.md)，测试进度见 [分期记录](#delivery)。
 
@@ -45,6 +45,7 @@
 
 | 本地依据 | 已有能力 | 设计需要补齐的部分 |
 |---|---|---|
+| [Moss Service 管理 CLI](../tools/mossctl/README.md) | Linux 双实例只读接管、受限 SSH、事件审计、本机主体和设备配对 | 经身份核验的管理会话、ServiceLink 接入和审批执行 |
 | [服务端 CLI](../tools/server-cli/README.md) 与 [命令入口](../tools/server-cli/src/main.rs) | `mossbridge-server` 提供 `serve`、`publish`、`verify`、`mods`、`backup`、`panel` 等命令，部分支持 JSON | 常驻管理服务、远端控制、角色、审批和可恢复任务 |
 | [部署模板](../tools/server-cli/mossbridge-update.service) 与 [项目模式](../tools/server-cli/src/ops.rs) | 模板只启动 `serve --root`。`serve --dir` 读取项目配置和发布目录 | 统一项目注册与权限检查，显式区分已有部署方式 |
 | [管理动作](../tools/server-cli/src/admin.rs) 与 [备份](../tools/server-cli/src/backup.rs) | 文件写锁、模组标识与摘要检查、单 JAR 历史回退、配置备份、停服后手动备份世界 | `--stopped` 目前依赖操作者声明。远程变更需独立确认进程状态和恢复条件 |
@@ -527,7 +528,15 @@ Linux 首选评估 [nftables](https://netfilter.org/projects/nftables/manpage.ht
 | 受限 Agent | SSH 强制命令、单次和持续会话、内核 UID 鉴权、作用域和到期检查通过。撤权后旧会话失效，立即重授也不会继承新权限。临时授权、账户和密钥已清理 |
 | 审计与回退 | journal 记录操作结果及策略变更，拒绝指令的测试标记未进入审计。服务可独立停用。完整任务恢复、统一旧写入口和独立审计存储留待后续 |
 
-下一批优先实现 P2 的设备身份与会话撤销。以下各阶段描述目标范围。
+**ML-L1 与 MS-P2A 集成验收**
+
+| 交付 | 已核实 | 尚未覆盖 |
+|---|---|---|
+| Launcher `65b1362` | 创建实例和整合包页共用手动检测。Windows 单线程分包测试 648 项通过、15 项忽略。前端请求状态 4 项、类型检查与构建通过。测试机公开描述经内存回环重放给 CLI，预期 ID 匹配通过，错配拒绝 | 仅在当前页面记住已验证身份。未运行 GUI、真实登录、联网订阅或游戏 |
+| Service `0ba1c25` | 本机服主可创建主体、邀请、核验设备公钥持有证明、审批和撤销。明确拒绝缺少具体实例的更新、发布、审批、日志和诊断。Windows 25 项、Linux 29 项测试及 4 组 Linux 隔离验收通过 | 生产代码仅支持离线权限评估。尚无真实管理会话签发、在线设备登录、管理证书和远程操作执行 |
+| 测试机 | 已备份 P1 程序及配置，校验并替换管理 CLI。复测受限 SSH、撤权与到期，初始化管理身份。核验时主体、设备、待审和会话均为零，临时授权及账户已清理。两实例可读，原六个服务 PID 未变 | 没有新增管理监听、常驻 SSH Agent、游戏端拦截或端口规则。配对测试使用隔离状态 |
+
+**下一批**　[ML-L2 玩家来源确认](engineering/ML-L2.md) 与 [MS-P2B 本机只读会话](engineering/MS-P2B.md) 可并行。两条路径分别使用玩家服务 `serverId` 和管理服务 `serviceId`，不得互换。先验证独立授权和撤权，再评审私网管理传输与 ServiceLink 只读接入。以下各阶段描述目标范围。
 
 | 阶段 | 要交付的能力 | 进入下一阶段前的验证 |
 |---|---|---|

@@ -1,6 +1,6 @@
 # Moss 启动器与服务端协作协议
 
-2026-12-14 · V2 第一阶段 · [协议与准入](v2.md) · [发布、展示与诊断](content.md) · [历史任务与验收条件](tasks.md)
+V2 公开发现与离线预览 · [协议与准入](v2.md) · [发布、展示与诊断](content.md) · [历史任务与验收条件](tasks.md)
 
 ## 先确定谁能决定什么
 
@@ -17,7 +17,8 @@
 | [发布计划](../../tools/launcher-cli/src/release_plan.rs) | `launcher-cli server release-plan` 读取本地清单，校验来源与摘要，计算文件差异 | 只读，不联网、应用或回滚 |
 | [邀请](../../crates/server-core/src/invitations.rs) | 在内存中处理邀请兑换、撤销与成员关系 | 没有持久化、身份验证或网络入口 |
 | [展示数据](../../crates/mossbridge-protocol/src/v2/presentation.rs) 和 [诊断预览](../../crates/launcher-core/src/diagnostic_preview.rs) | 校验展示数据，过滤本地诊断内容并生成预览 | 未接入桌面展示、授权上传或远程存储 |
-| Tauri、React、[NeoForge 桥接](../../server-bridge/README.md) | 沿用当前工作区功能 | 尚无 V2 登录、入服校验、私有分发或诊断上传入口 |
+| [Tauri](../../src-tauri/src/server_discovery.rs) 与 [React](../../src/components/ServerPackConnection.tsx) | 创建实例和整合包页主动检测，展示公开描述，当前页面按来源记住已验证 ID，忽略失效请求 | 不持久绑定，不触发 V1 同步、注册或实例变更 |
+| [NeoForge 桥接](../../server-bridge/README.md) | 保留已有登录集成 | 尚无 V2 游戏票据校验 |
 
 ### 两端最小验证
 
@@ -44,8 +45,10 @@ cargo test --locked -p mossbridge-protocol -p mossbridge-server-core -p mossbrid
 
 2026-12-13 在独立 Linux x86_64 临时目录运行 musl 服务端，通过 SSH 回环转发用 Windows CLI 联调。校验了二进制 SHA-256 一致。开启发现后 GET、HEAD、POST 分别得到 200、200、405。关闭后均为 404。ID 匹配时 CLI 成功，错配或未启用时失败。两轮的 `/manifest.json`、`/v1/home`、`/v1/accounts/config` 均为 200。已停止临时进程并移除临时目录。未验证公网 TLS、真实玩家登录或游戏内拦截。
 
-1. **已完成的边界**是公开发现、纯策略与离线发布校验和计划。部署可直接去掉 `--server-id` 回退，原有 V1 数据无需转换。
-2. **下一步**先完成邀请与身份的事务性存储、会话验证和撤销，再接入受保护的内容目录。
+ML-L1 通过 Windows 单线程分包测试、前端类型检查、构建及请求状态测试。把测试机的公开描述放入本机内存回环服务后，Launcher CLI 对正确 ID 返回成功，对错误 ID 拒绝。未通过 GUI 或公网 TLS 验证。服务端管理设备配对与玩家身份分开，管理邀请不能用于玩家登录。
+
+1. **已完成的边界**是桌面与 CLI 公开发现、纯策略与离线发布校验和计划。部署可直接去掉 `--server-id` 回退，原有 V1 数据无需转换。
+2. **下一步**在 [ML-L2](../engineering/ML-L2.md) 实现玩家显式确认和撤销来源。受保护内容目录仍需玩家邀请与身份的事务性存储、会话验证和撤销。
 3. **强制入服前**要独立验证真实游戏登录、桥接或代理和直连限制。官方验证未完成时禁止宣告对应模式可用。
 4. **开放写入前**要跑通过期计划、删除、保护、跨来源冲突、断电恢复和回滚测试。上传另需通过预览与逐次授权验收。
 
