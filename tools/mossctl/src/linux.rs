@@ -20,6 +20,7 @@ const CONFIG: &str = "/etc/moss-control/config.json";
 const MAX_REQUEST: usize = 2048;
 
 mod admin;
+mod identity;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +258,11 @@ pub fn run(args: &[String]) -> Result<bool> {
             Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("invalid command encoding"),
             _ => console(false),
         };
+    }
+    if let [name, rest @ ..] = args
+        && name == "auth"
+    {
+        return identity::run(rest);
     }
     if let [mode] = args
         && matches!(mode.as_str(), "init" | "configure" | "check")

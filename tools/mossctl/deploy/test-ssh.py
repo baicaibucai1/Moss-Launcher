@@ -161,6 +161,8 @@ with socket.socket(socket.AF_UNIX) as s:
         exchange(c, "status " + forbidden, "access_denied")
         exchange(c, "logs --last 1", "access_denied")
         exchange(c, "agents list", "command_not_allowed")
+        exchange(c, "auth status", "command_not_allowed")
+        exchange(c, "auth requests approve test", "command_not_allowed")
         exchange(c, "restart " + allowed, "command_not_allowed")
         exchange(c, "help | echo moss-audit-canary", "command_not_allowed")
         admin("revoke", user)

@@ -1,3 +1,4 @@
+use crate::auth::access::{Permission, agent_allows};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +17,9 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Instance {
     pub id: String,
+    // Optional player distribution reference. It never identifies a management principal.
+    #[serde(rename = "serverId", default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
     pub game_unit: String,
     pub update_unit: String,
     pub game_port: u16,
@@ -67,6 +71,9 @@ impl Config {
         let mut units = HashSet::new();
         let mut roots = HashSet::new();
         for i in &data.instances {
+            if let Some(player_server) = &i.server_id {
+                mossbridge_protocol::v2::validate_server_id(player_server)?;
+            }
             ensure!(
                 id_ok(&i.id) && ids.insert(&i.id),
                 "invalid or duplicate instance id"
@@ -224,7 +231,8 @@ impl<'a> Session<'a> {
     }
 
     fn allowed(&self, i: &Instance) -> bool {
-        self.agent.is_none_or(|a| a.instances.contains(&i.id))
+        self.agent
+            .is_none_or(|a| agent_allows(a, Permission::Monitor, &i.id))
     }
     fn scope(&self) -> Vec<&str> {
         self.config
@@ -252,7 +260,16 @@ impl<'a> Session<'a> {
         let data = match c {
             Command::Select(id) => return Ok(Action::Select(resolve(Some(id))?)),
             Command::Status(id) => return Ok(Action::Status(resolve(id)?)),
-            Command::Logs(id, n) if logs => return Ok(Action::Logs(resolve(id)?, n)),
+            Command::Logs(id, n) if logs => {
+                let item = resolve(id)?;
+                if self
+                    .agent
+                    .is_some_and(|a| !agent_allows(a, Permission::Logs, &item.id))
+                {
+                    return Err("access_denied");
+                }
+                return Ok(Action::Logs(item, n));
+            }
             Command::Logs(..) => return Err("access_denied"),
             Command::List => json!({"instances":self.scope()}),
             Command::Permissions => {

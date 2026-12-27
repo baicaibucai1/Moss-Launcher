@@ -1,0 +1,22 @@
+Moss Service | Linux local root only | offline management (append --json)
+mossctl auth init | status
+mossctl auth principals list | principals disable ID
+mossctl auth principals create ID SCOPE ALLOW UNTIL [DENY]
+mossctl auth principals reauthorize ID SCOPE ALLOW UNTIL [DENY]
+mossctl auth invite create PRINCIPAL TTL SCOPE ALLOW UNTIL [DENY]  (requires fd 3)
+mossctl auth invite list | invite revoke INVITE
+mossctl auth redeem < signed-request.json
+mossctl auth requests list | requests show INVITE | requests reject INVITE
+mossctl auth requests approve INVITE FINGERPRINT SCOPE ALLOW UNTIL [DENY]
+mossctl auth devices list | devices show DEVICE | devices revoke DEVICE
+mossctl auth sessions list | sessions revoke SESSION
+mossctl auth sessions check SESSION PERMISSION TARGET
+SCOPE = @service or comma-separated instance IDs. TARGET = @service or one instance.
+Only monitor.read accepts both targets. Logs, diagnosis, updates, release and approval
+require one registered instance. Device, identity, audit and network require @service.
+ALLOW and DENY are comma-separated permissions. Explicit denials are inherited.
+monitor.read logs.read diagnose.run update.submit update.request update.deploy
+release.publish approval.decide device.manage identity.manage audit.read network.manage
+UNTIL = exclusive Unix seconds. TTL = 1..3600 seconds for redemption and approval.
+Only an inherited root-owned anonymous pipe on fd 3 receives the one-time secret.
+No remote login, session issuance or operation execution. See tools/mossctl/README.md.

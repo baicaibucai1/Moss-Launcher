@@ -3001,10 +3001,17 @@ name = "mossctl"
 version = "0.1.4"
 dependencies = [
  "anyhow",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hex",
  "mossbridge-protocol",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]

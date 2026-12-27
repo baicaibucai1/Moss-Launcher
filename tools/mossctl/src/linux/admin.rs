@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const DIR: &str = "/etc/moss-control";
 
@@ -18,7 +18,7 @@ fn revision() -> Result<u64> {
     Ok((u64::from_le_bytes(bytes) & ((1 << 53) - 1)).max(1))
 }
 
-fn lock_dir() -> Result<File> {
+pub(super) fn lock_dir() -> Result<File> {
     ensure!(geteuid().is_root(), "root required");
     let dir = OpenOptions::new()
         .read(true)
@@ -68,14 +68,19 @@ fn save(lock: &File, mode: &str, input: &[u8]) -> Result<()> {
     saved
 }
 
-fn record(event: Value) {
-    let entry = json!({"event":"moss.policy","uid":0,"change":event});
-    if !Command::new("/usr/bin/logger")
+pub(super) fn journal(entry: &Value) -> bool {
+    Command::new("/usr/bin/logger")
         .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .args(["-t", "moss-control", "--", &entry.to_string()])
         .status()
         .is_ok_and(|s| s.success())
-    {
+}
+
+fn record(event: Value) {
+    let entry = json!({"event":"moss.policy","uid":0,"change":event});
+    if !journal(&entry) {
         eprintln!("warning: policy saved, audit delivery failed");
     }
     println!("{event}");
