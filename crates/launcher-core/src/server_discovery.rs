@@ -196,6 +196,17 @@ fn discovery_endpoint(origin: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Validate a service origin using the discovery rules and return its stable
+/// origin serialization. Host casing and an explicit default port collapse,
+/// while protocol and non-default ports remain part of the trust scope.
+pub fn normalize_discovery_origin(origin: &str) -> Result<String> {
+    let mut endpoint = discovery_endpoint(origin)?;
+    endpoint.set_path("/");
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    Ok(endpoint.origin().ascii_serialization())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +250,27 @@ mod tests {
         ] {
             assert!(discovery_endpoint(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn normalizes_only_equivalent_service_origins() {
+        assert_eq!(
+            normalize_discovery_origin("HTTPS://Example.COM:443/").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_discovery_origin("https://example.com").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_discovery_origin("https://example.com:444").unwrap(),
+            "https://example.com:444"
+        );
+        assert_eq!(
+            normalize_discovery_origin("http://127.0.0.1:80").unwrap(),
+            "http://127.0.0.1"
+        );
+        assert!(normalize_discovery_origin("https://example.com/path").is_err());
     }
 
     const VALID_DESCRIPTOR: &str = r#"{"protocolVersion":2,"serverId":"7ce348fb-b8b9-4253-9e37-7a54f52f9130","name":"Loopback Server","gameAddress":"play.example.test:25565","capabilities":[]}"#;

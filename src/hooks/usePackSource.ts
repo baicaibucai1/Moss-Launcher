@@ -6,6 +6,7 @@ import {
   enrollServerAccount,
   downloadServerPack,
   discoverMossServer,
+  listTrustedServerSources, rememberTrustedServerSource, revokeTrustedServerSource,
   inspectPack,
   listServerPacks,
   type PackCatalog,
@@ -13,9 +14,10 @@ import {
   type PackInspection,
   type MossServerDescriptor,
   type ServerDiscoveryResult,
+  type TrustedServerSource,
 } from "../api";
 import { errorMessage, isPackFilePath, serverPackErrorMessage } from "../lib/format";
-import { createDiscoverySession } from "../lib/serverDiscoveryRequest";
+import { createDiscoverySession, normalizeDiscoveryOrigin } from "../lib/serverDiscoveryRequest";
 import type { SelectedPack } from "../types";
 
 type DiscoveryError = Extract<ServerDiscoveryResult, { status: "failed" }>["error"];
@@ -38,7 +40,15 @@ export interface PackSourceController {
   inspectBusy: boolean;
   discoveryBusy: boolean;
   discovery: MossServerDescriptor | null;
+  discoveryOrigin: string | null;
+  discoveryConfirmable: boolean;
   discoveryError: DiscoveryError | null;
+  trustedSources: TrustedServerSource[];
+  trustBusy: boolean;
+  trustError: string | null;
+  refreshTrustedSources: () => Promise<void>;
+  rememberSource: () => Promise<void>;
+  revokeSource: (origin: string) => Promise<void>;
   detectServer: () => Promise<void>;
   dragActive: boolean;
   error: string | null;
@@ -87,7 +97,12 @@ export function usePackSource({
   const [inspectBusy, setInspectBusy] = useState(false);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
   const [discovery, setDiscovery] = useState<MossServerDescriptor | null>(null);
+  const [discoveryOrigin, setDiscoveryOrigin] = useState<string | null>(null);
+  const [discoveryConfirmationToken, setDiscoveryConfirmationToken] = useState<string | null>(null);
   const [discoveryError, setDiscoveryError] = useState<DiscoveryError | null>(null);
+  const [trustedSources, setTrustedSources] = useState<TrustedServerSource[]>([]);
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [trustError, setTrustError] = useState<string | null>(null);
   const [discoverySession] = useState(createDiscoverySession);
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -108,14 +123,24 @@ export function usePackSource({
   useLayoutEffect(() => {
     setDiscoveryBusy(false);
     setDiscovery(null);
+    setDiscoveryOrigin(null);
+    setDiscoveryConfirmationToken(null);
     setDiscoveryError(null);
     return () => discoverySession.reset();
   }, [discoveryScope, discoverySession]);
+
+  const refreshTrustedSources = useCallback(async () => {
+    try { setTrustedSources(await listTrustedServerSources()); setTrustError(null); }
+    catch (reason) { setTrustError(errorMessage(reason)); }
+  }, []);
+  useEffect(() => { void refreshTrustedSources(); }, [refreshTrustedSources]);
 
   const setCliUrl = useCallback((value: string) => {
     discoverySession.addressChanged();
     setDiscoveryBusy(false);
     setDiscovery(null);
+    setDiscoveryOrigin(null);
+    setDiscoveryConfirmationToken(null);
     setDiscoveryError(null);
     setCliUrlState(value);
     setAccessKeyState("");
@@ -127,17 +152,32 @@ export function usePackSource({
   }, [discoverySession]);
 
   const detectServer = useCallback(async () => {
+    let normalized = "";
+    try { normalized = new URL(normalizeDiscoveryOrigin(cliUrl)).origin; } catch { /* Rust reports the authoritative validation error. */ }
+    const prior = trustedSources.find((source) => source.origin === normalized);
     const request = discoverySession.begin(cliUrl);
     if (!request) return;
     setDiscoveryBusy(true);
     setDiscovery(null);
+    setDiscoveryOrigin(null);
+    setDiscoveryConfirmationToken(null);
     setDiscoveryError(null);
     try {
-      const result = await discoverMossServer(request.origin, request.expectedServerId);
+      const result = await discoverMossServer(request.origin, prior?.serverId ?? request.expectedServerId);
       if (!discoverySession.isCurrent(request)) return;
       if (result.status === "found") {
+        let requestedOrigin = "";
+        try { requestedOrigin = new URL(normalizeDiscoveryOrigin(request.origin)).origin; } catch { /* The Rust validator supplies the user-facing address error. */ }
+        if (!requestedOrigin || result.origin !== requestedOrigin) {
+          discoverySession.finish(request);
+          setDiscoveryBusy(false);
+          setDiscoveryError({ code: "security", message: "检测来源与当前输入不一致，请重新检测。" });
+          return;
+        }
         discoverySession.finish(request, result.descriptor.serverId);
         setDiscovery(result.descriptor);
+        setDiscoveryOrigin(result.origin);
+        setDiscoveryConfirmationToken(result.confirmationToken);
       } else {
         discoverySession.finish(request);
         setDiscoveryError(result.error);
@@ -147,7 +187,42 @@ export function usePackSource({
       setDiscoveryError({ code: "network", message: "服务器检测暂时不可用，请检查网络后重试。" });
     }
     setDiscoveryBusy(false);
-  }, [cliUrl, discoverySession]);
+  }, [cliUrl, discoverySession, trustedSources]);
+
+  const rememberSource = useCallback(async () => {
+    if (!discovery || !discoveryConfirmationToken || trustBusy) return;
+    let expectedOrigin = "";
+    try { expectedOrigin = new URL(normalizeDiscoveryOrigin(cliUrl)).origin; } catch { return; }
+    if (!discoveryOrigin || discoveryOrigin !== expectedOrigin) {
+      setTrustError("请先对当前来源完成新的服务器检测。");
+      return;
+    }
+    setTrustBusy(true); setTrustError(null);
+    setDiscoveryConfirmationToken(null);
+    try {
+      await rememberTrustedServerSource(discoveryOrigin, discovery.serverId, discoveryConfirmationToken);
+      await refreshTrustedSources();
+    } catch (reason) { setTrustError(errorMessage(reason)); }
+    finally { setTrustBusy(false); }
+  }, [cliUrl, discovery, discoveryConfirmationToken, discoveryOrigin, refreshTrustedSources, trustBusy]);
+  const revokeSource = useCallback(async (origin: string) => {
+    setTrustBusy(true); setTrustError(null);
+    try {
+      await revokeTrustedServerSource(origin);
+      const currentOrigin = (() => { try { return new URL(normalizeDiscoveryOrigin(cliUrl)).origin; } catch { return ""; } })();
+      discoverySession.forget(origin);
+      if (currentOrigin === origin) {
+        setDiscoveryBusy(false);
+        setDiscovery(null);
+        setDiscoveryOrigin(null);
+        setDiscoveryConfirmationToken(null);
+        setDiscoveryError(null);
+      }
+      await refreshTrustedSources();
+    }
+    catch (reason) { setTrustError(errorMessage(reason)); }
+    finally { setTrustBusy(false); }
+  }, [cliUrl, discoverySession, refreshTrustedSources]);
 
   const setAccessKey = useCallback((value: string) => {
     setAccessKeyState(value);
@@ -359,6 +434,9 @@ export function usePackSource({
     discoveryBusy,
     discovery,
     discoveryError,
+    discoveryOrigin,
+    discoveryConfirmable: Boolean(discoveryConfirmationToken),
+    trustedSources, trustBusy, trustError, refreshTrustedSources, rememberSource, revokeSource,
     detectServer,
     dragActive,
     error,

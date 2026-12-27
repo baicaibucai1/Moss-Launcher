@@ -110,3 +110,121 @@ pub fn plan_server_release(
         update,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{UpdateChange, download::hash_file_sha256};
+    use mossbridge_protocol::v2::release::{ReleaseFile, ReleaseManifest};
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "server-release-preview-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    const ID: &str = "7ce348fb-b8b9-4253-9e37-7a54f52f9130";
+
+    fn fixture() -> (Temp, ReleaseRef, Vec<u8>) {
+        let temp = Temp::new();
+        let manifest = ReleaseManifest {
+            protocol_version: 2,
+            server_id: ID.into(),
+            channel: "stable".into(),
+            pack_version: "1".into(),
+            minecraft: "1.21.1".into(),
+            loader: None,
+            files: vec![ReleaseFile {
+                path: "mods/add.jar".into(),
+                sha256: "a".repeat(64),
+                size: 10,
+            }],
+        };
+        let (reference, bytes) = manifest.encode().unwrap();
+        (temp, reference, bytes)
+    }
+
+    #[test]
+    fn validates_independent_revision_channel_and_server_identity() {
+        let (_temp, reference, bytes) = fixture();
+        let store = ManagedFileStore::default();
+        assert!(plan_server_release(ID, &reference, &bytes, Path::new("."), &store, None).is_ok());
+        let mut wrong = reference.clone();
+        wrong.revision = "0".repeat(64);
+        assert!(plan_server_release(ID, &wrong, &bytes, Path::new("."), &store, None).is_err());
+        let mut wrong = reference.clone();
+        wrong.channel = "preview".into();
+        assert!(plan_server_release(ID, &wrong, &bytes, Path::new("."), &store, None).is_err());
+        assert!(
+            plan_server_release(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                &reference,
+                &bytes,
+                Path::new("."),
+                &store,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn classifies_additions_user_changes_conflicts_and_deletions_without_writes() {
+        let (temp, reference, bytes) = fixture();
+        let root = &temp.0;
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::write(root.join("mods/add.jar"), b"unowned").unwrap();
+        fs::write(root.join("mods/user.jar"), b"edited").unwrap();
+        let deleted_path = root.join("mods/deleted.jar");
+        fs::write(&deleted_path, b"old").unwrap();
+        let deleted_hash = hash_file_sha256(&deleted_path).unwrap();
+        let record = |path: &str, hash: String| crate::ManagedFileRecord {
+            relative_path: path.into(),
+            source: "v2:old".into(),
+            owner: format!("server:v2:{ID}:stable"),
+            expected_sha256: hash.clone(),
+            applied_sha256: hash,
+            updated_at: 1,
+            protection: crate::FileProtection::Managed,
+        };
+        let store = ManagedFileStore {
+            files: vec![
+                record("mods/user.jar", "b".repeat(64)),
+                record("mods/deleted.jar", deleted_hash),
+            ],
+            ..ManagedFileStore::default()
+        };
+        let sidecar = root.join(crate::MANAGED_FILES_RELATIVE_PATH);
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        let sidecar_bytes = serde_json::to_vec_pretty(&store).unwrap();
+        fs::write(&sidecar, &sidecar_bytes).unwrap();
+        let store = ManagedFileStore::snapshot(root).unwrap();
+        let before = fs::read(root.join("mods/add.jar")).unwrap();
+        let plan = plan_server_release(ID, &reference, &bytes, root, &store, None).unwrap();
+        assert_eq!(plan.update.count(UpdateChange::Conflict), 1);
+        assert_eq!(plan.update.count(UpdateChange::UserModified), 1);
+        assert_eq!(plan.update.count(UpdateChange::Deleted), 1);
+        assert_eq!(fs::read(root.join("mods/add.jar")).unwrap(), before);
+        assert!(deleted_path.exists());
+        assert_eq!(fs::read(&sidecar).unwrap(), sidecar_bytes);
+    }
+}

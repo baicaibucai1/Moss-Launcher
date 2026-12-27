@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  createDiscoverySession, normalizeDiscoveryOrigin,
+  createDiscoverySession, matchingSourceOrigin, normalizeDiscoveryOrigin,
 } from "../../src/lib/serverDiscoveryRequest.ts";
 
-test("the backend receives the original path for validation", () => {
-  assert.equal(normalizeDiscoveryOrigin(" hub.example:444 "), "https://hub.example:444");
+test("the backend receives the original address and path for validation", () => {
+  assert.equal(normalizeDiscoveryOrigin(" hub.example:444 "), "https:// hub.example:444 " );
   for (const url of ["https://hub.example//", "https://hub.example/../", "http://[::1]:80/"]) {
     assert.equal(normalizeDiscoveryOrigin(url), url);
   }
@@ -48,4 +48,27 @@ test("changing scope clears pins and invalidates late replies even for the same 
   assert.equal(fresh.expectedServerId, null);
   assert.equal(session.finish(pending, "old"), false);
   assert.equal(session.isCurrent(fresh), true);
+});
+
+test("revocation cancels only the matching origin and drops its earlier ID", () => {
+  const session = createDiscoverySession();
+  session.finish(session.begin("one.example"), "first");
+  session.finish(session.begin("two.example"), "second");
+  const pending = session.begin("one.example");
+  session.forget("https://ONE.example:443");
+  assert.equal(session.finish(pending, "stale"), false);
+  assert.equal(session.begin("one.example").expectedServerId, null);
+  session.addressChanged();
+  const other = session.begin("two.example");
+  assert.equal(other.expectedServerId, "second");
+  session.forget("https://one.example");
+  assert.equal(session.isCurrent(other), true);
+});
+
+test("the preview accepts bare service hosts but never strips URL credentials or paths", () => {
+  assert.equal(matchingSourceOrigin("ONE.example:443/"), "https://one.example");
+  for (const input of ["https://one.example//", "one.example/..", "one.example?x",
+    "one.example#", "a@one.example", " https://one.example", "one.example:"]) {
+    assert.equal(matchingSourceOrigin(input), null);
+  }
 });

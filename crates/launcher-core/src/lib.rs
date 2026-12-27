@@ -109,7 +109,7 @@ pub use server_account::{
     rename_account, save_server_account_token, save_server_cli_access_key, upload_account_skin,
     validate_skin_bytes, verify_account_session,
 };
-pub use server_discovery::discover_server;
+pub use server_discovery::{discover_server, normalize_discovery_origin};
 pub use server_status::{ServerStatus, parse_server_address, ping_server};
 pub use server_sync::{
     ServerSyncApplied, ServerSyncOperation, ServerSyncPlan, ServerSyncProgress, ServerSyncStatus,

@@ -15,6 +15,7 @@ mod pack_portal;
 mod performance;
 mod server_accounts;
 mod server_discovery;
+mod server_sources;
 mod system_memory;
 mod tasks;
 
@@ -44,6 +45,8 @@ pub struct AppState {
     pub(crate) java_root: PathBuf,
     instances: Arc<RwLock<instances::InstanceManager>>,
     pub(crate) server_accounts: Arc<RwLock<launcher_core::ServerAccountStore>>,
+    pub(crate) trusted_source_lock: Arc<Mutex<()>>,
+    pub(crate) pending_source_confirmations: Arc<Mutex<Vec<server_sources::PendingConfirmation>>>,
     pub(crate) tasks: launcher_core::TaskRegistry,
     friends: Arc<friends::Friends>,
     launch: Arc<Mutex<Option<ActiveLaunch>>>,
@@ -82,6 +85,8 @@ impl AppState {
             java_root,
             instances: Arc::new(RwLock::new(manager)),
             server_accounts: Arc::new(RwLock::new(server_accounts)),
+            trusted_source_lock: Arc::default(),
+            pending_source_confirmations: Arc::default(),
             tasks: launcher_core::TaskRegistry::default(),
             friends: Arc::default(),
             launch: Arc::new(Mutex::new(None)),
@@ -722,6 +727,10 @@ pub fn run() {
             pack_portal::install_pack_instance,
             server_accounts::list_server_accounts,
             server_discovery::discover_moss_server,
+            server_sources::list_trusted_server_sources,
+            server_sources::remember_trusted_server_source,
+            server_sources::revoke_trusted_server_source,
+            server_sources::preview_local_server_release,
             server_accounts::connect_server_account,
             server_accounts::enroll_server_account,
             server_accounts::rebind_server_account,

@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { matchingSourceOrigin } from "../lib/serverDiscoveryRequest";
+import { chooseServerReleaseManifest, getInstances, previewLocalServerRelease, type GameInstance, type ServerReleasePreview, type TrustedServerSource } from "../api";
 import type { PackSourceController } from "../hooks/usePackSource";
 import { RefreshIcon, Spinner } from "./Icons";
 import { Field, Notice, StatusBadge } from "./Primitives";
@@ -16,6 +18,8 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
   const invalid = !legacy && !!code && !/^mbi_[a-f0-9]{64}$/i.test(code);
   const registering = !legacy && !!code && !source.boundName;
   const securityFailure = source.discoveryError?.code === "identityMismatch" || source.discoveryError?.code === "security";
+  const currentOrigin = matchingSourceOrigin(source.cliUrl);
+  const trusted = source.trustedSources.find((item) => item.origin === currentOrigin);
 
   return (
     <>
@@ -116,6 +120,7 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
       {source.discovery && (
         <Notice tone="info" title="服务器检测信息">
           <dl className="server-discovery-details">
+            <div><dt>服务来源</dt><dd><code>{source.discoveryOrigin}</code></dd></div>
             <div><dt>服务器名称</dt><dd>{source.discovery.name}</dd></div>
             <div><dt>协议版本</dt><dd>V{source.discovery.protocolVersion}</dd></div>
             <div><dt>Minecraft 游戏地址</dt><dd>{source.discovery.gameAddress}</dd></div>
@@ -133,7 +138,27 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
           {!source.discovery.capabilities.includes("sessions") && (
             <p>当前未声明玩家账户会话能力。服务器账户绑定仍是独立的 V1 操作。</p>
           )}
+          <div className="section-actions">
+            <button className="button button-primary" type="button" disabled={source.trustBusy || !source.discoveryConfirmable} onClick={() => { if (window.confirm(`确认记住来源 ${source.discoveryOrigin} 与服务器身份 ${source.discovery?.serverId}？`)) void source.rememberSource(); }}>
+              {source.trustBusy ? "正在确认" : "记住这个来源"}
+            </button>
+          </div>
+          <p>记住来源只保留服务地址与服务器身份，不订阅发布渠道，不同步或启动游戏。</p>
         </Notice>
+      )}
+      {source.trustError && <Notice tone="danger" title="来源记录操作失败">{source.trustError}</Notice>}
+      {source.trustedSources.length > 0 && (
+        <Notice tone="info" title="本机已记住的来源">
+          <ul>{source.trustedSources.map((item) => <li key={item.origin}>
+            <code>{item.origin}</code><br />
+            <code>{item.serverId}</code>
+            <button className="text-button" type="button" disabled={source.trustBusy} onClick={() => { if (window.confirm(`撤销 ${item.origin} 的来源记录？`)) void source.revokeSource(item.origin); }}>撤销来源记录</button>
+          </li>)}</ul>
+          <p>撤销只移除这条来源记录，不影响账户、实例或游戏文件。</p>
+        </Notice>
+      )}
+      {trusted && !source.trustBusy && !securityFailure && (
+        <LocalReleasePreview key={trusted.origin + "/" + trusted.serverId} trusted={trusted} />
       )}
       {source.boundName && (
         <Notice tone="success" title={`已绑定 · ${source.boundName}`}>
@@ -146,5 +171,61 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
         </Notice>
       )}
     </>
+  );
+}
+
+function LocalReleasePreview({ trusted }: { trusted: TrustedServerSource }) {
+  const [instances, setInstances] = useState<GameInstance[]>([]);
+  const [instanceId, setInstanceId] = useState("");
+  const [manifestPath, setManifestPath] = useState("");
+  const [channel, setChannel] = useState("");
+  const [revision, setRevision] = useState("");
+  const [preview, setPreview] = useState<ServerReleasePreview | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [previewBusy, setPreviewBusy] = useState(false);
+  useEffect(() => { void getInstances().then((list) => { setInstances(list.instances); setInstanceId(list.activeId); }).catch(() => setInstances([])); }, []);
+  const generation = useRef(0);
+  useLayoutEffect(() => {
+    generation.current++;
+    setPreview(null);
+    setPreviewBusy(false);
+    setPreviewError("");
+    return () => { generation.current++; };
+  }, [instanceId, manifestPath, channel, revision]);
+
+  async function runPreview() {
+    const id = ++generation.current;
+    setPreviewBusy(true);
+    setPreviewError("");
+    setPreview(null);
+    try {
+      const result = await previewLocalServerRelease(trusted.origin, instanceId, manifestPath, channel, revision);
+      if (id !== generation.current) return;
+      if (result.origin !== trusted.origin || result.serverId !== trusted.serverId ||
+          result.channel !== channel || result.revision !== revision) {
+        setPreviewError("来源或发布信息已变化，请重新检测。");
+        return;
+      }
+      setPreview(result);
+    } catch (error) {
+      if (id === generation.current) setPreviewError(String(error));
+    } finally {
+      if (id === generation.current) setPreviewBusy(false);
+    }
+  }
+
+  return (
+      <Notice tone="warning" title="本地发布清单差异预览">
+        <p>需要已记住来源，并由你独立取得清单、渠道和完整 revision。清单不能证明自己的来源。本地预览，未验证远程发布。</p>
+        <div className="form-grid">
+          <Field label="目标实例"><select value={instanceId} onChange={(event) => setInstanceId(event.target.value)}><option value="">选择实例</option>{instances.map((item) => <option key={item.id} value={item.id}>{item.name}{item.active ? "（当前）" : ""}</option>)}</select></Field>
+          <Field label="发布渠道" hint="由发布方独立提供，例如 stable"><input value={channel} maxLength={32} onChange={(event) => setChannel(event.target.value)} /></Field>
+          <Field label="预期 revision" hint="64 位小写 SHA-256"><input value={revision} maxLength={64} spellCheck={false} onChange={(event) => setRevision(event.target.value)} /></Field>
+          <Field label="本地清单"><div className="section-actions"><button className="button button-secondary" type="button" onClick={() => { void chooseServerReleaseManifest().then((path) => { if (path) setManifestPath(path); }).catch((error) => setPreviewError(String(error))); }}>选择 JSON 清单</button><span>{manifestPath ? manifestPath.split(/[\\/]/).pop() : "尚未选择"}</span></div></Field>
+        </div>
+        <button className="button button-primary" type="button" disabled={!instanceId || !manifestPath || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(channel) || !/^[a-f0-9]{64}$/.test(revision) || previewBusy} onClick={() => void runPreview()}>{previewBusy ? "正在生成只读预览" : "预览本地差异"}</button>
+        {previewError && <p role="alert">{previewError}</p>}
+        {preview && <div><p><strong>{instances.find((item) => item.id === instanceId)?.name}</strong> · <strong>{preview.origin}</strong> · {preview.serverId} · {preview.channel} · {preview.revision}</p><p>清单 SHA-256：<code>{preview.manifestSha256}</code></p><p>新增 {preview.counts.added} · 变化 {preview.counts.changed} · 删除 {preview.counts.deleted} · 玩家修改 {preview.counts.userModified} · 额外 {preview.counts.extra} · 冲突 {preview.counts.conflict} · 未变化 {preview.counts.unchanged}</p><p>{preview.needsReview ? "需要人工复核" : "未发现阻止项"}。{preview.note}</p>{preview.entriesTruncated && <p>明细超过 500 项，当前只列出前 500 项。上方分类计数为完整结果。</p>}<ul>{preview.entries.map((entry) => <li key={`${entry.change}:${entry.relativePath}`}><strong>{entry.change}</strong> · {entry.relativePath} — {entry.reason}</li>)}</ul></div>}
+      </Notice>
   );
 }

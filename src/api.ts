@@ -1334,8 +1334,18 @@ export type ServerDiscoveryErrorCode =
   | "security";
 
 export type ServerDiscoveryResult =
-  | { status: "found"; descriptor: MossServerDescriptor }
+  | { status: "found"; origin: string; confirmationToken: string; descriptor: MossServerDescriptor }
   | { status: "failed"; error: { code: ServerDiscoveryErrorCode; message: string } };
+
+export interface TrustedServerSource {
+  origin: string; serverId: string;
+}
+export interface ServerReleasePreview {
+  origin: string; serverId: string; channel: string; revision: string; manifestSha256: string;
+  counts: { added: number; changed: number; deleted: number; userModified: number; extra: number; conflict: number; unchanged: number };
+  needsReview: boolean; entries: Array<{ relativePath: string; change: string; reason: string }>; note: string;
+  entriesTruncated: boolean;
+}
 
 export interface CurseForgeKeyStatus {
   configured: boolean;
@@ -1882,6 +1892,28 @@ export async function discoverMossServer(
     origin,
     expectedServerId: expectedServerId ?? null,
   });
+}
+
+export async function listTrustedServerSources(): Promise<TrustedServerSource[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TrustedServerSource[]>("list_trusted_server_sources");
+}
+export async function rememberTrustedServerSource(origin: string, expectedServerId: string, confirmationToken: string): Promise<TrustedServerSource> {
+  if (!isTauriRuntime()) throw new Error("来源确认需要在桌面应用中完成");
+  return invoke<TrustedServerSource>("remember_trusted_server_source", { origin, expectedServerId, confirmationToken });
+}
+export async function revokeTrustedServerSource(origin: string): Promise<boolean> {
+  if (!isTauriRuntime()) throw new Error("来源撤销需要在桌面应用中完成");
+  return invoke<boolean>("revoke_trusted_server_source", { origin });
+}
+export async function previewLocalServerRelease(origin: string, instanceId: string, manifestPath: string, channel: string, expectedRevision: string): Promise<ServerReleasePreview> {
+  if (!isTauriRuntime()) throw new Error("本地清单预览需要在桌面应用中完成");
+  return invoke<ServerReleasePreview>("preview_local_server_release", { origin, instanceId, manifestPath, channel, expectedRevision });
+}
+export async function chooseServerReleaseManifest(): Promise<string | null> {
+  if (!isTauriRuntime()) throw new Error("清单选择需要在桌面应用中完成");
+  const selected = await open({ title: "选择 Moss V2 发布清单", multiple: false, directory: false, filters: [{ name: "发布清单 (.json)", extensions: ["json"] }] });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function enrollServerAccount(
