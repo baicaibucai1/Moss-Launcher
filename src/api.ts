@@ -1312,6 +1312,31 @@ export interface PackCatalog {
   packs: PackCatalogEntry[];
 }
 
+export interface MossServerDescriptor {
+  protocolVersion: 2;
+  serverId: string;
+  name: string;
+  gameAddress: string;
+  capabilities: string[];
+  admission?: {
+    offline: "disabled" | "open" | "invite" | "allowlist";
+    official: "disabled" | "open" | "invite" | "allowlist";
+  };
+}
+
+export type ServerDiscoveryErrorCode =
+  | "invalidAddress"
+  | "v2Unavailable"
+  | "timeout"
+  | "network"
+  | "unsupported"
+  | "identityMismatch"
+  | "security";
+
+export type ServerDiscoveryResult =
+  | { status: "found"; descriptor: MossServerDescriptor }
+  | { status: "failed"; error: { code: ServerDiscoveryErrorCode; message: string } };
+
 export interface CurseForgeKeyStatus {
   configured: boolean;
 }
@@ -1836,6 +1861,26 @@ export async function connectServerAccount(
   return invoke<ServerAccountConnection>("connect_server_account", {
     cliUrl,
     accessKey,
+  });
+}
+
+export async function discoverMossServer(
+  origin: string,
+  expectedServerId?: string | null,
+): Promise<ServerDiscoveryResult> {
+  if (!isTauriRuntime()) {
+    return {
+      status: "failed",
+      error: {
+        code: "network",
+        message: "服务器检测需要在 Moss 桌面应用中使用。",
+      },
+    };
+  }
+
+  return invoke<ServerDiscoveryResult>("discover_moss_server", {
+    origin,
+    expectedServerId: expectedServerId ?? null,
   });
 }
 

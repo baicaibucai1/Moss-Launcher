@@ -14,6 +14,7 @@ mod mod_wiki;
 mod pack_portal;
 mod performance;
 mod server_accounts;
+mod server_discovery;
 mod system_memory;
 mod tasks;
 
@@ -720,6 +721,7 @@ pub fn run() {
             pack_portal::download_server_pack,
             pack_portal::install_pack_instance,
             server_accounts::list_server_accounts,
+            server_discovery::discover_moss_server,
             server_accounts::connect_server_account,
             server_accounts::enroll_server_account,
             server_accounts::rebind_server_account,

@@ -1051,6 +1051,27 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
   font-size: var(--font-xs);
 }
 
+.server-discovery-details {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.server-discovery-details > div {
+  display: grid;
+  grid-template-columns: minmax(112px, 0.34fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.server-discovery-details dt {
+  color: var(--text-soft);
+}
+
+.server-discovery-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .field-error {
   color: var(--danger);
   font-size: var(--font-xs);

@@ -75,6 +75,7 @@ export function PacksPage({ controller }: { controller: LauncherController }) {
     refreshAccounts: controller.refreshServerAccounts,
     tauriRuntime,
     locked: locked || installPending,
+    discoveryScope: activeInstance?.id ?? "no-active-instance",
     onSelected: handlePackSelected,
   });
 

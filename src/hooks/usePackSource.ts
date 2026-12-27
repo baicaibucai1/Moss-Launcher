@@ -1,18 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   choosePackFile,
   connectServerAccount,
   enrollServerAccount,
   downloadServerPack,
+  discoverMossServer,
   inspectPack,
   listServerPacks,
   type PackCatalog,
   type PackCatalogEntry,
   type PackInspection,
+  type MossServerDescriptor,
+  type ServerDiscoveryResult,
 } from "../api";
 import { errorMessage, isPackFilePath, serverPackErrorMessage } from "../lib/format";
+import { createDiscoverySession } from "../lib/serverDiscoveryRequest";
 import type { SelectedPack } from "../types";
+
+type DiscoveryError = Extract<ServerDiscoveryResult, { status: "failed" }>["error"];
 
 const validGameName = /^[A-Za-z0-9_]{3,16}$/;
 
@@ -30,6 +36,10 @@ export interface PackSourceController {
   catalogBusy: boolean;
   downloadingId: string | null;
   inspectBusy: boolean;
+  discoveryBusy: boolean;
+  discovery: MossServerDescriptor | null;
+  discoveryError: DiscoveryError | null;
+  detectServer: () => Promise<void>;
   dragActive: boolean;
   error: string | null;
   clearError: () => void;
@@ -48,11 +58,13 @@ export function usePackSource({
   onSelected,
   playerName,
   refreshAccounts,
+  discoveryScope = "default",
 }: {
   playerName: string;
   refreshAccounts: () => Promise<void>;
   tauriRuntime: boolean;
   locked: boolean;
+  discoveryScope?: string;
   onSelected?: (inspection: PackInspection) => void;
 }): PackSourceController {
   const [cliUrl, setCliUrlState] = useState("");
@@ -73,6 +85,10 @@ export function usePackSource({
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [inspectBusy, setInspectBusy] = useState(false);
+  const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discovery, setDiscovery] = useState<MossServerDescriptor | null>(null);
+  const [discoveryError, setDiscoveryError] = useState<DiscoveryError | null>(null);
+  const [discoverySession] = useState(createDiscoverySession);
   const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedPack, setSelectedPack] = useState<SelectedPack | null>(null);
@@ -89,7 +105,18 @@ export function usePackSource({
     inspectBusy ||
     downloadingId !== null;
 
+  useLayoutEffect(() => {
+    setDiscoveryBusy(false);
+    setDiscovery(null);
+    setDiscoveryError(null);
+    return () => discoverySession.reset();
+  }, [discoveryScope, discoverySession]);
+
   const setCliUrl = useCallback((value: string) => {
+    discoverySession.addressChanged();
+    setDiscoveryBusy(false);
+    setDiscovery(null);
+    setDiscoveryError(null);
     setCliUrlState(value);
     setAccessKeyState("");
     setNameTaken(false);
@@ -97,7 +124,30 @@ export function usePackSource({
     setRecoveryCode("");
     setSelectedPack(null);
     setCatalog(null);
-  }, []);
+  }, [discoverySession]);
+
+  const detectServer = useCallback(async () => {
+    const request = discoverySession.begin(cliUrl);
+    if (!request) return;
+    setDiscoveryBusy(true);
+    setDiscovery(null);
+    setDiscoveryError(null);
+    try {
+      const result = await discoverMossServer(request.origin, request.expectedServerId);
+      if (!discoverySession.isCurrent(request)) return;
+      if (result.status === "found") {
+        discoverySession.finish(request, result.descriptor.serverId);
+        setDiscovery(result.descriptor);
+      } else {
+        discoverySession.finish(request);
+        setDiscoveryError(result.error);
+      }
+    } catch {
+      if (!discoverySession.finish(request)) return;
+      setDiscoveryError({ code: "network", message: "服务器检测暂时不可用，请检查网络后重试。" });
+    }
+    setDiscoveryBusy(false);
+  }, [cliUrl, discoverySession]);
 
   const setAccessKey = useCallback((value: string) => {
     setAccessKeyState(value);
@@ -306,6 +356,10 @@ export function usePackSource({
     catalogBusy,
     downloadingId,
     inspectBusy,
+    discoveryBusy,
+    discovery,
+    discoveryError,
+    detectServer,
     dragActive,
     error,
     clearError,

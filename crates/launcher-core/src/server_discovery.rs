@@ -16,6 +16,17 @@ use url::{Host, Url};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Typed error context for clients that distinguish an ID change from other
+/// security failures. The existing task error code stays Security.
+#[derive(Debug)]
+pub struct ServerIdentityMismatch;
+
+impl std::fmt::Display for ServerIdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Server identity mismatch")
+    }
+}
+
 /// GET the public descriptor from a service origin. An existing binding must pass
 /// its pinned ID; a mismatch is an error, never an instruction to rebind.
 pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result<ServerDescriptor> {
@@ -28,7 +39,16 @@ pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result
         .get(endpoint)
         .header(ACCEPT, "application/json")
         .send()
-        .context("Moss server discovery request failed")?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                task_failure(TaskErrorCode::Timeout, "Server discovery request timed out")
+            } else {
+                task_failure(
+                    TaskErrorCode::Network,
+                    "Server discovery request failed; check the network and proxy settings",
+                )
+            }
+        })?;
     let status = response.status();
     if status != StatusCode::OK {
         let code = match status {
@@ -64,7 +84,19 @@ pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result
     response
         .take(limit + 1)
         .read_to_end(&mut bytes)
-        .context("Read server descriptor")?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                task_failure(
+                    TaskErrorCode::Timeout,
+                    "Reading the server descriptor timed out",
+                )
+            } else {
+                task_failure(
+                    TaskErrorCode::Network,
+                    "Could not read the server descriptor response",
+                )
+            }
+        })?;
     if bytes.len() > MAX_DESCRIPTOR_BYTES {
         return Err(oversized_descriptor());
     }
@@ -78,7 +110,8 @@ pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result
         return Err(task_failure(
             TaskErrorCode::Security,
             "Discovered server ID does not match the expected ID",
-        ));
+        )
+        .context(ServerIdentityMismatch));
     }
     Ok(descriptor)
 }
@@ -166,6 +199,11 @@ fn discovery_endpoint(origin: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_error_code;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn uses_only_a_fixed_path_on_an_explicit_service_origin() {
@@ -201,5 +239,194 @@ mod tests {
         ] {
             assert!(discovery_endpoint(invalid).is_err(), "{invalid}");
         }
+    }
+
+    const VALID_DESCRIPTOR: &str = r#"{"protocolVersion":2,"serverId":"7ce348fb-b8b9-4253-9e37-7a54f52f9130","name":"Loopback Server","gameAddress":"play.example.test:25565","capabilities":[]}"#;
+
+    fn assert_local_discovery(
+        status: &str,
+        content_type: &str,
+        body: &str,
+        expected_id: Option<&str>,
+    ) -> Result<ServerDescriptor> {
+        // Bind a fresh loopback listener for every test and keep the HTTP client
+        // restricted to the explicit local discovery endpoint.
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let response_body = body.as_bytes().to_vec();
+        let response_type = content_type.to_string();
+        let response_status = status.to_string();
+        let worker = thread::spawn(move || -> std::io::Result<()> {
+            let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
+            stream.set_write_timeout(Some(DISCOVERY_TIMEOUT))?;
+            let mut request = [0_u8; 4096];
+            let mut length = 0;
+            while !request[..length]
+                .windows(4)
+                .any(|bytes| bytes == b"\r\n\r\n")
+            {
+                let count = stream.read(&mut request[length..])?;
+                assert!(count > 0, "incomplete or oversized request headers");
+                length += count;
+            }
+            let request = String::from_utf8_lossy(&request[..length]).to_ascii_lowercase();
+            assert!(request.starts_with("get /v2/server http/"));
+            assert!(!request.contains("authorization:"));
+            assert!(!request.contains("cookie:"));
+            write!(
+                stream,
+                "HTTP/1.1 {response_status}\r\nContent-Type: {response_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            )?;
+            // A client may close immediately after rejecting Content-Length.
+            match stream.write_all(&response_body) {
+                Err(e)
+                    if response_body.len() > MAX_DESCRIPTOR_BYTES
+                        && matches!(
+                            e.kind(),
+                            ErrorKind::BrokenPipe
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        ) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
+        });
+        let result = discover_server(&format!("http://{address}"), expected_id);
+        worker.join().expect("join local HTTP server")?;
+        result
+    }
+
+    #[test]
+    fn discovers_a_valid_descriptor_without_credentials() {
+        let descriptor =
+            assert_local_discovery("200 OK", "application/json", VALID_DESCRIPTOR, None)
+                .expect("valid descriptor");
+        assert_eq!(descriptor.name, "Loopback Server");
+        assert_eq!(descriptor.protocol_version, 2);
+        assert_eq!(descriptor.capabilities, Vec::<String>::new());
+        assert_eq!(descriptor.admission, None);
+    }
+
+    #[test]
+    fn optional_admission_is_absent_when_sessions_are_not_advertised() {
+        let descriptor = assert_local_discovery(
+            "200 OK",
+            "application/json; charset=utf-8",
+            VALID_DESCRIPTOR,
+            None,
+        )
+        .expect("valid descriptor without optional admission");
+        assert!(descriptor.admission.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_json_and_unsupported_versions() {
+        let invalid_json = assert_local_discovery("200 OK", "application/json", "{bad json", None)
+            .expect_err("invalid JSON must fail");
+        assert_eq!(
+            task_error_code(&invalid_json),
+            Some(TaskErrorCode::Unsupported)
+        );
+
+        let unsupported =
+            VALID_DESCRIPTOR.replace("\"protocolVersion\":2", "\"protocolVersion\":3");
+        let invalid_version =
+            assert_local_discovery("200 OK", "application/json", &unsupported, None)
+                .expect_err("unsupported version must fail");
+        assert_eq!(
+            task_error_code(&invalid_version),
+            Some(TaskErrorCode::Unsupported)
+        );
+    }
+
+    #[test]
+    fn rejects_a_server_identity_mismatch() {
+        let error = assert_local_discovery(
+            "200 OK",
+            "application/json",
+            VALID_DESCRIPTOR,
+            Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        )
+        .expect_err("identity mismatch must fail");
+        assert!(error.is::<ServerIdentityMismatch>());
+        assert_eq!(task_error_code(&error), Some(TaskErrorCode::Security));
+    }
+
+    #[test]
+    fn redirects_and_oversized_bodies_are_not_legacy_servers() {
+        let redirect =
+            assert_local_discovery("302 Found", "application/json", "", None).unwrap_err();
+        assert_eq!(task_error_code(&redirect), Some(TaskErrorCode::Security));
+        assert!(!redirect.is::<ServerIdentityMismatch>());
+        let big = " ".repeat(MAX_DESCRIPTOR_BYTES + 1);
+        let oversized =
+            assert_local_discovery("200 OK", "application/json", &big, None).unwrap_err();
+        assert_eq!(
+            task_error_code(&oversized),
+            Some(TaskErrorCode::SizeMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_an_invalid_admission_policy() {
+        let invalid = VALID_DESCRIPTOR.replace(
+            "\"capabilities\":[]",
+            "\"capabilities\":[\"sessions\"],\"admission\":{\"offline\":\"disabled\",\"official\":\"disabled\"}",
+        );
+        let error = assert_local_discovery("200 OK", "application/json", &invalid, None)
+            .expect_err("invalid admission policy must fail");
+        assert_eq!(task_error_code(&error), Some(TaskErrorCode::Unsupported));
+    }
+
+    #[test]
+    fn returns_the_declared_partial_capabilities_and_admission() {
+        let partial = VALID_DESCRIPTOR.replace(
+            "\"capabilities\":[]",
+            "\"capabilities\":[\"sessions\"],\"admission\":{\"offline\":\"invite\",\"official\":\"open\"}",
+        );
+        let descriptor = assert_local_discovery("200 OK", "application/json", &partial, None)
+            .expect("valid partial capability description");
+        assert_eq!(descriptor.capabilities, vec!["sessions"]);
+        assert_eq!(
+            descriptor.admission,
+            Some(mossbridge_protocol::v2::AdmissionPolicy {
+                offline: mossbridge_protocol::v2::EntryPolicy::Invite,
+                official: mossbridge_protocol::v2::EntryPolicy::Open,
+            })
+        );
+    }
+
+    #[test]
+    fn reports_404_for_an_old_server_and_redacts_error_details() {
+        let old_server = assert_local_discovery(
+            "404 Not Found",
+            "application/json",
+            "{\"error\":{\"message\":\"private_response_body\"}}",
+            None,
+        )
+        .expect_err("V1 server does not provide V2 discovery");
+        assert_eq!(task_error_code(&old_server), Some(TaskErrorCode::NotFound));
+        assert!(!format!("{old_server:#}").contains("private_response_body"));
+
+        let invalid_origin = discover_server("https://user@example.test", None)
+            .expect_err("user information is not allowed");
+        let message = format!("{invalid_origin:#}");
+        assert!(!message.contains("user"));
+        assert!(!message.contains("secret"));
     }
 }

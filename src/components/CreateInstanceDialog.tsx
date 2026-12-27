@@ -151,6 +151,7 @@ export function CreateInstanceDialog({
     refreshAccounts: controller.refreshServerAccounts,
     tauriRuntime,
     locked,
+    discoveryScope: open ? source : "closed",
     onSelected: (inspection: PackInspection) => {
       const previous = lastPackName.current;
       const suggested = Array.from(inspection.name).slice(0,40).join("");
