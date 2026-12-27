@@ -1,0 +1,34 @@
+[Unit]
+Description=Moss Service read-only management request
+
+[Service]
+Type=exec
+User=moss-svc
+Group=moss-svc
+ExecStart=/usr/local/bin/mossctl worker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogIdentifier=moss-control
+RuntimeMaxSec=14s
+TimeoutStopSec=2s
+MemoryMax=96M
+TasksMax=8
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes

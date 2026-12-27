@@ -6,6 +6,7 @@ members = [
     "src-tauri",
     "apps/service/src-tauri",
     "tools/launcher-cli",
+    "tools/mossctl",
     "tools/server-cli",
 ]
 resolver = "2"

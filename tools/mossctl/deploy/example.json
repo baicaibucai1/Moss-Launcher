@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "instances": [
+    {
+      "id": "survival",
+      "root": "/srv/minecraft/survival",
+      "game_unit": "minecraft-survival.service",
+      "game_port": 25565,
+      "update_unit": "moss-update-survival.service",
+      "update_port": 35384
+    }
+  ],
+  "agents": []
+}

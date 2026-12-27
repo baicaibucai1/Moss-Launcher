@@ -2997,6 +2997,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mossctl"
+version = "0.1.4"
+dependencies = [
+ "anyhow",
+ "mossbridge-protocol",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "muda"
 version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

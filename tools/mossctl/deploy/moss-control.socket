@@ -1,0 +1,15 @@
+[Unit]
+Description=Moss Service management socket (local only)
+
+[Socket]
+ListenStream=/run/moss-control.sock
+SocketUser=root
+SocketGroup=moss-control
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+MaxConnectionsPerSource=3
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.py text eol=lf
+*.example text eol=lf
+*.service text eol=lf
+*.socket text eol=lf
+*.json text eol=lf

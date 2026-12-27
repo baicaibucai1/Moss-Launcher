@@ -1,0 +1,14 @@
+# Example for dedicated, public-key-only accounts. Review with sshd -T -C first.
+# Keep authorized keys under a root-controlled directory. One OS account per Agent.
+Match Group moss-control
+    AuthenticationMethods publickey
+    PubkeyAuthentication yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AuthorizedKeysFile /etc/moss-agent-keys/%u
+    ForceCommand /usr/local/bin/mossctl agent
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+    PermitTunnel no
+Match all
