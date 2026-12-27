@@ -1,5 +1,5 @@
 use super::{
-    Audit, HISTORY, Result, State,
+    Audit, Result, State,
     access::{Grant, Permission, Scope},
     pairing::{Delivery, Invite, Proof, Stage},
     store::Store,
@@ -91,6 +91,9 @@ impl Command<'_> {
                     json!({"schema":state.schema,"serviceId":state.service_id,"owner":state.owner,"now":now,
                     "principals":state.principals.len(),"devices":state.devices.len(),"sessions":state.sessions.len(),
                     "pending":state.invites.iter().filter(|i| i.stage == Stage::Pending).count(),
+                    "localReadOnly":{"supported":cfg!(target_os="linux"),"enabledByDefault":false,
+                    "scope":"oneConnection","requiresOwnerApproval":true,"maxSeconds":super::live::MAX_TTL,
+                    "inspect":"auth live list UID"},
                     "remoteLogin":false,"credentialIssuance":false}),
                 )
             }
@@ -279,10 +282,7 @@ pub(crate) fn run(
         cmd.events
             .push(Audit::new(cmd.event, now, &cmd.target, reason));
         for entry in &cmd.events {
-            if state.audit.len() == HISTORY {
-                state.audit.pop_front();
-            }
-            state.audit.push_back(entry.clone());
+            state.remember(entry.clone());
         }
         let growing = data.is_ok()
             && matches!(

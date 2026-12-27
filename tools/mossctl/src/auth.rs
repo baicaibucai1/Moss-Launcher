@@ -1,6 +1,7 @@
 //! MS-P2A local identity store. This module has no listener or remote credential issuer.
 pub(crate) mod access;
 mod cli;
+pub(crate) mod live;
 mod pairing;
 mod store;
 #[cfg(test)]
@@ -82,6 +83,13 @@ impl Audit {
 }
 
 impl State {
+    fn remember(&mut self, entry: Audit) {
+        if self.audit.len() == HISTORY {
+            self.audit.pop_front();
+        }
+        self.audit.push_back(entry);
+    }
+
     fn new(now: u64) -> Result<Self> {
         Ok(Self {
             schema: SCHEMA,

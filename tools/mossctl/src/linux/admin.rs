@@ -19,6 +19,12 @@ fn revision() -> Result<u64> {
 }
 
 pub(super) fn lock_dir() -> Result<File> {
+    let dir = config_dir()?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+pub(super) fn config_dir() -> Result<File> {
     ensure!(geteuid().is_root(), "root required");
     let dir = OpenOptions::new()
         .read(true)
@@ -29,7 +35,6 @@ pub(super) fn lock_dir() -> Result<File> {
         meta.uid() == 0 && meta.gid() != 0 && meta.mode() & 0o7777 == 0o2750,
         "unsafe configuration directory"
     );
-    dir.lock()?;
     Ok(dir)
 }
 

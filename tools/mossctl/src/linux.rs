@@ -21,6 +21,7 @@ const MAX_REQUEST: usize = 2048;
 
 mod admin;
 mod identity;
+mod live;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +78,13 @@ fn serve() -> Result<bool> {
             .flatten()
             .ok_or("invalid_request")?;
         let config = config_file().map_err(|_| "configuration_unavailable")?;
+        // Separate root transport for already-authorized device observations. Never
+        // resolve a device frame through the P1 root command/implicit-target parser.
+        if uid == 0
+            && let Ok(work) = serde_json::from_str::<crate::auth::live::Work>(&line)
+        {
+            return live::observe(work, &config, &mut audit);
+        }
         let session = config
             .authenticate(uid, now().map_err(|_| "clock_unavailable")?)
             .ok_or("access_denied")?;

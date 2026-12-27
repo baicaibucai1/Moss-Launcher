@@ -35,7 +35,7 @@ fn main() -> std::process::ExitCode {
         println!(
             "Moss Service | Linux read-only management\nmossctl init|configure|check < config.json\nmossctl agents list | agents grant USER INSTANCE TTL_SECONDS [--logs] | agents revoke ID\nmossctl console | jsonl | help | permissions | instance list\nmossctl status ID | logs ID [--last N] [--json]\nSSH forced command: mossctl agent"
         );
-        println!("mossctl auth --help  |  local owner identity and offline pairing");
+        println!("mossctl auth --help  |  owner, offline pairing and local read-only sessions");
         return ExitCode::SUCCESS;
     }
     if args == ["auth", "--help"] || args == ["auth", "help"] || args == ["auth"] {

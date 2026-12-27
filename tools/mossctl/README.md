@@ -1,6 +1,6 @@
 # Moss Service 服务端管理入口
 
-`mossctl` 是 [Moss Service 设计](../../docs/moss-service-design.md) 的 Linux 实现。它在现有 Minecraft 和 `mossbridge-server` 旁边工作。支持登记实例、查看状态和脱敏事件、授予或撤销 Agent 的只读权限，以及[本机管理身份与离线配对](#local-auth)。游戏进程、玩家协议、世界、发布目录和防火墙继续由原有系统管理。
+`mossctl` 是 [Moss Service 设计](../../docs/moss-service-design.md) 的 Linux 实现。它在现有 Minecraft 和 `mossbridge-server` 旁边工作。支持登记实例、查看状态和脱敏事件、授予或撤销 Agent 的只读权限、[本机管理身份与离线配对](#local-auth)和[本机单连接只读原型](#local-read)。游戏进程、玩家协议、世界、发布目录和防火墙继续由原有系统管理。
 
 ## 运行路径
 
@@ -96,7 +96,7 @@ sudo python3 tools/mossctl/deploy/test-ssh.py --test-host
 | `instanceId`、`serverId` | 前者是已登记的 `instances[].id`。可选的 `instances[].serverId` 仅表示玩家 V2 来源，按协议验证非零小写 UUID。玩家账户、UUID 和渠道不能登录管理面 |
 | `principalId` | `owner` 固定对应本机 root。人工主体由服主创建，ID 长 1–48 个字符，以小写字母开头，仅用小写字母、数字和连字符。首次登记不会签发人工登录凭据 |
 | `deviceId` | 成功验签时预分配，批准后才登记到设备表。关联邀请、主体、公钥指纹和设备授权版本。公钥保存在对应申请。设备不能单独代表人工身份 |
-| `sessionId` | 非秘密关联 ID，关联服务、人工主体、设备、服务端入口、双授权版本和时间窗口。测试才会写入模拟会话。生产版没有签发、登录和真实断连功能 |
+| `sessionId` | 非秘密关联 ID，关联服务、人工主体、设备、服务端入口、双授权版本和时间窗口。仅测试写入 P2A 模拟会话。P2B 本机只读会话限已验证连接，不写入离线会话表 |
 | `agentId` | P1 的 `agents[].id` 与独立 Unix UID 绑定。只读入口和现有委派取交集，最多读取授权实例状态及单独允许的脱敏日志。与同名人工主体互不继承 |
 
 每个主体、邀请上限和设备授权均有范围、允许集、拒绝集和起止时间。新授权从服务器当前时间生效。主动禁用或重新授权会增加主体修订号，作废全部相关未完成邀请及旧会话。已批准设备仍有各自上限，重新授权后仍需独立新会话。人员离职或设备丢失时应同时吊销相应设备。吊销仅增加该设备修订号并失效其会话，同一已批准公钥不能重新登记。每次评估重新加载当前状态，核验服务、主体、设备、会话、版本、入口、时限、目标及两份权限集。任何显式拒绝优先，其余未授予操作一律拒绝。授权名称不会启用执行器。
@@ -179,3 +179,101 @@ sudo bash tools/mossctl/deploy/test-auth.sh "$PWD/target/x86_64-unknown-linux-mu
 ```
 
 若使用独立 `CARGO_TARGET_DIR`，替换最后一行的构建目录。仅在授权的隔离 Linux 环境运行脚本，需要 Bash、util-linux、OpenSSL 3、核心命令、可用的私有挂载命名空间和静态二进制。脚本在独立命名空间内覆盖测试视图的 `/etc` 和 `/var/lib` 为 tmpfs，将 logger 替换为失败测试程序。覆盖非 root 拒绝、跨进程稳定身份、真实 OpenSSL 离线签名、双进程并发兑换、审批上限、撤销、文件权限、只读文件系统失败和审计降级。真实 journal、systemd 和 SSH 联调需由总工程师在授权测试机另行复测。
+
+<a name="local-read"></a>
+
+## MS-P2B 本机单连接只读原型
+
+默认关闭，无安装项。服主显式执行 `sudo mossctl auth live serve UID`。每个进程只接受该非 root Unix 用户的一条本机设备连接。受限 SSH Agent 和已登记的 Agent UID 不能使用此入口。设备端只持自己的 Ed25519 私钥，无需读取身份库或加入 P1 控制组。
+
+- 服主启动的本机进程独占访问 P2A 身份库的权限，与其他受信 root CLI 共用原来的短事务锁。它从已批准配对取公钥，验证一次性证明。挑战、待审申请和只读会话仅保存在该进程内，断开或退出后销毁。等待批准和等待读取结果时都不占用身份锁。
+- 另一条受信 root CLI 经独立的服主 Unix 套接字查看申请、核对摘要并限权批准或拒绝。设备协议没有审批准入点。进程只签发绑定当前连接的 `ReadOnly` 会话，不能靠会话 ID 恢复。
+- 身份进程逐次授权。只有通过检查的单实例状态或脱敏日志查询可以送到原有 `/run/moss-control.sock`。低权限 worker 仅解析固定读取类型、核对目标映射并执行原来的观察函数。它没有身份库权限，也不签发会话。身份进程收到结果后再次读库核验并检查实例映射，再放行应答。P1 SSH 和 P2A 离线评估继续走各自入口。
+
+### 服主核对与撤销
+
+先完成上文 P2A 配对。示例使用已在主体和设备两层获得 `survival` 读取权限的设备，以及与 Agent、worker 分离的专用本机用户 1001。生产接入前需审查客户端及密钥保管，仓库只附隔离验收客户端。下列 root 命令在受信终端执行，末尾可加 `--json`。
+
+```sh
+# 终端一，前台运行，等待一条设备连接
+sudo mossctl auth status --json
+sudo mossctl auth live serve 1001 --json
+
+# 终端二，设备完成证明后，查看并核对具体申请
+sudo mossctl auth live list 1001 --json
+sudo mossctl auth live show 1001 "$request" --json
+# 从 show 取 digest。确认后仅批准状态查询，最长 60 秒
+sudo mossctl auth live approve 1001 "$request" "$digest" monitor.read 60 --json
+# 如选择拒绝，用下行代替 approve
+# sudo mossctl auth live reject 1001 "$request" --json
+
+# 对已批准的连接，按返回的 sessionId 撤销
+sudo mossctl auth live revoke 1001 "$session" --json
+# 如需长期吊销该设备，或禁用主体的全部设备，分别使用
+# sudo mossctl auth devices revoke "$device" --json
+# sudo mossctl auth principals disable alice --json
+```
+
+`request` 取待审项的 `proposal.requestId`。核对 `serviceId`、主体、设备、独立渠道取得的指纹、双修订号、实例、映射摘要、动作、`reviewUntil` 和 `expiresAt`。只有 `show` 记录了对该申请的查看并返回提案的 SHA-256 摘要。批准时必须同时匹配请求 ID 和摘要，服务端再核对当前授权。动作参数只能取 `monitor.read`、`logs.read` 或 `monitor.read,logs.read`，须为申请的子集。时长为正整数秒，不得超过申请时长。批准应答和 `live list` 可核对实际权限与截止时间。同机 root 是唯一审批身份，程序无法判断操作终端前的人是否认真核对了内容。
+
+`auth status` 中 `localReadOnly` 表示此二进制支持的本机能力及默认关闭策略。查指定进程用 `auth live list UID`，连接前或证明前返回空数组，进程未启动或已退出返回 `ipc_unavailable`。`pending` 与 `sessions` 仍统计 P2A 快照中的待审配对与离线会话。`auth sessions list/check/revoke` 仅处理该表，不能查看、恢复或撤销在线连接。`remoteLogin` 和 `credentialIssuance` 保持 false。
+
+### 设备流与证明编码
+
+服务端在 root 所有的 `/run/moss-read-1001/` 下建立两个 Unix 流套接字。目录模式 `0711`，`owner` 为 root 所有、`0600`，`device` 为指定 UID 所有、`0600`。监听端额外核对内核 `SO_PEERCRED`。拒绝 UID 0、65534、4294967295 和策略中的 Agent UID。连接一经接受立即撤下设备监听。设备客户端应检查服务端对端 UID 为 0，妥善保管私钥和连接描述符，不能共享账户或转交连接。仅允许本机使用，禁止转发。
+
+设备按顺序收发 UTF-8 JSON Lines，每帧以一个 LF 结束。以下仅展示各阶段发送的一行，需逐步等待应答。示例的最后一行需要服主批准两项读取权限，按上文仅批准状态时会收到 `scope_exceeded`。
+
+```jsonl
+{"op":"hello","serviceId":"svc-…","deviceId":"dev-…","instance":"survival","actions":"monitor.read,logs.read","ttl":180}
+{"op":"proof","signature":"<128位小写十六进制>"}
+{"op":"status","instance":"survival","seq":1}
+{"op":"logs","instance":"survival","seq":2,"last":5}
+```
+
+1. `hello` 指明一个已登记实例，不接受隐式目标和 `@service`。服务端从已批准配对中解析主体和公钥，检查有效权限，返回 `data.stage=challenge`、`messageHex` 和 `proofUntil`。将十六进制解码为下列 18 行 ASCII 字节，字段按顺序替换，行间单 LF，末尾无 LF。整数使用无前导零十进制，时间为 Unix 秒，指纹、映射和随机数均为 64 位小写十六进制。映射为整个已登记实例的紧凑 serde_json 序列化结果的 SHA-256，包含根目录、单元、端口和已配置的玩家服务引用。连接与申请各有独立 128 位随机 ID，nonce 使用 32 字节系统随机数。
+
+```text
+moss-local-read-v1
+<serviceId>
+<principalId>
+<deviceId>
+<fingerprint>
+<principalRevision>
+<deviceRevision>
+<connectionId>
+<requestId>
+<instance>
+<mapping>
+<actions>
+<ttl>
+<requestedAt>
+<proofUntil>
+<reviewUntil>
+<expiresAt>
+<nonce>
+```
+
+2. 客户端核对用途、服务、主体、设备、指纹、请求参数及期限后，用已配对 Ed25519 私钥签名解码出的原始字节。服务端严格验签，一次尝试即消费挑战。严禁复用邀请秘密。成功返回 `stage=pending`、`requestId` 和 `reviewUntil`，此时只等待服主决定。批准后同流另收 `stage=active`、`sessionId`、`requestId`、`instance`、`actions` 和 `expiresAt`，拒绝则收到 `rejected` 并关闭。
+3. 每次查询显式附同一实例和从 1 连续递增的 `seq`。成功返回 `data.seq` 与 `data.observation`。状态只投递游戏可达性和数值、玩家 HTTP 健康与状态码、两个单元的固定状态和资源计数。日志只返回 `events-only` 的等级和类别，`last` 为 1–50。错误使用 `ok=false` 和 `error.code`。活动期的 `scope_exceeded` 与 `invalid_limit` 消耗序号，可继续下一请求。未知字段、乱序、重复、超限帧、过期、状态异常或 worker 应答不合约时关闭。不得流水发送。
+
+### 时限、授权和恢复
+
+- 每 UID 同时只启动一个进程，设备仅接一次，服主监听 backlog 为 1。等待连接最多 30 秒，首帧最多等 15 秒。自 `hello` 起证明窗口最多 15 秒、待审最多 60 秒、申请时长 1–300 秒。会话截止取申请、主体授权、设备授权、批准时刻加批准时长四者最早值。阶段另有单调时钟检查。每连接同时最多一个在途读取，最多 64 个查询序号和 192 次事件处理。输入帧至多 2048 字节、应答 16384 字节，含 LF。读到首字节后限 2 秒收完，worker 总等待最多 16 秒，写入一次非阻塞完成，否则断开。服主 CLI 等待回复最多 4 秒。
+- 服主进程先取 P1 配置目录共享锁，再限时获取 P2A 身份锁，核验配对、入口、双修订号、授权时间、拒绝项、目标和批准范围。提交审计后再检查时限，在锁内仅尝试非阻塞派发或发送。worker 用本机受信进程送来的固定读取结构，禁止设备选路径、单元、命令或 UID。它在读取前后复核实例映射。返回时服主进程重新取锁和读库，再按本次查询校验字段和限额。设备撤销、主体禁用及重授生效后，旧连接的下一次请求或在途结果均被拒绝。撤销无法收回已写入内核发送队列的数据，也不强行停止在途 worker。
+- 沿用 P2A schema 1 和权限，无迁移。仅审计保留在线关联信息。`moss.auth.live.*` 使用原有 256 条历史，`target` 字符串内为 JSON，含连接、UID、序号和已确定的主体、设备、申请、实例、动作及会话关联 ID。服主进程另外向 stderr 输出脱敏事件，worker 保留原有 journal 路径。快照中的成功代表授权决定，不能证明对端已收包。状态或写入异常时不派发、不放行结果，快照不可写时查进程错误和可用的外部审计。不要记录设备流、签名、挑战或原始日志。
+- `review_required` 时重新核实当前 `show`。`stale_grant`、`stale_target`、`session_expired`、`worker_unavailable`、`configuration_busy` 等失败先核对授权、映射和 worker 版本，确认后重新连接、证明并审批。断开、拒绝、重启后禁止凭旧 ID 恢复。异常退出可能遗留 `/run/moss-read-UID`，遇到 `runtime_busy` 先确认旧进程已退出和目录归属，再人工处理该临时目录。正常退出自动移除端点。回退前结束所有 live 进程并按上文备份，恢复经审核的 P2A 程序，保留当前授权库与撤销记录，不恢复旧快照。安装器、常驻监听及 SSH 配置均无改动。
+
+### 在隔离 Linux 上复现
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/service-agent"
+cargo build --offline --locked -p mossctl --target x86_64-unknown-linux-musl --release
+ctl="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/mossctl"
+sudo bash tools/mossctl/deploy/test-auth.sh "$ctl"
+sudo bash tools/mossctl/deploy/test-live.sh "$ctl"
+```
+
+仅在可丢弃的 Linux 测试环境运行已审查的静态程序和脚本。需要 root、Bash、util-linux 的 unshare / mount / setpriv、coreutils、sed、OpenSSL 3、Perl 和 IO::Socket::UNIX、IPC::Open2、Socket。将 [test-live.sh](deploy/test-live.sh) 和 [test-live.pl](deploy/test-live.pl) 放在同一目录，始终由 Bash 脚本启动。必须允许独立挂载、PID、网络命名空间和私有 proc。脚本在执行程序前用 tmpfs 覆盖测试视图的 `/run`、`/etc`、`/var/lib`、`/tmp`，屏蔽 logger 和 systemctl，隔离失败立即退出。测试中的审计投递告警符合预期。
+
+验收使用两个临时密钥、两个非 root 设备进程、独立 root CLI、真实低权限 worker 和两个合成实例。脚本代替人手核对测试提案后调用服主命令。它模拟 socket activation 和 SSH 强制命令环境，不创建系统账户，不运行 sshd 或游戏。回环不可达、单元状态未知，事件来自合成日志。设备 UID 无法直读日志、配置或身份库，worker UID 可读日志，无法读取身份库或写配置。检查并发读取、越界零派发、空闲及在途撤销、设备隔离、立即重授、映射替换和临时损坏快照。此验收不证明真实 systemd 限制、SSH 登录、journal 留存或线上服务健康。

@@ -8,6 +8,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use std::{fs, sync::Barrier, thread};
 
+mod live;
+
 #[test]
 fn initialization_is_explicit_and_exclusive() {
     let dir = tempfile::tempdir().unwrap();
@@ -506,6 +508,10 @@ fn ssh_agent_cannot_use_management_commands_or_template_privileges() {
         "auth principals disable alice",
         "auth redeem",
         "auth sessions check s monitor.read survival",
+        "auth live serve 1234",
+        "auth live list 1234",
+        "auth live approve 1234 req digest monitor.read 20",
+        "auth live revoke 1234 session",
     ] {
         assert!(Command::parse(s).is_none());
     }

@@ -99,7 +99,7 @@ impl Proof {
     }
 }
 
-fn public_key(raw: &str) -> Result<VerifyingKey> {
+pub(super) fn public_key(raw: &str) -> Result<VerifyingKey> {
     let mut bytes = [0; 32];
     hex::decode_to_slice(raw, &mut bytes).map_err(|_| "invalid_proof")?;
     let key = VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid_proof")?;

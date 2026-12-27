@@ -162,6 +162,8 @@ with socket.socket(socket.AF_UNIX) as s:
         exchange(c, "logs --last 1", "access_denied")
         exchange(c, "agents list", "command_not_allowed")
         exchange(c, "auth status", "command_not_allowed")
+        exchange(c, "auth live list 65001", "command_not_allowed")
+        exchange(c, "auth live approve 65001 req digest monitor.read 60", "command_not_allowed")
         exchange(c, "auth requests approve test", "command_not_allowed")
         exchange(c, "restart " + allowed, "command_not_allowed")
         exchange(c, "help | echo moss-audit-canary", "command_not_allowed")

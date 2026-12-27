@@ -149,7 +149,7 @@ pub(super) struct Device {
     pub grant: Grant,
 }
 
-// References only. A session ID is never a login credential. No issuer in this phase.
+// No bearer credential. Live read-only sessions stay in the connection process.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Session {
@@ -233,6 +233,16 @@ impl State {
             .iter()
             .find(|s| s.session_id == id)
             .ok_or("session_not_found")?;
+        self.authorize_session(session, permission, target, now)
+    }
+
+    pub(super) fn authorize_session(
+        &self,
+        session: &Session,
+        permission: Permission,
+        target: Option<&str>,
+        now: u64,
+    ) -> Result<()> {
         let grants = self.session_grants(session, now)?;
         if grants.iter().any(|g| g.deny.contains(&permission)) {
             return Err("explicit_deny");

@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use zeroize::Zeroizing;
 
-const ROOT: &str = "/var/lib/moss-control-auth";
+pub(super) const ROOT: &str = "/var/lib/moss-control-auth";
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn clock() -> Result<u64> {
@@ -70,6 +70,11 @@ fn execute(args: &[&str]) -> Result<Reply> {
         if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
             return Err("unsafe_state");
         }
+    }
+    if let ["live", rest @ ..] = args {
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)
+            .map_err(|_| "private_io_unavailable")?;
+        return super::live::command(rest);
     }
     let input = if args == ["redeem"] {
         private_input()?

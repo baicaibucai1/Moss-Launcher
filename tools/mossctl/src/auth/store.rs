@@ -59,7 +59,21 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
 }
 
 impl Store {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn preflight(&self, clock: impl Fn() -> Result<u64>) -> Result<()> {
+        let lock = self.acquire(false, true)?;
+        let state = lock.read(clock()?)?;
+        if clock()? < state.last_seen {
+            return Err("clock_rollback");
+        }
+        Ok(())
+    }
+
     pub(super) fn lock(&self, initial: bool) -> Result<Transaction<'_>> {
+        self.acquire(initial, false)
+    }
+
+    pub(super) fn acquire(&self, initial: bool, bounded: bool) -> Result<Transaction<'_>> {
         let root = &self.0;
         if initial {
             #[cfg(target_os = "linux")]
@@ -90,7 +104,20 @@ impl Store {
             f
         };
         let lock = private_file(&root.join("lock"), initial)?;
-        lock.lock().map_err(|_| "lock_failed")?;
+        if bounded {
+            let start = std::time::Instant::now();
+            loop {
+                match lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_millis() < 500 => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    _ => return Err("lock_failed"),
+                }
+            }
+        } else {
+            lock.lock().map_err(|_| "lock_failed")?;
+        }
         Ok(Transaction {
             root,
             _lock: lock,
@@ -131,6 +158,10 @@ impl Transaction<'_> {
     }
 
     pub fn commit(self, state: State, growing: bool) -> Result<()> {
+        self.commit_locked(state, growing)
+    }
+
+    pub(super) fn commit_locked(&self, state: State, growing: bool) -> Result<()> {
         state.validate()?;
         let snapshot = Snapshot {
             sha256: checksum(&state)?,
