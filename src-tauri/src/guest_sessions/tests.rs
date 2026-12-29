@@ -1,3 +1,5 @@
+mod real_service;
+
 use super::*;
 use crate::{
     server_discovery::discover_with_state,

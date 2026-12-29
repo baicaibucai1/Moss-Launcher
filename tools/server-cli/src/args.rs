@@ -392,6 +392,10 @@ Usage:
   mossbridge-server pack --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server inspect --root <publish-dir> [--json]
   mossbridge-server serve --root <publish-dir> [--server-id <uuid>] [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>] [--accounts-dir <dir>] [--account-mode offline|managed|mixed]
+  mossbridge-server serve --experimental-guest-sessions <temp-dir> --bind 127.0.0.1 --port 0 --server-id <uuid>
+    Isolated loopback test only. Use a fresh moss-guest-* directory directly under the system temp directory.
+    Only guest-policy.json is allowed, with serverId, reservedNames and restrictedNames (arrays of synthetic names),
+    and optional ttlSeconds (1-600, default 600). No V1 routes, project configuration or forwarding.
 
 Build options:
   --name <name>                 Server display name

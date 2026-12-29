@@ -31,6 +31,12 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: Vec<String>) -> Result<()> {
+    // Select the isolated listener before project dispatch or V1 key lookup.
+    if arguments.first().is_some_and(|cmd| cmd == "serve")
+        && arguments[1..].iter().any(|arg| arg == serve::guest::FLAG)
+    {
+        return serve::guest::run(&arguments[1..]);
+    }
     if let Some((cmd, rest)) = arguments.split_first()
         && (matches!(
             cmd.as_str(),

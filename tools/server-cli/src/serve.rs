@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+pub(crate) mod guest;
 pub(crate) mod panel;
 pub(crate) mod traffic;
 
@@ -183,9 +184,22 @@ fn load_state(
 }
 
 fn serve_listener(listener: TcpListener, state: ServeState, stop: Arc<AtomicBool>) -> Result<()> {
+    dispatch_connections(listener, stop, MAX_CONNECTIONS, move |stream| {
+        if let Err(error) = handle_connection(stream, &state) {
+            eprintln!("request error: {error:#}");
+        }
+    })
+}
+
+fn dispatch_connections(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    max_connections: usize,
+    handle: impl Fn(TcpStream) + Send + Sync + 'static,
+) -> Result<()> {
     // No accept polling and no request backlog. Hand a socket directly to a
     // waiting worker, growing only when all workers are busy (e.g. large packs).
-    let state = Arc::new(state);
+    let handle = Arc::new(handle);
     let workers = Arc::new(AtomicUsize::new(0));
     let (dispatch, incoming) = crossbeam_channel::bounded::<TcpStream>(0);
     loop {
@@ -201,23 +215,21 @@ fn serve_listener(listener: TcpListener, state: ServeState, stop: Arc<AtomicBool
             Ok(()) => continue,
             Err(e) => e.into_inner(),
         };
-        if workers.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+        if workers.load(Ordering::Relaxed) >= max_connections {
             // A worker may still be returning from the previous request.
             let _ = dispatch.send_timeout(stream, Duration::from_millis(1));
             continue;
         }
         workers.fetch_add(1, Ordering::Relaxed);
         let guard = WorkerGuard(Arc::clone(&workers));
-        let state = Arc::clone(&state);
+        let handle = Arc::clone(&handle);
         let incoming = incoming.clone();
         let spawned = thread::Builder::new()
             .name("mossbridge-http".into())
             .spawn(move || {
                 let _guard = guard;
                 loop {
-                    if let Err(error) = handle_connection(stream, &state) {
-                        eprintln!("request error: {error:#}");
-                    }
+                    handle(stream);
                     match incoming.recv_timeout(WORKER_IDLE_TIMEOUT) {
                         Ok(next) => stream = next,
                         Err(_) => break,
@@ -1361,7 +1373,7 @@ fn send_home(
     )
 }
 
-fn open_logo(path: &Path) -> std::io::Result<File> {
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -1406,7 +1418,7 @@ fn send_logo(stream: &mut TcpStream, root: &Path, include_body: bool) -> Result<
     if is_link_or_reparse(&metadata) || !metadata.is_file() {
         return send_error(stream, 404, "not found", include_body);
     }
-    let Ok(file) = open_logo(&path) else {
+    let Ok(file) = open_no_follow(&path) else {
         return send_error(stream, 404, "not found", include_body);
     };
     let Ok(metadata) = file.metadata() else {

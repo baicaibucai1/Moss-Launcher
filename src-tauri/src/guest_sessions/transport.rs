@@ -119,6 +119,12 @@ fn parse(body: &[u8], clock: u64) -> Result<Credential, Failure> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LOGIN_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LOGOUT_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn login(
     origin: &str,
     player: &str,
@@ -131,6 +137,8 @@ pub(super) fn login(
         .header(ACCEPT, "application/json")
         .json(&serde_json::json!({"method":"guest", "playerName":player}));
     check()?;
+    #[cfg(test)]
+    LOGIN_SENDS.set(LOGIN_SENDS.get() + 1);
     let response = request.send().map_err(|_| Failure::Network)?;
     match response.status() {
         StatusCode::OK | StatusCode::CREATED => (),
@@ -169,12 +177,13 @@ pub(super) fn logout(
     if credential.expired() {
         return Err(Failure::Invalid);
     }
-    let response = client
+    let request = client
         .delete(url)
         .timeout(REQUEST_TIMEOUT)
-        .header(AUTHORIZATION, credential.value)
-        .send()
-        .map_err(|_| Failure::Network)?;
+        .header(AUTHORIZATION, credential.value);
+    #[cfg(test)]
+    LOGOUT_SENDS.set(LOGOUT_SENDS.get() + 1);
+    let response = request.send().map_err(|_| Failure::Network)?;
     if response.status() != StatusCode::NO_CONTENT {
         return Err(Failure::Invalid);
     }
