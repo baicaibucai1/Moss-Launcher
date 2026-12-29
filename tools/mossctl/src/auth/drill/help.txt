@@ -1,0 +1,16 @@
+Moss Service | 本机单实例更新演练 | 仅 Linux 本机服主 | 末尾可加 --json
+
+mossctl auth drill init                  显式建立独立任务库及合成样本，不启动监听
+mossctl auth drill serve UID             为专用非 root UID 接收一次设备提案
+mossctl auth drill list                  列出任务及期限
+mossctl auth drill status TASK           查询进度，不标为已查看
+mossctl auth drill show TASK             核对完整计划和 digest，记录本次查看
+mossctl auth drill approve TASK DIGEST   仅批准这份演练计划的一次复核
+mossctl auth drill reject TASK DIGEST    拒绝已查看的待审计划
+mossctl auth drill cancel TASK           取消待审或尚未消费的已批计划
+mossctl auth drill check TASK DIGEST     一次性复核。演练完成，未部署
+
+UID 取 1000–59999，不能是已登记的 Agent。主体与已配对设备均需 update.request。
+设备必须明确指定一个已登记实例、sandbox 渠道、demo-a 或 demo-b、幂等键及
+不超过 900 秒的绝对截止时间。断线后用原参数和新证明重试。无真实部署能力。
+TASK 和 DIGEST 分别取自 list 的 taskId 和 show 的 digest。详见 tools/mossctl/README.md。

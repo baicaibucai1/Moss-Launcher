@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod drill;
 mod ssh;
 pub(super) use ssh::device_ssh;
 
@@ -62,11 +63,13 @@ pub(super) fn observe(work: Work, config: &Config, audit: &mut Value) -> Result<
 }
 
 fn directory(uid: u32, ssh: bool) -> Result<PathBuf> {
+    runtime(uid, if ssh { "moss-ssh-read" } else { "moss-read" })
+}
+fn runtime(uid: u32, prefix: &'static str) -> Result<PathBuf> {
     let run = fs::symlink_metadata("/run").map_err(|_| IO)?;
     if !run.is_dir() || run.uid() != 0 || run.mode() & 0o022 != 0 {
         return Err("unsafe_runtime");
     }
-    let prefix = if ssh { "moss-ssh-read" } else { "moss-read" };
     Ok(PathBuf::from(format!("/run/{prefix}-{uid}")))
 }
 struct Endpoints(PathBuf);

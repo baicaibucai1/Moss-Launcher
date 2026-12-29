@@ -134,18 +134,25 @@ fn checksum(state: &State) -> Result<String> {
 }
 
 impl Transaction<'_> {
+    // Filenames are module constants, never command or device input. Both
+    // stores use the same ownership, file type and atomic replacement checks.
+    pub(super) fn read_private(&self, name: &'static str, max: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        private_file(&self.root.join(name), false)?
+            .take(max + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "state_unavailable")?;
+        if bytes.len() as u64 > max {
+            return Err("state_too_large");
+        }
+        Ok(bytes)
+    }
+
     pub fn read(&self, now: u64) -> Result<State> {
         if self.initial {
             return State::new(now);
         }
-        let mut bytes = Vec::new();
-        private_file(&self.root.join(SNAPSHOT), false)?
-            .take(MAX + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "state_unavailable")?;
-        if bytes.len() as u64 > MAX {
-            return Err("state_too_large");
-        }
+        let bytes = self.read_private(SNAPSHOT, MAX)?;
         let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "state_invalid")?;
         if snapshot.state.schema != super::SCHEMA {
             return Err("schema_unsupported");
@@ -171,13 +178,17 @@ impl Transaction<'_> {
         if bytes.len() as u64 > MAX || (growing && bytes.len() > GROWTH_LIMIT) {
             return Err("state_too_large");
         }
+        self.replace_private(SNAPSHOT, &bytes)
+    }
+
+    pub(super) fn replace_private(&self, name: &'static str, bytes: &[u8]) -> Result<()> {
         let mut tmp = NamedTempFile::new_in(self.root).map_err(|_| "commit_failed")?;
-        tmp.write_all(&bytes)
+        tmp.write_all(bytes)
             .and_then(|_| tmp.as_file().sync_all())
             .map_err(|_| "commit_failed")?;
         #[cfg(target_os = "linux")]
         private_file(tmp.path(), false)?;
-        let path = self.root.join(SNAPSHOT);
+        let path = self.root.join(name);
         if self.initial {
             tmp.persist_noclobber(path)
         } else {

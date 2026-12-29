@@ -1,6 +1,7 @@
 //! MS-P2A local identity store. This module has no listener or remote credential issuer.
 pub(crate) mod access;
 mod cli;
+pub(crate) mod drill;
 pub(crate) mod live;
 mod pairing;
 mod store;

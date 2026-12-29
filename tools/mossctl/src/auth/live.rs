@@ -2,11 +2,10 @@
 use super::{
     Audit, Result, State,
     access::{Entry, Permission, Session},
-    id, lower_hex, pairing,
+    id, lower_hex,
     store::Store,
 };
 use crate::policy::{Config, Instance};
-use ed25519_dalek::Signature;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -156,7 +155,7 @@ pub(crate) struct Work {
     pub query: Query,
 }
 
-fn hash(data: &impl Serialize) -> Result<String> {
+pub(super) fn hash(data: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(data).map_err(|_| "state_invalid")?,
     )))
@@ -439,20 +438,7 @@ impl Link {
             return Err("challenge_expired");
         }
         b.check(state, cfg, b.ceiling, now)?;
-        let d = state.device(&b.session.device_id)?;
-        let applicant = state
-            .invite(&d.invite_id)?
-            .applicant
-            .as_ref()
-            .ok_or("state_invalid")?;
-        if !lower_hex(signature, 128) {
-            return Err("invalid_proof");
-        }
-        let mut bytes = [0; 64];
-        hex::decode_to_slice(signature, &mut bytes).map_err(|_| "invalid_proof")?;
-        pairing::public_key(&applicant.public_key)?
-            .verify_strict(&msg, &Signature::from_bytes(&bytes))
-            .map_err(|_| "invalid_proof")?;
+        state.verify_device_proof(&b.session.device_id, &msg, signature)?;
         self.phase = Phase::Pending;
         self.deadline = Instant::now() + Duration::from_secs(b.review_until - now);
         Ok(json!({"stage":"pending","requestId":b.request,"reviewUntil":b.review_until}))

@@ -24,13 +24,13 @@ fn initialization_is_explicit_and_exclusive() {
 const READ: &str = "monitor.read,logs.read";
 const CREATE: &[&str] = &["invite", "create", "alice", "60", "survival", READ, "600"];
 
-struct Fixture {
+pub(super) struct Fixture {
     _dir: tempfile::TempDir,
-    store: Store,
+    pub(super) store: Store,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store(dir.path().join("auth"));
         let f = Self { _dir: dir, store };
@@ -57,12 +57,16 @@ impl Fixture {
         )
     }
 
-    fn ok(&self, args: &[&str]) -> Value {
+    pub(super) fn ok(&self, args: &[&str]) -> Value {
         self.at(args, &[], 100).data.unwrap()
     }
 
     fn issue(&self, key: u8) -> Value {
-        let result = self.at(CREATE, &[], 100);
+        self.issue_with(key, CREATE)
+    }
+
+    fn issue_with(&self, key: u8, args: &[&str]) -> Value {
+        let result = self.at(args, &[], 100);
         let normal = format!("{} {:?}", result.render(), result.events);
         let mut envelope: Value = serde_json::from_str(&result.delivery.unwrap().0).unwrap();
         assert_eq!(result.data.unwrap()["inviteId"], envelope["inviteId"]);
@@ -87,14 +91,20 @@ impl Fixture {
     }
 
     fn pair(&self, key: u8) -> String {
-        let request = self.redeem(&self.issue(key), 100).data.unwrap();
+        self.pair_with(key, READ)
+    }
+
+    pub(super) fn pair_with(&self, key: u8, permissions: &str) -> String {
+        let mut args = CREATE.to_vec();
+        args[5] = permissions;
+        let request = self.redeem(&self.issue_with(key, &args), 100).data.unwrap();
         let device = self.ok(&[
             "requests",
             "approve",
             field(&request, "inviteId"),
             field(&request["applicant"], "fingerprint"),
             "survival",
-            READ,
+            permissions,
             "500",
         ]);
         field(&device, "deviceId").to_owned()

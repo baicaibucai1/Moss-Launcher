@@ -54,6 +54,8 @@ pub(super) enum Entry {
     // Live only. No new entry can be restored from the offline session table.
     #[serde(skip_deserializing)]
     SshReadOnly,
+    #[serde(skip_deserializing)]
+    LocalDrill,
     Management,
 }
 
@@ -63,6 +65,7 @@ impl Entry {
             Self::ReadOnly | Self::SshReadOnly => {
                 matches!(permission, Permission::Monitor | Permission::Logs)
             }
+            Self::LocalDrill => permission == Permission::Request,
             Self::Management => true,
         }
     }

@@ -163,6 +163,30 @@ impl Invite {
 }
 
 impl State {
+    // Each issuing protocol constructs and consumes its own purpose-bound
+    // message. Only the approved public key and strict verifier are shared.
+    pub(super) fn verify_device_proof(
+        &self,
+        device_id: &str,
+        msg: &[u8],
+        signature: &str,
+    ) -> Result<()> {
+        let d = self.device(device_id)?;
+        let applicant = self
+            .invite(&d.invite_id)?
+            .applicant
+            .as_ref()
+            .ok_or("state_invalid")?;
+        if !lower_hex(signature, 128) {
+            return Err("invalid_proof");
+        }
+        let mut bytes = [0; 64];
+        hex::decode_to_slice(signature, &mut bytes).map_err(|_| "invalid_proof")?;
+        public_key(&applicant.public_key)?
+            .verify_strict(msg, &Signature::from_bytes(&bytes))
+            .map_err(|_| "invalid_proof")
+    }
+
     pub fn invite(&self, id: &str) -> Result<&Invite> {
         self.invites
             .iter()

@@ -1,6 +1,6 @@
 # Moss Service 服务端管理入口
 
-`mossctl` 是 [Moss Service 设计](../../docs/moss-service-design.md) 的 Linux 实现。它在现有 Minecraft 和 `mossbridge-server` 旁边工作。支持登记实例、查看状态和脱敏事件、授予或撤销 Agent 的只读权限、[本机管理身份与离线配对](#local-auth)、[本机单连接只读原型](#local-read)和[受限 SSH 只读试验](#ssh-read)。游戏进程、玩家协议、世界、发布目录和防火墙继续由原有系统管理。
+`mossctl` 是 [Moss Service 设计](../../docs/moss-service-design.md) 的 Linux 实现。它在现有 Minecraft 和 `mossbridge-server` 旁边工作。支持登记实例、查看状态和脱敏事件、授予或撤销 Agent 的只读权限、[本机管理身份与离线配对](#local-auth)、[本机单连接只读原型](#local-read)、[受限 SSH 只读试验](#ssh-read)和[本机单实例更新演练](#local-drill)。游戏进程、玩家协议、世界、发布目录和防火墙继续由原有系统管理。
 
 ## 运行路径
 
@@ -373,3 +373,101 @@ sudo bash tools/mossctl/deploy/test-transport.sh --cleanup-check "$ctl"
 | `--cleanup-check` | 在模拟传输待审、子进程和套接字仍存在时注入指定失败，外层仅在收到预期退出码 73 后判定成功 |
 
 所有模式在私有 tmpfs 中准备 `/run`、`/etc`、`/var/lib`、`/var/log`、`/tmp`、`/home` 和 `/root`，屏蔽 logger 与 systemctl。正常退出、失败或超时均随 PID 和挂载命名空间回收。使用不同 UID 的模拟设备、SSH 账户、P1 Agent 和真实 worker，模拟 socket activation 和服主人工核对。全套流程检查断连、重连、跨入口重放、超时、大帧、提前自批、拒批、两设备隔离、越界零派发及在途撤权。状态与日志来自模拟实例。P1 回归只模拟其强制命令环境。未验证真实 systemd、journal、游戏健康和外部 SSH 环境。
+
+<a name="local-drill"></a>
+
+## MS-P2C · 本机单实例更新申请与独立审批演练
+
+**默认关闭，仅演练。** 服主显式建立合成样本库，每次启动 `serve` 只接收一份申请。设备提交后可以退出。服主另开本机 CLI 核对计划、单独决定，之后可独立复核一次。演练只读策略、配对状态和合成样本，不访问实例目录，不连接 worker、执行器、systemd 或玩家服务。没有执行队列、常驻服务、网络端口、真实更新包、解压、启停、备份恢复或 Shell 操作。
+
+### 身份与权限
+
+| 参与方 | 操作和边界 |
+| --- | --- |
+| 服主 | 只有真实和有效 UID 都是 0 的本机 `mossctl auth drill` 进程可初始化、开放一次申请、查看或决定。服主仍是 P2A 的本机信任根。查看记录表明 root 调用过 `show`，无法证明人看过内容。系统无法识别同一自然人同时控制设备和 root，需分别保管凭据、分开操作和审查日志 |
+| 申请设备 | 服主在本次 `serve` 中选择专用常规 UID 1000–59999。每次检查排除策略里登记的所有 P1 Agent UID。设备还需持有已配对的 Ed25519 私钥。核验已批准配对、公钥指纹、主体与设备修订、启用状态、时间及两份授权的交集。两者均需允许 `update.request` 且无显式拒绝，只能指向一个已登记且获准的实例。即使有服务级授权，也不能省略目标 |
+| 只读入口 | P1、P2B 和 P2T 不接受演练指令或演练帧。旧会话 ID、只读签名、旧批准、`approval.decide` 和 `update.deploy` 均不能代替独立服主决定。演练不会签发会话或部署凭据。不要复用 SSH、worker、游戏或 sudo 账户，不要转发设备套接字 |
+
+### 服主操作顺序
+
+先按 [P2A](#local-auth) 登记主体，邀请并核对设备。在主体、邀请和设备批准三处都保留目标实例的 `update.request`。以下示例假定已登记 `survival`，专用设备 UID 为 51001。`--json` 输出一行，省略时缩进显示。只在隔离测试环境使用本阶段入口。
+
+```sh
+mossctl auth drill --help
+sudo mossctl auth drill init --json                  # 首次一次，只生成样本和空任务库
+sudo mossctl auth drill serve 51001 --json           # 终端一，前台接收一条连接
+
+# 设备按下节提交并断开。终端二由本机服主独立操作
+sudo mossctl auth drill list --json
+sudo mossctl auth drill status "$task" --json        # task 取自 taskId
+sudo mossctl auth drill show "$task" --json          # 逐项核对，取本次 digest
+sudo mossctl auth drill approve "$task" "$digest" --json
+# 如决定拒绝，改用以下命令
+# sudo mossctl auth drill reject "$task" "$digest" --json
+# 待审或已批且未消费时可取消
+# sudo mossctl auth drill cancel "$task" --json
+sudo mossctl auth drill check "$task" "$digest" --json
+sudo mossctl auth drill status "$task" --json
+```
+
+`list`、`status` 不会标记已查看。`show` 返回 `{task,plan,digest,decision}`，仅在待审期记录查看时间和对应摘要。核对用途、申请人和设备、服务与实例映射、两份材料、预期变更、风险、回退和截止时间后再决定。`approve` 和 `reject` 都要求同一任务且摘要与已查看的计划完全相等。收到 `review_required` 时重新核对，禁止自动取摘要审批。设备侧没有查看完整计划、批准、拒绝或复核的帧。
+
+### 本机设备协议
+
+设备只连 `/run/moss-drill-51001/device`。目录 root `0711`，套接字指定 UID `0600`。双方校验 `SO_PEERCRED`，设备应确认服务端 UID 为 0。监听等待 30 秒，接受后移除监听，首帧和证明各限 15 秒。每帧 UTF-8 JSONL，含 LF 的输入最多 2048 字节，输出最多 16384 字节。先等挑战，再提交一次证明。提前发送、半关闭、超限、未知字段、重复关键字和失序都会结束本次连接。等待输入时不持有事务锁。
+
+以下各行按收发顺序摘录。ID、时间、证明与摘要为占位示例，禁止把真实签名或挑战写入日志。
+
+```jsonl
+{"op":"propose","serviceId":"svc-…","deviceId":"dev-…","instance":"survival","channel":"sandbox","candidate":"demo-a","expiresAt":1900000300,"idempotencyKey":"0123456789abcdef0123456789abcdef"}
+{"ok":true,"data":{"stage":"challenge","messageHex":"…","proofUntil":1900000015}}
+{"op":"prove","signature":"…"}
+{"ok":true,"data":{"taskId":"drill-…","phase":"awaiting_approval","drillOnly":true,"deployed":false}}
+```
+
+1. `channel` 只取字符串 `sandbox`，`candidate` 只取 `demo-a` 或 `demo-b`。`expiresAt` 是不含端点的 Unix 秒，须晚于当前时间，最长 900 秒且不得超过任一授权截止。`idempotencyKey` 为客户端新生成的 32 位小写十六进制非秘密关联键，全库唯一。不接收客户端自报的摘要、UID、角色、路径、URL 或动作。
+2. 服务从私有样本计算提案。挑战的 `messageHex` 解码后是 **18 行 ASCII**，单 LF 分隔，末尾无 LF。顺序为 `moss-local-update-drill-v1`、`serviceId`、`principalId`、`deviceId`、`fingerprint`、`principalRevision`、`deviceRevision`、内核 UID、`update.request`、`instance`、`sandbox`、候选引用、`idempotencyKey`、`expiresAt`、计划摘要、签发时间、`proofUntil`、随机 nonce。数字为规范十进制，指纹、摘要、nonce 各 64 位小写十六进制。`proofUntil` 取签发后 15 秒和提案截止中较早者。
+3. 设备须核对用途、预置服务、配对信息、UID、权限修订、本人申请的所有字段、编码和时间窗，在设备端用配对私钥对完整原始字节签名。只送出 128 位小写十六进制 Ed25519 签名。服务每次连接只允许一次尝试，验签后重新计算全部绑定。挑战、签名和私钥不落任务库。
+4. 提交落盘后才回执。断线时如不确定结果，可在有效期内请服主重新启动同 UID 入口，使用原参数、原绝对截止和原键重新证明。相同摘要返回原任务及当前阶段，不重复创建或恢复批准。复用键但内容变化返回 `idempotency_conflict`。失效、过期或撤权后由服主按 ID 查询，重新申请需新键和新证明。
+
+### 计划、决定与未来 ServiceLink 只读视图
+
+`init` 在独立的 `/var/lib/moss-control-drill` 中创建 `baseline.json`、`demo-a.json` 和 `demo-b.json`。样本只含四个固定顺序的整数，紧凑 JSON，无尾换行。例如基线为 `{"schema":1,"revision":1,"rules":1,"assets":1}`。样本最多 256 字节，schema 固定为 1，其他值为 1–65535。候选的 revision 必须较高，rules 或 assets 至少一项有差异。额外字段、非规范编码、目录、链接或不可读文件均拒绝。不得将真实材料放入此目录。
+
+| 来源 | 展示和核对的字段 |
+| --- | --- |
+| `list[]`、`status` 或 `show.task` | `taskId` 为 `drill-` 加 32 位小写十六进制。展示 `phase, instance, createdAt, updatedAt, expiresAt, reviewedAt, decidedAt, consumedAt, result`。未发生的时间为 null。始终突出 `drillOnly=true`、`deployed=false` |
+| `show.plan` | `purpose, action, uid, principalId, principalRevision, deviceRevision, fingerprint`。`request` 含设备提案中除 `op` 外的全部字段。`mapping` 是服务根据完整实例登记计算的 SHA-256，隐藏具体路径、单元和端口 |
+| 材料与影响 | `baseline, candidate` 是解析后的样本，`baselineSha256, candidateSha256` 对应各自完整文件字节。`changes` 列出变化的计数项。`risk=simulated_restart_required` 模拟重启风险，`downtimeSeconds=0` 表示本次演练不停服。`rollback=discard_on_mismatch_keep_synthetic_baseline` 表示不一致时丢弃提案、保留合成基线 |
+| `show.digest`、`show.decision` | 摘要覆盖整个 `plan`。递归按 ASCII 键升序排列对象，数组保序，紧凑 UTF-8 JSON，无尾换行，计算 SHA-256 小写十六进制。`decision` 为 null 或 `{at,digest,approved}`。未来入口只展示经授权的投影，不根据摘要、任务 ID 或演练决定提供部署按钮 |
+
+### 状态、持久化与恢复
+
+| 状态 | 允许的下一步 |
+| --- | --- |
+| `awaiting_approval` | `show` 后可批准至 `approved` 或拒绝至 `denied`。也可直接取消至 `cancelled` |
+| `approved` | 仅可取消或由服主显式执行一次 `check`。重复批准拒绝，不自动开始复核 |
+| `checking` | 消费标记已原子落盘。在同一组锁内重读时钟和样本，按当前授权、修订和映射重新构造计划。成功落盘进入 `completed`，输出“演练完成，未部署”。进程中断后下一次事务只会转到 `interrupted` |
+| 其他终态 | 超时 `expired`，已观察到撤权、实例替换、材料改变或不可用等为 `invalidated`。所有终态均不可恢复批准。需要新演练时使用新键重新申请 |
+
+- **事务与撤权**。按 P1 配置目录共享锁、P2A 身份库独占锁、演练库独占锁的固定顺序获取。策略忙时直接失败，两个库各限约 500 毫秒等锁。身份库只读，保留 schema 1。每次演练事务重新检查未完成任务，等待审批、设备输入和 journal 投递时不占锁。无后台计时器或撤权推送。禁用主体、重新授权或吊销设备会改变修订，立即重授也无法使旧提案通过。映射和样本按当前内容复核，两个检查点之间原样改回的变化无法观察。维护时先取消任务，避免并发替换样本。
+- **存储**。演练目录 root `0700`，稳定的 `lock` 文件、样本和 `tasks.json` 均为 root `0600` 单链接普通文件。独立快照 schema 1，最多 1 MiB、128 个任务和最近 256 条审计。每次读写校验版本、校验和、服务 ID、计划摘要、查看和决定、时间与状态关系，重建并检查任务 ID 和全库幂等键唯一性。满库返回 `task_capacity`，保留原键、查询、决定及撤权，不自动删除终态或重置库。需由服主停用后审查归档，当前无在线扩容或清理指令。
+- **失败处理**。同目录临时文件先同步文件，再原子替换并同步目录。写入消费标记前失败不会开始复核。标记已落盘后即使终态写入失败也不再复用。收到 `commit_failed`、`commit_uncertain` 或丢失回包时先重新查 `status`，不要自动重试批准或复核。系统时间早于身份库或任务库已见时间会返回 `clock_rollback`。修正系统时钟后复查。损坏、丢失、权限不安全、服务不一致或不支持的版本均停止处理，保留现场人工核验。`init` 不覆盖已有目录。校验和不能防止受信 root 篡改或整体回滚快照，不要用旧备份覆盖已消费记录。
+- **审计**。`moss.auth.drill.*` 记录来源、主体或设备、关联目标、时间、结果和固定原因码。任务 ID 可关联冻结计划和决定。只在内核 UID 已核对的设备流发送挑战。私有库不存原始帧、证明、环境、玩家数据或私有路径。可落盘的业务事件随任务提交，非法帧、锁或存储失败等只能尽力投递 journal。`journalWarning=audit_delivery_failed` 表示外部投递失败，不能据此判断事务未提交。
+- **停用和回退**。停止发起 `serve`，等原前台进程退出，按 `list` 取消未消费的开放任务，必要时另用 P2A 吊销设备或禁用主体。异常遗留 `runtime_busy` 时由服主核实旧进程已退出和目录属主后人工处理相应的 `/run/moss-drill-UID`。保留最新身份、策略及演练记录，回退到已审查的 P2T 版本即可，无需迁移旧库、调整 SSH 或恢复游戏文件。演练批准永远不能导入未来真实执行器。
+
+### 隔离验收
+
+仅在可丢弃的 Linux 环境运行。把 [Bash 入口](deploy/test-drill.sh)、[设备与服主测试](deploy/test-drill.pl) 和 [配对助手](deploy/read-device.pl) 放在同一目录。需要 root、静态 musl 二进制、Bash、util-linux 的 unshare / mount / umount / setpriv、coreutils、sed、OpenSSL 3、Perl 及 File::Temp、IO::Socket::UNIX、IO::Select、IPC::Open2、Socket。需要可用的 PID、挂载和网络命名空间、私有 proc、tmpfs、只读绑定挂载，以及可供屏蔽的 `/usr/bin/logger` 和 `/usr/bin/systemctl`。不直接运行 Perl 文件。隔离步骤失败立即退出，无宿主模式。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/service-agent"
+cargo fmt --check -p mossctl
+cargo test --offline --locked -p mossctl -- --test-threads=1
+cargo clippy --offline --locked -p mossctl --all-targets -- -D warnings
+cargo build --offline --locked -p mossctl --target x86_64-unknown-linux-musl --release
+ctl="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/mossctl"
+sudo bash tools/mossctl/deploy/test-drill.sh "$ctl"
+```
+
+脚本在私有挂载中屏蔽宿主配置、授权库、运行目录和系统命令。两个临时非 root UID 独立配对并保管不同权限的密钥，真实 root CLI 进程模拟服主查看和决定。覆盖断线、旧证明、自批、越界、并发、过期、撤权重授、替换材料、真实只读挂载写入失败、状态损坏和满库。以只读实例挂载、哨兵校验和及 worker 套接字零连接检查无真实派发。另由 Rust 测试覆盖消费后中断、时钟回拨、重复索引等。CLI 进程重开模拟重启，未测试整机断电、真实 SSH、外部 journal 留存或线上实例。

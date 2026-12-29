@@ -23,6 +23,7 @@ mossctl auth ssh-read show UID REQUEST
 mossctl auth ssh-read approve UID REQUEST DIGEST ACTIONS TTL
 mossctl auth ssh-read reject UID REQUEST
 mossctl auth ssh-read revoke UID SESSION
+mossctl auth drill --help  (local synthetic update rehearsal, disabled by default)
 Experimental SSH device mode: dedicated UID 1000..59999, fixed device-ssh command.
 Pin the SHA-256 of the SSH host public key blob as 64 lowercase hex digits.
 Live only: UID is a dedicated non-root local user. TTL 1..300 seconds.
