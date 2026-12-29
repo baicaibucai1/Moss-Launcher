@@ -93,9 +93,7 @@ impl Config {
             || port == 0
             || !name(account)
             || account.len() > 32
-            || !account
-                .strip_prefix("moss-read-")
-                .is_some_and(|s| !s.is_empty())
+            || account.strip_prefix("moss-read-").is_none_or(str::is_empty)
             || account != enrollment.login
             || !(1000..=59999).contains(&enrollment.uid)
             || !host.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
