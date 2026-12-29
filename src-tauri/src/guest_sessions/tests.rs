@@ -1,3 +1,4 @@
+mod https;
 mod real_service;
 
 use super::*;
@@ -67,7 +68,7 @@ impl Drop for Mock {
         }
     }
 }
-fn wait_for(condition: impl Fn() -> bool) {
+fn wait_for(mut condition: impl FnMut() -> bool) {
     let until = Instant::now() + LIMIT;
     while !condition() {
         assert!(Instant::now() < until, "loopback test deadline");

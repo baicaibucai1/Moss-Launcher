@@ -51,6 +51,15 @@ pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result
                 )
             }
         })?;
+    validate_discovery_response(response, expected_server_id)
+}
+
+/// Check a received descriptor's status, media type, size, schema and identity.
+/// The caller is responsible for authenticating the transport before this step.
+pub fn validate_discovery_response(
+    response: reqwest::blocking::Response,
+    expected_server_id: Option<&str>,
+) -> Result<ServerDescriptor> {
     let status = response.status();
     if status != StatusCode::OK {
         let code = match status {

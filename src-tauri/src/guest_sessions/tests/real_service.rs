@@ -13,7 +13,7 @@ use std::{
 
 // The test thread owns all temporary directories and child guards; a stuck
 // operation cannot stop it from dropping them on a hard deadline.
-fn bounded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn bounded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     let worker = thread::spawn(move || {
         let _ = tx.send(work());
@@ -25,7 +25,7 @@ fn bounded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     result
 }
 
-struct Process {
+pub(super) struct Process {
     child: Child,
     origin: String,
     output: Option<thread::JoinHandle<bool>>,
@@ -53,7 +53,7 @@ impl Drop for Process {
     }
 }
 impl Process {
-    fn start(dir: &Path, id: &str, port: u16, guest: bool) -> Self {
+    pub(super) fn start(dir: &Path, id: &str, port: u16, guest: bool) -> Self {
         let exe = std::env::var_os("MOSS_PLAYER_SERVICE_BIN")
             .expect("set MOSS_PLAYER_SERVICE_BIN to the offline build");
         let mut cmd = Command::new(fs::canonicalize(exe).expect("missing player service build"));
@@ -128,11 +128,11 @@ impl Process {
             server_id: ID.into(),
         }
     }
-    fn port(&self) -> u16 {
+    pub(super) fn port(&self) -> u16 {
         self.origin.rsplit(':').next().unwrap().parse().unwrap()
     }
 }
-fn fixture(id: &str, ttl: u64) -> tempfile::TempDir {
+pub(super) fn fixture(id: &str, ttl: u64) -> tempfile::TempDir {
     let dir = tempfile::Builder::new()
         .prefix("moss-guest-")
         .tempdir()

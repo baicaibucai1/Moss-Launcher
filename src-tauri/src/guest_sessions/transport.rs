@@ -55,12 +55,25 @@ pub(super) fn allowed(origin: &str) -> bool {
     origin.starts_with("https://")
 }
 
-fn endpoint(origin: &str, path: &str) -> Result<(Client, Url), Failure> {
+#[cfg(test)]
+mod test_https;
+#[cfg(test)]
+pub(super) use test_https::TestHttps;
+
+fn endpoint(
+    #[cfg(test)] https: Option<&TestHttps>,
+    origin: &str,
+    path: &str,
+) -> Result<(Client, Url), Failure> {
     if !allowed(origin) {
         return Err(Failure::Source);
     }
     let mut url = Url::parse(origin).map_err(|_| Failure::Source)?;
     url.set_path(path);
+    #[cfg(test)]
+    if let Some(https) = https {
+        return Ok((https.client(origin)?.clone(), url));
+    }
     let local = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
         || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
         || url.host_str() == Some("localhost");
@@ -126,11 +139,17 @@ thread_local! {
 }
 
 pub(super) fn login(
+    #[cfg(test)] https: Option<&TestHttps>,
     origin: &str,
     player: &str,
     check: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Credential, Failure> {
-    let (client, url) = endpoint(origin, "/v2/sessions")?;
+    let (client, url) = endpoint(
+        #[cfg(test)]
+        https,
+        origin,
+        "/v2/sessions",
+    )?;
     let request = client
         .post(url)
         .timeout(REQUEST_TIMEOUT)
@@ -168,11 +187,17 @@ pub(super) fn login(
 }
 
 pub(super) fn logout(
+    #[cfg(test)] https: Option<&TestHttps>,
     origin: &str,
     credential: Credential,
     check: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let (client, url) = endpoint(origin, "/v2/sessions/current")?;
+    let (client, url) = endpoint(
+        #[cfg(test)]
+        https,
+        origin,
+        "/v2/sessions/current",
+    )?;
     check()?;
     if credential.expired() {
         return Err(Failure::Invalid);

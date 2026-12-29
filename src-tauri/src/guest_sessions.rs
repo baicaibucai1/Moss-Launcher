@@ -116,6 +116,8 @@ impl Phase {
 }
 
 pub(crate) struct Sessions {
+    #[cfg(test)]
+    https: Option<transport::TestHttps>,
     entries: Mutex<HashMap<String, Entry>>,
     // IPC tasks can start in a different order than they were sent. Keep a
     // bounded list of cancelled UI request IDs, including early cancellation.
@@ -125,6 +127,8 @@ pub(crate) struct Sessions {
 impl Default for Sessions {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            https: None,
             entries: Mutex::default(),
             cancelled: Mutex::default(),
             permits: Semaphore::new(transport::MAX_IN_FLIGHT),
@@ -166,13 +170,25 @@ fn policy(d: &ServerDescriptor) -> Result<(), Failure> {
     Ok(())
 }
 
+fn fetch_descriptor(
+    _state: &AppState,
+    origin: &str,
+    expected: Option<&str>,
+) -> anyhow::Result<ServerDescriptor> {
+    #[cfg(test)]
+    if let Some(https) = &_state.guest_sessions.https {
+        return https.discover(origin, expected);
+    }
+    launcher_core::discover_server(origin, expected)
+}
+
 // Explicit detection and re-confirmation can also observe a revoked capability.
 pub(crate) fn discover(
     state: &AppState,
     origin: &str,
     expected: Option<&str>,
 ) -> anyhow::Result<ServerDescriptor> {
-    let result = launcher_core::discover_server(origin, expected);
+    let result = fetch_descriptor(state, origin, expected);
     let invalidate = match &result {
         Ok(d) => policy(d).is_err(),
         Err(e) => !matches!(
@@ -221,8 +237,11 @@ impl Operation<'_> {
     }
     fn verify(&self) -> Result<(), Failure> {
         self.check()?;
-        let discovery =
-            launcher_core::discover_server(&self.source.origin, Some(&self.source.server_id));
+        let discovery = fetch_descriptor(
+            self.state,
+            &self.source.origin,
+            Some(&self.source.server_id),
+        );
         let d = discovery.map_err(|e| {
             if e.is::<launcher_core::server_discovery::ServerIdentityMismatch>() {
                 Failure::Identity
@@ -241,7 +260,13 @@ impl Operation<'_> {
                 .try_acquire()
                 .map_err(|_| Failure::Busy)?;
             self.verify()?;
-            let c = transport::login(&self.source.origin, &player, || self.check())?;
+            let c = transport::login(
+                #[cfg(test)]
+                self.state.guest_sessions.https.as_ref(),
+                &self.source.origin,
+                &player,
+                || self.check(),
+            )?;
             self.check()?;
             Ok(c)
         })();
@@ -287,7 +312,13 @@ impl Operation<'_> {
                 .try_acquire()
                 .map_err(|_| Failure::Busy)?;
             self.verify()?;
-            transport::logout(&self.source.origin, credential, || self.check())
+            transport::logout(
+                #[cfg(test)]
+                self.state.guest_sessions.https.as_ref(),
+                &self.source.origin,
+                credential,
+                || self.check(),
+            )
         })();
         let mut entries = self.state.guest_sessions.lock()?;
         if self.current(&entries) {
