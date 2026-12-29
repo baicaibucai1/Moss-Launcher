@@ -94,6 +94,9 @@ impl Command<'_> {
                     "localReadOnly":{"supported":cfg!(target_os="linux"),"enabledByDefault":false,
                     "scope":"oneConnection","requiresOwnerApproval":true,"maxSeconds":super::live::MAX_TTL,
                     "inspect":"auth live list UID"},
+                    "sshReadOnly":{"supported":cfg!(target_os="linux"),"enabledByDefault":false,
+                    "experimental":true,"requiresOwnerApproval":true,"scope":"oneConnection",
+                    "maxSeconds":super::live::MAX_TTL,"inspect":"auth ssh-read list UID"},
                     "remoteLogin":false,"credentialIssuance":false}),
                 )
             }

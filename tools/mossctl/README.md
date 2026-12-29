@@ -1,6 +1,6 @@
 # Moss Service 服务端管理入口
 
-`mossctl` 是 [Moss Service 设计](../../docs/moss-service-design.md) 的 Linux 实现。它在现有 Minecraft 和 `mossbridge-server` 旁边工作。支持登记实例、查看状态和脱敏事件、授予或撤销 Agent 的只读权限、[本机管理身份与离线配对](#local-auth)和[本机单连接只读原型](#local-read)。游戏进程、玩家协议、世界、发布目录和防火墙继续由原有系统管理。
+`mossctl` 是 [Moss Service 设计](../../docs/moss-service-design.md) 的 Linux 实现。它在现有 Minecraft 和 `mossbridge-server` 旁边工作。支持登记实例、查看状态和脱敏事件、授予或撤销 Agent 的只读权限、[本机管理身份与离线配对](#local-auth)、[本机单连接只读原型](#local-read)和[受限 SSH 只读试验](#ssh-read)。游戏进程、玩家协议、世界、发布目录和防火墙继续由原有系统管理。
 
 ## 运行路径
 
@@ -277,3 +277,99 @@ sudo bash tools/mossctl/deploy/test-live.sh "$ctl"
 仅在可丢弃的 Linux 测试环境运行已审查的静态程序和脚本。需要 root、Bash、util-linux 的 unshare / mount / setpriv、coreutils、sed、OpenSSL 3、Perl 和 IO::Socket::UNIX、IPC::Open2、Socket。将 [test-live.sh](deploy/test-live.sh) 和 [test-live.pl](deploy/test-live.pl) 放在同一目录，始终由 Bash 脚本启动。必须允许独立挂载、PID、网络命名空间和私有 proc。脚本在执行程序前用 tmpfs 覆盖测试视图的 `/run`、`/etc`、`/var/lib`、`/tmp`，屏蔽 logger 和 systemctl，隔离失败立即退出。测试中的审计投递告警符合预期。
 
 验收使用两个临时密钥、两个非 root 设备进程、独立 root CLI、真实低权限 worker 和两个合成实例。脚本代替人手核对测试提案后调用服主命令。它模拟 socket activation 和 SSH 强制命令环境，不创建系统账户，不运行 sshd 或游戏。回环不可达、单元状态未知，事件来自合成日志。设备 UID 无法直读日志、配置或身份库，worker UID 可读日志，无法读取身份库或写配置。检查并发读取、越界零派发、空闲及在途撤销、设备隔离、立即重授、映射替换和临时损坏快照。此验收不证明真实 systemd 限制、SSH 登录、journal 留存或线上服务健康。
+
+<a name="ssh-read"></a>
+
+## MS-P2T · 经受限 SSH 的单连接只读试验
+
+默认关闭。只提供独立的强制命令与临时 Unix 套接字。Moss 不监听 TCP，不安装 SSH 规则，不管理账户或防火墙。`auth status` 的 `sshReadOnly` 描述试验能力。`remoteLogin=false` 仍表示 Moss 没有自己的远程登录服务。只有服主启动的一次性进程能接受本次申请。安装、审查和联调由总工程师负责。
+
+### 职责与信任边界
+
+```text
+模拟设备 UID 51001  ── 临时 SSH 登录密钥 + 严格主机校验 ──→  隔离 sshd
+    │                                                       │
+    │ 配对私钥仅用于本地签名                           UID 52001 固定命令
+    │                                                mossctl device-ssh
+    │                                                       │ JSONL
+    └── SSH 同一通道收应答 ←────────── /run/moss-ssh-read-52001/device
+                                                            │
+服主本机 root CLI ── /run/moss-ssh-read-52001/owner ──→ root 服主进程
+                                                        │   └─ P2A 配对、审批、审计、撤权
+                                                        └─ /run/moss-control.sock
+                                                            └─ 低权限 worker 观察指定实例
+```
+
+- **设备**独立保存 SSH 主机公钥与 `serviceId`、主体、设备 ID 和配对指纹的对应关系。登录密钥和 P2A Ed25519 设备密钥独立。SSH 提供主机鉴别和加密，设备仍需证明已配对私钥的持有权。签名前必须核对申请，禁止盲签 `messageHex`。不传私钥、邀请秘密或可恢复会话的凭据。
+- **SSH 账户**使用独立 UID 和组，不属于 `moss-control`、`moss-svc`、游戏组或 sudo 组。禁止共享主目录、登录密钥、描述符和其他登录途径。采用 [独立模板](deploy/device-sshd.conf.example) 中的 `ForceCommand /usr/local/bin/mossctl device-ssh`，只接受公钥。以 root 维护登录密钥文件，建议限定 `restrict` 与来源。排查其他授权来源、环境变量注入、系统启动脚本及可写的 shell 初始化文件。登录 shell 必须能执行固定命令。使用 `sshd -t` 和 `sshd -T -C` 核对最终策略。模板不随安装器启用，不能与 P1 账户混用。
+- **强制命令**只接受无参数、无 PTY、无 `SSH_ORIGINAL_COMMAND` 的连接。服务端真实和有效 UID 必须相同，本试验限定常规账户 1000–59999，排除低位系统账户、高位动态账户及保留值。只根据内核 UID 构造设备路径，检查根目录、套接字类型、属主、模式及 root 对端。代理只解析并重编码 `hello / proof / status / logs`，没有 owner、worker、路径选择、转发或命令执行接口。设备主动发来的 UID、入口、角色、会话 ID、额外字段和其他动作均无效。
+- **服主进程**及审批 CLI 均要求真实和有效 UID 为 0。目录 root `0711`，`owner` 为 root `0600`，`device` 为指定 UID `0600`，接收后即移除设备监听。双方使用 `SO_PEERCRED`。启动及每次判定均排除策略中登记的 Agent UID。内核只能确认本机进程身份，不能证明某 UID 一定通过 sshd 进入。必须保护专用账户，同 UID 的其他本机进程也可能抢占这一次连接。SSH 主机指纹来自服主和设备独立预置，未使用 SSH 会话密钥导出或硬件远程证明。受信边界包括 root、sshd、强制命令、临时端点和设备密钥保管。
+- **授权与 worker**复用 P2B 的锁、配对公钥、双修订号、拒绝优先、实例映射、逐请求和回包前复核。`sshReadOnly` 仅允许本次批准的单实例读取，不能从离线会话表反序列化。只有 root 在授权事务内能派发固定结构到 worker，SSH 观察附 `ssh=true` 作为审计来源，本机帧保持原格式。worker 不接触身份库或签名，回包还要通过固定字段和事件投影检查。使用同版 broker 和 worker。
+
+### 服主操作和完整时序
+
+先完成 P2A 配对，独立核对设备公钥指纹。以下均为受信本地终端的示例。`host_pin` 是已核验的 SSH 主机公钥**二进制 blob** 的 SHA-256，64 位非全零小写十六进制。对隔离试验生成的 Ed25519 公钥文件，可用 `cut -d ' ' -f2 host.pub | base64 -d | sha256sum` 取第一列。它与设备原始 32 字节公钥的指纹分开保管。不得用连接时自报的值建立信任。
+
+```sh
+# 服主终端一，在现有受信会话内显式开放一次 SSH 设备申请
+sudo mossctl auth ssh-read serve 52001 "$host_pin" --json
+
+# 服主终端二，核对这次申请
+sudo mossctl auth ssh-read list 52001 --json
+sudo mossctl auth ssh-read show 52001 "$request" --json
+sudo mossctl auth ssh-read approve 52001 "$request" "$digest" monitor.read 60 --json
+# 如选择拒绝，以此替代 approve
+# sudo mossctl auth ssh-read reject 52001 "$request" --json
+# 撤销已批准的这一条连接
+sudo mossctl auth ssh-read revoke 52001 "$session" --json
+```
+
+1. `serve` 启动后等待一条连接。设备用临时独立 `known_hosts` 严格校验主机并打开无 PTY、无远程指令的 SSH 会话。主机未知、密钥变化或和预置服务绑定不一致时立即中止。测试客户端固定使用 `127.0.0.1`、`-F none`、`StrictHostKeyChecking=yes`、`GlobalKnownHostsFile=none`、`IdentitiesOnly=yes`、`IdentityAgent=none`，不从用户配置、默认身份或 agent 取密钥。
+2. 经固定命令送入与 [P2B](#local-read) 同格式的 `hello`。服主进程从配对表确定主体、指纹和授权，检查实例及申请，返回 `stage=challenge`、`messageHex` 和 `proofUntil`。解码后共 **19 行 ASCII**，逐行单 LF，末尾无 LF。第 1 行为 `moss-ssh-read-v1`，第 2–18 行完全沿用 P2B 顺序，第 19 行为 `hostKeySha256`。本机 `auth live` 仍只使用原有 18 行 `moss-local-read-v1` 及 `/run/moss-read-UID`，禁止转发本机套接字。
+3. 设备严格检查字段数量、编码、用途、主机、服务、主体、设备、指纹、修订、实例、动作、TTL 和时间，核对 `conn-`、`req-` 各带 32 位小写十六进制，映射及 nonce 各 64 位。Unix 秒用规范十进制。要求 `requestedAt ≤ 当前时间 < proofUntil`、`expiresAt ≤ requestedAt + ttl`，证明和审批截止分别取申请开始加 15 秒、60 秒与 `expiresAt` 的较早值。拒绝额外动作、错误来源和时钟异常。用配对密钥签名完整原始字节，发送 `proof`，当次挑战一次消费。验签后仅收到 `pending`，必须停发并等候第二条应答。
+4. 服主从 `list` 取 `proposal.requestId`。`show` 时检查 `entry=sshReadOnly`、`hostKeySha256`、服务、主体、设备、设备指纹、双修订号、实例、映射摘要、申请动作与期限。`digest` 是包含入口和主机指纹的完整提案按紧凑 serde_json 编码后计算的 SHA-256。仅同一进程查看过的申请可批准。使用 `approve UID REQUEST DIGEST ACTIONS TTL`，`ACTIONS` 取 `monitor.read`、`logs.read` 或 `monitor.read,logs.read` 且只能缩权。批准时长不得超过申请上限和剩余授权窗口。`reject` 关闭连接。设备端没有审批操作。
+5. `active` 包含 `entry`、`hostKeySha256`、`requestId`、`sessionId`、`instance`、`actions`、`expiresAt`。设备核对实际许可后，按同一实例、连续 `seq` 发起状态或脱敏事件读取，逐条等待结果。`sessionId` 只用于关联和本机撤销，不能用于恢复。中断重连必须重开一次入口，重新证明、查看及批准。
+
+下列片段按不同阶段摘录，ID 和摘要使用占位符，时间仅作示意。每行独立发送或接收。示例中服主把双项申请缩至状态读取，随后日志请求被拒。
+
+```jsonl
+{"op":"hello","serviceId":"svc-…","deviceId":"dev-…","instance":"survival","actions":"monitor.read,logs.read","ttl":180}
+{"ok":true,"data":{"stage":"challenge","messageHex":"…","proofUntil":1900000015}}
+{"op":"proof","signature":"…"}
+{"ok":true,"data":{"stage":"pending","requestId":"req-…","reviewUntil":1900000060}}
+{"ok":true,"data":{"stage":"active","entry":"sshReadOnly","hostKeySha256":"…","requestId":"req-…","sessionId":"ses-…","instance":"survival","actions":"monitor.read","expiresAt":1900000070}}
+{"op":"status","instance":"survival","seq":1}
+{"ok":true,"data":{"seq":1,"observation":{"instance":"survival","mode":"observe","game":{"reachable":false,"online":null,"max":null,"protocol":null,"latencyMs":null},"playerHttp":{"healthy":false,"status":null},"gameUnit":{"active":"unknown","restarts":null,"memoryBytes":null},"updateUnit":{"active":"unknown","restarts":null,"memoryBytes":null}}}}
+{"op":"logs","instance":"survival","seq":2,"last":2}
+{"ok":false,"error":{"code":"scope_exceeded"}}
+```
+
+### 限额、失败及恢复
+
+- 每个入口每 UID 一个前台进程，只接一次，不排队恢复。不同 UID 可以并发，服主和 worker 等待期间释放授权锁。连接等待 30 秒，首帧 15 秒，申请 1–300 秒，证明和待审窗口都从申请时刻起算。会话截止取主体、设备、申请和批准时长中的最早值。代理额外设 315 秒单调时钟上限，授权截止由服主进程执行。每连接 64 个连续查询序号、最多 192 次 broker 事件，一次一个在途请求。`last` 为 1–50。
+- UTF-8 JSONL，含 LF 的输入最多 2048 字节，应答最多 16384 字节。首字节后限 2 秒，worker 等待最多 16 秒，服主 CLI 等待 4 秒。写入仅尝试一次非阻塞发送，短写、背压、半关闭、EOF、提前输入、乱序和重复帧均结束本次通道。忽略任何被截断的尾帧。活动期 `scope_exceeded` 和 `invalid_limit` 消耗序号，可以继续。`rejected`、`invalid_proof`、`session_expired`、`device_revoked`、`stale_grant`、`deadline_expired` 等终止连接。`review_required` 要求服主重新核对本次 `show`。
+- 仅保留 P2A schema 1 的审计和身份，在线会话不落盘。审计目标含入口和关联 ID，SSH 设备来源 `ssh.device`，审批来源 `local.uid`，worker 标记 `ssh.readOnly`。代理不输出原始输入或调试正文。代理在送达 broker 前拒绝的错误可能只留下断开事件。不得录制设备流、挑战、签名、密钥、玩家数据或原始日志。SSH 服务自身的日志策略需另外核验。
+- **停止和回退**。待审用 `reject`，活动连接用 `revoke`，长期停用另吊销设备或禁用主体并撤销该账户 SSH 登录。撤销阻止后续请求与未通过最终复核的结果，无法追回已交给内核或 SSH 的字节。空闲撤销无推送，下一次请求拒绝或等到截止关闭。断线感知取决于 sshd 向子进程传递 EOF，网络静默时仍由截止时间兜底。等待前台进程退出，不再执行 `serve` 即保持关闭。异常退出若报 `runtime_busy`，先核实旧进程、目录归属和路径，再人工处理对应 `/run/moss-ssh-read-UID`。回退时停用专用模板与登录授权，结束在线连接，恢复审核过的 P2B 二进制，保留当前身份库、策略和最新吊销记录。无需迁移或恢复历史快照。
+- **未来 ServiceLink 接口**。独立实现受信主机与服务绑定的保存、核对及换钥流程，系统密钥库签名接口，严格的挑战解析和时间检查，展示审批等待、实际授权和期限，单请求读写、错误分类、取消与断线重证。样例只接受测试程序生成的精确 JSON 编码顺序，正式客户端应严格解析对象并拒绝重复、额外字段。尚无图形界面、管理证书、HTTPS、自动重连授权或写入执行器。
+
+### 在可丢弃的 Linux 上隔离验收
+
+将 [test-transport.sh](deploy/test-transport.sh)、[test-transport.pl](deploy/test-transport.pl)、[无图形设备样例](deploy/read-device.pl) 和 [模板](deploy/device-sshd.conf.example) 放在同一目录。只从 Bash 包装脚本启动。依赖 P2B 验收工具、GNU coreutils、Perl 的 IO::Socket::INET、File::Temp、POSIX。真实回环模式额外需要 iproute2 及已安装的 OpenSSH 客户端、ssh-keygen、支持 `-i` 的 sshd。需要 root、私有挂载、网络、PID 命名空间和私有 proc，任一步不可用就失败退出，禁止改为宿主网络或关闭对端身份检查。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/service-agent"
+cargo build --offline --locked -p mossctl --target x86_64-unknown-linux-musl --release
+ctl="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/mossctl"
+sudo bash tools/mossctl/deploy/test-transport.sh --loopback-ssh "$ctl"
+# 以下两条独立选择，不计入真实 SSH 联调
+sudo bash tools/mossctl/deploy/test-transport.sh --pipes "$ctl"
+sudo bash tools/mossctl/deploy/test-transport.sh --cleanup-check "$ctl"
+```
+
+| 模式 | 实际覆盖 |
+| --- | --- |
+| `--loopback-ssh` | 临时 sshd 配置和合成账户，只启用隔离网络的 lo。逐连接在 `127.0.0.1` 分配临时端口，用 `sshd -i` 处理单条连接。验证最终强制命令策略、错误主机密钥拒绝及全套设备流程。缺少 OpenSSH 时退出 3，无自动降级 |
+| `--pipes` | 通过 Unix socketpair 模拟 SSH 字节流。检查主机指纹绑定、真实强制命令、独立审批和设备签名，不包含 SSH 握手或主机密钥认证 |
+| `--cleanup-check` | 在模拟传输待审、子进程和套接字仍存在时注入指定失败，外层仅在收到预期退出码 73 后判定成功 |
+
+所有模式在私有 tmpfs 中准备 `/run`、`/etc`、`/var/lib`、`/var/log`、`/tmp`、`/home` 和 `/root`，屏蔽 logger 与 systemctl。正常退出、失败或超时均随 PID 和挂载命名空间回收。使用不同 UID 的模拟设备、SSH 账户、P1 Agent 和真实 worker，模拟 socket activation 和服主人工核对。全套流程检查断连、重连、跨入口重放、超时、大帧、提前自批、拒批、两设备隔离、越界零派发及在途撤权。状态与日志来自模拟实例。P1 回归只模拟其强制命令环境。未验证真实 systemd、journal、游戏健康和外部 SSH 环境。

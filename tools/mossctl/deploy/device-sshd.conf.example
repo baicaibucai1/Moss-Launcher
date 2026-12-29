@@ -1,0 +1,20 @@
+# Manual review only. Separate group, homes, keys and UIDs from P1/worker.
+# Require global PermitUserEnvironment no, no AcceptEnv/alternate key sources
+# for these accounts. Verify the effective configuration with sshd -T -C.
+Match Group moss-ssh-device
+    AuthenticationMethods publickey
+    PubkeyAuthentication yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AuthorizedKeysFile /etc/moss-device-keys/%u
+    ForceCommand /usr/local/bin/mossctl device-ssh
+    DisableForwarding yes
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitUserRC no
+    PermitTunnel no
+    MaxSessions 1
+Match all

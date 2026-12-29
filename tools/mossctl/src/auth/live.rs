@@ -19,6 +19,41 @@ const PROOF_SECONDS: u64 = 15;
 const REVIEW_SECONDS: u64 = 60;
 const MAX_LOGS: u16 = 50;
 
+// Fixed by the local owner. Never deserialize an origin from a device frame.
+pub(crate) enum Origin {
+    Local,
+    Ssh { host_key_sha256: String },
+}
+
+impl Origin {
+    pub(crate) fn ssh(pin: &str) -> Result<Self> {
+        if !lower_hex(pin, 64) || pin.bytes().all(|c| c == b'0') {
+            return Err("invalid_host_key");
+        }
+        Ok(Self::Ssh {
+            host_key_sha256: pin.into(),
+        })
+    }
+    fn entry(&self) -> Entry {
+        match self {
+            Self::Local => Entry::ReadOnly,
+            Self::Ssh { .. } => Entry::SshReadOnly,
+        }
+    }
+    fn describe(&self, mut v: Value) -> Value {
+        if let Self::Ssh { host_key_sha256 } = self {
+            v["entry"] = json!(self.entry());
+            v["hostKeySha256"] = json!(host_key_sha256);
+        }
+        v
+    }
+}
+
+// Restrict this experiment to regular accounts, excluding system/dynamic UIDs.
+pub(crate) fn ssh_uid(uid: u32) -> bool {
+    (1000..=59999).contains(&uid)
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Reads {
     #[serde(rename = "monitor.read")]
@@ -36,7 +71,7 @@ impl Reads {
 }
 
 // Keep the device, owner and worker grammars separate. No free-form command or role.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(
     tag = "op",
     rename_all = "camelCase",
@@ -114,6 +149,8 @@ impl Query {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Work {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh: bool,
     pub instance: String,
     pub mapping: String,
     pub query: Query,
@@ -204,7 +241,9 @@ impl Binding {
     fn check(&self, state: &State, cfg: &Config, actions: Reads, now: u64) -> Result<()> {
         let s = &self.session;
         let d = state.device(&s.device_id)?;
-        if d.fingerprint != self.fingerprint || !matches!(s.entry, Entry::ReadOnly) {
+        if d.fingerprint != self.fingerprint
+            || !matches!(s.entry, Entry::ReadOnly | Entry::SshReadOnly)
+        {
             return Err("access_denied");
         }
         target(cfg, &self.instance, &self.mapping)?;
@@ -219,17 +258,19 @@ impl Binding {
         Ok(())
     }
 
-    fn view(&self) -> Value {
+    fn view(&self, origin: &Origin) -> Value {
         let s = &self.session;
-        json!({"requestId":self.request,"serviceId":s.service_id,"principalId":s.principal_id,
+        origin.describe(
+            json!({"requestId":self.request,"serviceId":s.service_id,"principalId":s.principal_id,
             "deviceId":s.device_id,"fingerprint":self.fingerprint,"instance":self.instance,
-            "mapping":self.mapping,"actions":self.ceiling,"entry":"readOnly",
+            "mapping":self.mapping,"actions":self.ceiling,"entry":s.entry,
             "principalRevision":s.principal_revision,"deviceRevision":s.device_revision,
             "requestedAt":s.starts_at,"maxSeconds":self.ttl,"expiresAt":s.expires_at,
-            "reviewUntil":self.review_until})
+            "reviewUntil":self.review_until}),
+        )
     }
 
-    fn message(&self, connection: &str, nonce: &str) -> Vec<u8> {
+    fn message(&self, origin: &Origin, connection: &str, nonce: &str) -> Vec<u8> {
         let s = &self.session;
         // ASCII fields with constrained alphabets. No input may contain a line break.
         let actions = match self.ceiling {
@@ -237,8 +278,12 @@ impl Binding {
             Reads::Logs => "logs.read",
             Reads::Both => "monitor.read,logs.read",
         };
-        [
-            "moss-local-read-v1",
+        let purpose = match origin {
+            Origin::Local => "moss-local-read-v1",
+            Origin::Ssh { .. } => "moss-ssh-read-v1",
+        };
+        let mut message = [
+            purpose,
             &s.service_id,
             &s.principal_id,
             &s.device_id,
@@ -257,12 +302,17 @@ impl Binding {
             &s.expires_at.to_string(),
             nonce,
         ]
-        .join("\n")
-        .into_bytes()
+        .join("\n");
+        if let Origin::Ssh { host_key_sha256 } = origin {
+            message.push('\n');
+            message.push_str(host_key_sha256);
+        }
+        message.into_bytes()
     }
 }
 
 pub(crate) struct Link {
+    origin: Origin,
     uid: u32,
     connection: String,
     phase: Phase,
@@ -275,11 +325,19 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    #[cfg(test)]
     pub(crate) fn new(uid: u32) -> Result<Self> {
-        if matches!(uid, 0 | 65534 | u32::MAX) {
+        Self::open(uid, Origin::Local)
+    }
+
+    pub(crate) fn open(uid: u32, origin: Origin) -> Result<Self> {
+        if matches!(uid, 0 | 65534 | u32::MAX)
+            || (matches!(origin, Origin::Ssh { .. }) && !ssh_uid(uid))
+        {
             return Err("access_denied");
         }
         Ok(Self {
+            origin,
             uid,
             connection: id("conn")?,
             phase: Phase::New,
@@ -346,7 +404,7 @@ impl Link {
             viewed: false,
             session: Session {
                 session_id: id("ses")?,
-                entry: Entry::ReadOnly,
+                entry: self.origin.entry(),
                 service_id: state.service_id.clone(),
                 principal_id: p.principal_id.clone(),
                 device_id: d.device_id.clone(),
@@ -364,7 +422,7 @@ impl Link {
         b.check(state, cfg, actions, now)?;
         let mut random = [0; 32];
         getrandom::fill(&mut random).map_err(|_| "random_unavailable")?;
-        let msg = b.message(&self.connection, &hex::encode(random));
+        let msg = b.message(&self.origin, &self.connection, &hex::encode(random));
         let reply =
             json!({"stage":"challenge","messageHex":hex::encode(&msg),"proofUntil":b.proof_until});
         self.deadline = Instant::now() + Duration::from_secs(b.proof_until - now);
@@ -414,15 +472,15 @@ impl Link {
         match owner {
             Owner::List {} => {
                 if pending {
-                    Ok(json!([{"stage":"pending","proposal":b.view()}]))
+                    Ok(json!([{"stage":"pending","proposal":b.view(&self.origin)}]))
                 } else {
                     Ok(
-                        json!([{"stage":"active","session":b.session,"instance":b.instance,"actions":self.approved}]),
+                        json!([self.origin.describe(json!({"stage":"active","session":b.session,"instance":b.instance,"actions":self.approved}))]),
                     )
                 }
             }
             Owner::Show { request } if pending && b.request == request => {
-                let view = b.view();
+                let view = b.view(&self.origin);
                 let digest = hash(&view)?;
                 b.viewed = true;
                 Ok(json!({"proposal":view,"digest":digest}))
@@ -433,7 +491,7 @@ impl Link {
                 actions,
                 ttl,
             } if pending && b.request == request => {
-                if !b.viewed || hash(&b.view())? != digest {
+                if !b.viewed || hash(&b.view(&self.origin))? != digest {
                     return Err("review_required");
                 }
                 if !b.ceiling.covers(actions) || ttl == 0 || ttl > b.ttl {
@@ -445,19 +503,23 @@ impl Link {
                 self.approved = Some(actions);
                 self.phase = Phase::Active;
                 self.deadline = Instant::now() + Duration::from_secs(b.session.expires_at - now);
-                Ok(
+                Ok(self.origin.describe(
                     json!({"stage":"active","sessionId":b.session.session_id,"requestId":b.request,
                     "instance":b.instance,"actions":actions,"expiresAt":b.session.expires_at}),
-                )
+                ))
             }
             Owner::Reject { request } if pending && b.request == request => {
                 self.phase = Phase::Closed;
-                Ok(json!({"stage":"rejected","requestId":request}))
+                Ok(self
+                    .origin
+                    .describe(json!({"stage":"rejected","requestId":request})))
             }
             Owner::Revoke { session } if active && b.session.session_id == session => {
                 self.phase = Phase::Revoked;
                 b.session.revoked_at = Some(now);
-                Ok(json!({"stage":"revoked","sessionId":session}))
+                Ok(self
+                    .origin
+                    .describe(json!({"stage":"revoked","sessionId":session})))
             }
             _ => Err("invalid_stage"),
         }
@@ -487,6 +549,7 @@ impl Link {
         b.check(state, cfg, query.actions(), now)?;
         self.flight = Some(query);
         Ok(Effect::Dispatch(Work {
+            ssh: b.session.entry == Entry::SshReadOnly,
             instance: b.instance.clone(),
             mapping: b.mapping.clone(),
             query,
@@ -507,6 +570,9 @@ impl Link {
             return Err("deadline_expired");
         }
         if let Some(b) = &self.binding {
+            if b.session.entry != self.origin.entry() {
+                return Err("entry_denied");
+            }
             if self.pending() && now >= b.review_until {
                 return Err("approval_expired");
             }
@@ -543,7 +609,7 @@ impl Link {
     }
 
     fn audit(&self, now: u64, owner: bool, action: &str, reason: &str) -> Audit {
-        let mut context = json!({"connectionId":self.connection,"uid":self.uid,"seq":self.seq});
+        let mut context = self.origin.describe(json!({"connectionId":self.connection,"uid":self.uid,"seq":self.seq,"entry":self.origin.entry()}));
         if let Some(b) = &self.binding {
             context["requestId"] = json!(b.request);
             context["principalId"] = json!(b.session.principal_id);
@@ -556,7 +622,11 @@ impl Link {
         }
         let mut a = Audit::new(&format!("live.{action}"), now, &context.to_string(), reason);
         if !owner {
-            a.source = "local.device".into();
+            a.source = match self.origin {
+                Origin::Local => "local.device",
+                Origin::Ssh { .. } => "ssh.device",
+            }
+            .into();
             a.actor = if matches!(self.phase, Phase::New | Phase::Challenge) {
                 format!("uid-{}", self.uid)
             } else {

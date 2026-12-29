@@ -254,6 +254,10 @@ fn console(machine: bool) -> Result<bool> {
 }
 
 pub fn run(args: &[String]) -> Result<bool> {
+    if args.first().is_some_and(|a| a == "device-ssh") {
+        // Never fall through to the P1 command parser, even with extra arguments.
+        return Ok(live::device_ssh(args.len() == 1));
+    }
     if args == ["worker"] {
         return serve();
     }

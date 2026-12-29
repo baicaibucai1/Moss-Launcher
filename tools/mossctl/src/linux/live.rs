@@ -3,7 +3,7 @@ use super::{SOCKET, admin, config_file, identity::ROOT, now};
 use crate::{
     auth::{
         Reply, Store,
-        live::{Effect, Frame, Input, Link, Owner, Query, Work},
+        live::{Effect, Frame, Input, Link, Origin, Owner, Query, Work, ssh_uid},
     },
     policy::Config,
 };
@@ -25,6 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod ssh;
+pub(super) use ssh::device_ssh;
+
 type Result<T> = std::result::Result<T, &'static str>;
 const IO: &str = "ipc_unavailable";
 const LIMIT: usize = 2048;
@@ -42,7 +45,11 @@ fn clock() -> Result<u64> {
 // no credential access. Even the root transport must pin a registered mapping.
 pub(super) fn observe(work: Work, config: &Config, audit: &mut Value) -> Result<Value> {
     let i = work.resolve(config)?;
-    audit["actor"] = json!("local.readOnly");
+    audit["actor"] = json!(if work.ssh {
+        "ssh.readOnly"
+    } else {
+        "local.readOnly"
+    });
     audit["instance"] = json!(i.id);
     audit["action"] = json!(work.query.action());
     eprintln!("{}", json!({"begin":audit}));
@@ -54,8 +61,13 @@ pub(super) fn observe(work: Work, config: &Config, audit: &mut Value) -> Result<
     Ok(data)
 }
 
-fn directory(uid: u32) -> PathBuf {
-    PathBuf::from(format!("/run/moss-read-{uid}"))
+fn directory(uid: u32, ssh: bool) -> Result<PathBuf> {
+    let run = fs::symlink_metadata("/run").map_err(|_| IO)?;
+    if !run.is_dir() || run.uid() != 0 || run.mode() & 0o022 != 0 {
+        return Err("unsafe_runtime");
+    }
+    let prefix = if ssh { "moss-ssh-read" } else { "moss-read" };
+    Ok(PathBuf::from(format!("/run/{prefix}-{uid}")))
 }
 struct Endpoints(PathBuf);
 impl Drop for Endpoints {
@@ -113,7 +125,7 @@ fn send(mut s: &UnixStream, v: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn device_ready(s: &UnixStream, require_idle: bool) -> Result<()> {
+fn device_ready(s: &impl std::os::fd::AsFd, require_idle: bool) -> Result<()> {
     let mut fd = [PollFd::new(s, PollFlags::IN | PollFlags::RDHUP)];
     poll(&mut fd, Some(&Duration::ZERO.try_into().map_err(|_| IO)?)).map_err(|_| IO)?;
     let flags = fd[0].revents();
@@ -166,7 +178,12 @@ fn success(data: Value) -> Value {
     json!({"ok":true,"data":data})
 }
 
-fn parse(args: &[&str]) -> Result<(u32, Option<Owner>)> {
+enum Operation {
+    Serve(Origin),
+    Control(Owner),
+}
+
+fn parse(args: &[&str], ssh: bool) -> Result<(u32, Operation)> {
     let [op, uid, rest @ ..] = args else {
         return Err("invalid_arguments");
     };
@@ -174,75 +191,83 @@ fn parse(args: &[&str]) -> Result<(u32, Option<Owner>)> {
         .parse::<u32>()
         .ok()
         .filter(|u| !matches!(*u, 0 | 65534 | u32::MAX))
+        .filter(|u| !ssh || ssh_uid(*u))
         .ok_or("invalid_uid")?;
+    if *op == "serve" {
+        let origin = match (ssh, rest) {
+            (true, [pin]) => Origin::ssh(pin)?,
+            (false, []) => Origin::Local,
+            _ => return Err("invalid_arguments"),
+        };
+        return Ok((uid, Operation::Serve(origin)));
+    }
     let cmd = match (*op, rest) {
-        ("serve", []) => None,
-        ("list", []) => Some(Owner::List {}),
-        ("show", [id]) => Some(Owner::Show {
+        ("list", []) => Owner::List {},
+        ("show", [id]) => Owner::Show {
             request: id.to_string(),
-        }),
-        ("approve", [id, digest, actions, ttl]) => Some(Owner::Approve {
+        },
+        ("approve", [id, digest, actions, ttl]) => Owner::Approve {
             request: id.to_string(),
             digest: digest.to_string(),
             actions: serde_json::from_value(json!(actions)).map_err(|_| "invalid_permission")?,
             ttl: ttl.parse().map_err(|_| "invalid_ttl")?,
-        }),
-        ("reject", [id]) => Some(Owner::Reject {
+        },
+        ("reject", [id]) => Owner::Reject {
             request: id.to_string(),
-        }),
-        ("revoke", [id]) => Some(Owner::Revoke {
+        },
+        ("revoke", [id]) => Owner::Revoke {
             session: id.to_string(),
-        }),
+        },
         _ => return Err("invalid_arguments"),
     };
-    Ok((uid, cmd))
+    Ok((uid, Operation::Control(cmd)))
 }
 
-pub(super) fn command(args: &[&str]) -> Result<Reply> {
-    let (uid, cmd) = parse(args)?;
-    let run = fs::symlink_metadata("/run").map_err(|_| IO)?;
-    if !run.is_dir() || run.uid() != 0 || run.mode() & 0o022 != 0 {
-        return Err("unsafe_runtime");
-    }
-    let data = if let Some(op) = cmd {
-        let s = connect(&directory(uid).join("owner"))?;
-        send(&s, &op)?;
-        let response: Value = receive(&s, after(4), RESPONSE)?;
-        if response["ok"] != true {
-            let code = response["error"]["code"].as_str().unwrap_or_default();
-            return Err([
-                "invalid_stage",
-                "review_required",
-                "scope_exceeded",
-                "disconnected",
-                "approval_expired",
-                "stale_target",
-                "stale_grant",
-                "principal_disabled",
-                "device_revoked",
-                "session_expired",
-                "access_denied",
-                "state_invalid",
-                "state_unavailable",
-                "unsafe_state",
-                "commit_failed",
-                "commit_uncertain",
-                "lock_failed",
-                "deadline_expired",
-                "configuration_unavailable",
-                "agent_restricted",
-                "grant_expired",
-                "configuration_busy",
-                "explicit_deny",
-            ]
-            .into_iter()
-            .find(|c| *c == code)
-            .unwrap_or("owner_request_denied"));
+pub(super) fn command(args: &[&str], ssh: bool) -> Result<Reply> {
+    let (uid, cmd) = parse(args, ssh)?;
+    let dir = directory(uid, ssh)?;
+    let data = match cmd {
+        Operation::Control(op) => {
+            let s = connect(&dir.join("owner"))?;
+            send(&s, &op)?;
+            let response: Value = receive(&s, after(4), RESPONSE)?;
+            if response["ok"] != true {
+                let code = response["error"]["code"].as_str().unwrap_or_default();
+                return Err([
+                    "invalid_stage",
+                    "review_required",
+                    "scope_exceeded",
+                    "disconnected",
+                    "approval_expired",
+                    "stale_target",
+                    "stale_grant",
+                    "principal_disabled",
+                    "device_revoked",
+                    "session_expired",
+                    "access_denied",
+                    "state_invalid",
+                    "state_unavailable",
+                    "unsafe_state",
+                    "commit_failed",
+                    "commit_uncertain",
+                    "lock_failed",
+                    "deadline_expired",
+                    "configuration_unavailable",
+                    "agent_restricted",
+                    "grant_expired",
+                    "configuration_busy",
+                    "explicit_deny",
+                ]
+                .into_iter()
+                .find(|c| *c == code)
+                .unwrap_or("owner_request_denied"));
+            }
+            response["data"].clone()
         }
-        response["data"].clone()
-    } else {
-        serve(uid)?;
-        json!({"stage":"closed"})
+        Operation::Serve(origin) => {
+            serve(uid, dir, origin)?;
+            json!({"stage":"closed"})
+        }
     };
     Ok(Reply {
         data: Ok(data),
@@ -389,13 +414,12 @@ impl Broker {
     }
 }
 
-fn serve(uid: u32) -> Result<()> {
+fn serve(uid: u32, dir: PathBuf, origin: Origin) -> Result<()> {
     if acquire_config()?.1.agents.iter().any(|a| a.uid == uid) {
         return Err("agent_restricted");
     }
     let store = Store(ROOT.into());
     store.preflight(clock)?;
-    let dir = directory(uid);
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
@@ -412,7 +436,7 @@ fn serve(uid: u32) -> Result<()> {
     drop(listener);
     fs::remove_file(&device_path).map_err(|_| IO)?;
     let mut broker = Broker {
-        link: Link::new(uid)?,
+        link: Link::open(uid, origin)?,
         owner,
         device,
         worker: None,
@@ -498,10 +522,16 @@ mod tests {
     #[test]
     fn owner_and_worker_grammars_are_not_command_transports() {
         for uid in ["0", "65534", "4294967295", "../1"] {
-            assert!(parse(&["serve", uid]).is_err());
+            assert!(parse(&["serve", uid], false).is_err());
         }
-        assert!(parse(&["serve", "1001", "/tmp/socket"]).is_err());
-        assert!(parse(&["approve", "1001", "r", "d", "update.deploy", "100"]).is_err());
+        assert!(parse(&["serve", "1001", "/tmp/socket"], false).is_err());
+        assert!(
+            parse(
+                &["approve", "1001", "r", "d", "update.deploy", "100"],
+                false
+            )
+            .is_err()
+        );
         for v in [
             json!({"line":"status a","revision":1}),
             json!({"instance":"a","mapping":"x","query":{"read":"status","unit":"test.service"}}),

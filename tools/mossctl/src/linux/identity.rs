@@ -71,10 +71,10 @@ fn execute(args: &[&str]) -> Result<Reply> {
             return Err("unsafe_state");
         }
     }
-    if let ["live", rest @ ..] = args {
+    if let [mode @ ("live" | "ssh-read"), rest @ ..] = args {
         set_dumpable_behavior(DumpableBehavior::NotDumpable)
             .map_err(|_| "private_io_unavailable")?;
-        return super::live::command(rest);
+        return super::live::command(rest, *mode == "ssh-read");
     }
     let input = if args == ["redeem"] {
         private_input()?

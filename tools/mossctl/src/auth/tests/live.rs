@@ -1,7 +1,7 @@
 use super::*;
 use crate::auth::{
     Result,
-    live::{Effect, Frame, Input, Link, Owner, Reads, Work},
+    live::{Effect, Frame, Input, Link, Origin, Owner, Reads, Work},
 };
 use crate::policy::Config;
 use std::time::Instant;
@@ -196,6 +196,118 @@ fn challenge_binds_service_device_key_connection_and_every_signed_field() {
     assert!(t.run(&mut first, proof(signature.clone())).is_ok());
     assert_eq!(t.run(&mut first, proof(signature)), Err("invalid_stage"));
     assert!(t.calls.is_empty());
+}
+
+#[test]
+fn ssh_proof_requires_the_exact_purpose_and_host_even_on_the_same_challenge() {
+    let mut t = Rig::new();
+    let pin = "ab".repeat(32);
+    for value in [
+        "0".repeat(64),
+        pin.to_uppercase(),
+        format!("{pin}\n"),
+        "bad".into(),
+    ] {
+        assert!(Origin::ssh(&value).is_err());
+    }
+    for change in ["purpose", "host", "local", "replay"] {
+        let mut l = Link::open(1001, Origin::ssh(&pin).unwrap()).unwrap();
+        let c = t.challenge(&mut l);
+        let message = String::from_utf8(hex::decode(field(&c, "messageHex")).unwrap()).unwrap();
+        let mut lines = message.split('\n').collect::<Vec<_>>();
+        assert_eq!(lines.len(), 19);
+        assert_eq!(lines[0], "moss-ssh-read-v1");
+        assert_eq!(lines[18], pin);
+        let wrong_host = "cd".repeat(32);
+        match change {
+            "purpose" => lines[0] = "moss-local-read-v1",
+            "host" => lines[18] = &wrong_host,
+            "local" => {
+                lines[0] = "moss-local-read-v1";
+                lines.pop();
+            }
+            _ => {
+                l = Link::open(1001, Origin::ssh(&pin).unwrap()).unwrap();
+                t.challenge(&mut l);
+            }
+        }
+        let sig = hex::encode(
+            SigningKey::from_bytes(&[31; 32])
+                .sign(lines.join("\n").as_bytes())
+                .to_bytes(),
+        );
+        assert_eq!(t.run(&mut l, proof(sig)), Err("invalid_proof"));
+        assert!(l.closed());
+    }
+    assert!(t.calls.is_empty());
+}
+
+#[test]
+fn ssh_and_local_reviews_sessions_and_audits_are_disjoint() {
+    use sha2::{Digest, Sha256};
+    let mut t = Rig::new();
+    let pin = "ba".repeat(32);
+    let mut local = Link::new(1001).unwrap();
+    let mut ssh = Link::open(1001, Origin::ssh(&pin).unwrap()).unwrap();
+    let lr = t.pending(&mut local);
+    let sr = t.pending(&mut ssh);
+    let ld = t.show(&mut local, &lr);
+    let sd = t.show(&mut ssh, &sr);
+    let mut view = t.run(&mut ssh, Input::Admin(Owner::List {})).unwrap()[0]["proposal"].take();
+    assert_eq!(view["hostKeySha256"], pin);
+    assert_eq!(view["entry"], "sshReadOnly");
+    for field in ["entry", "hostKeySha256"] {
+        let saved = view[field].take();
+        let forged = hex::encode(Sha256::digest(serde_json::to_vec(&view).unwrap()));
+        assert_eq!(
+            t.run(&mut ssh, approve(&sr, &forged, Reads::Monitor, 20)),
+            Err("review_required")
+        );
+        view[field] = saved;
+    }
+    assert_eq!(
+        t.run(&mut local, approve(&lr, &sd, Reads::Both, 10)),
+        Err("review_required")
+    );
+    assert_eq!(
+        t.run(&mut ssh, approve(&sr, &ld, Reads::Both, 10)),
+        Err("review_required")
+    );
+    let la = t
+        .run(&mut local, approve(&lr, &ld, Reads::Both, 10))
+        .unwrap();
+    let sa = t
+        .run(&mut ssh, approve(&sr, &sd, Reads::Monitor, 10))
+        .unwrap();
+    let ls = field(&la, "sessionId");
+    let ss = field(&sa, "sessionId");
+    assert_ne!(ss, ls);
+    assert_eq!(sa["hostKeySha256"], pin);
+    let session = t.run(&mut ssh, Input::Admin(Owner::List {})).unwrap()[0]["session"].take();
+    assert_eq!(session["entry"], "sshReadOnly");
+    assert!(serde_json::from_value::<Session>(session).is_err());
+    for (l, wrong) in [(&mut local, ss), (&mut ssh, ls)] {
+        assert_eq!(
+            t.run(
+                l,
+                Input::Admin(Owner::Revoke {
+                    session: wrong.into()
+                })
+            ),
+            Err("invalid_stage")
+        );
+    }
+    assert_eq!(t.run(&mut ssh, logs(1, 1)), Err("scope_exceeded"));
+    assert!(t.calls.is_empty());
+    t.run(&mut ssh, status(2, "survival")).unwrap();
+    assert!(t.calls[0].ssh);
+    t.f.ok(&["devices", "revoke", &t.device]);
+    assert_eq!(t.run(&mut ssh, result()), Err("device_revoked"));
+    assert_eq!(t.events.last().unwrap()["source"], "ssh.device");
+    let audit = t.f.snapshot();
+    for word in [&pin, "sshReadOnly", "local.device", "ssh.device", ss, ls] {
+        assert!(audit.contains(word));
+    }
 }
 
 #[test]

@@ -47,17 +47,22 @@ impl Permission {
 
 // The issuing adapter fixes the entry on the server. A device proof alone never
 // creates a session. A read-only entry cannot inherit an administrator's write grants.
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Entry {
     ReadOnly,
+    // Live only. No new entry can be restored from the offline session table.
+    #[serde(skip_deserializing)]
+    SshReadOnly,
     Management,
 }
 
 impl Entry {
     fn permits(self, permission: Permission) -> bool {
         match self {
-            Self::ReadOnly => matches!(permission, Permission::Monitor | Permission::Logs),
+            Self::ReadOnly | Self::SshReadOnly => {
+                matches!(permission, Permission::Monitor | Permission::Logs)
+            }
             Self::Management => true,
         }
     }
