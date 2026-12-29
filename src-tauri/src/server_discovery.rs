@@ -1,6 +1,4 @@
-use launcher_core::{
-    TaskErrorCode, discover_server, server_discovery::ServerIdentityMismatch, task_error_code,
-};
+use launcher_core::{TaskErrorCode, server_discovery::ServerIdentityMismatch, task_error_code};
 use mossbridge_protocol::v2::ServerDescriptor;
 use serde::Serialize;
 
@@ -51,7 +49,7 @@ pub async fn discover_moss_server(
     discover_with_state(state, origin, expected_server_id).await
 }
 
-async fn discover_with_state(
+pub(crate) async fn discover_with_state(
     state: crate::AppState,
     origin: String,
     expected_server_id: Option<String>,
@@ -109,9 +107,14 @@ async fn discover_with_state(
         });
     }
     let state_for_task = state.clone();
+    let canonical = response_origin.clone();
     Ok(
         match tauri::async_runtime::spawn_blocking(move || {
-            let result = discover_server(&origin, expected_server_id.as_deref());
+            let result = crate::guest_sessions::discover(
+                &state_for_task,
+                &canonical,
+                expected_server_id.as_deref(),
+            );
             if let Ok(ref descriptor) = result {
                 crate::server_sources::complete_confirmation(
                     &state_for_task,

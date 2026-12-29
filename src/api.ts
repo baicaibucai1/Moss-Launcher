@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import type { GuestRequest, GuestSummary } from "./lib/guestSession";
 
 declare global {
   interface Window {
@@ -1892,6 +1893,11 @@ export async function discoverMossServer(
     origin,
     expectedServerId: expectedServerId ?? null,
   });
+}
+
+export async function guestSession(source: TrustedServerSource, request: GuestRequest): Promise<GuestSummary> {
+  if (!isTauriRuntime()) throw new Error("游客会话需要在桌面应用中使用。");
+  return invoke<GuestSummary>("guest_session", { source, request });
 }
 
 export async function listTrustedServerSources(): Promise<TrustedServerSource[]> {

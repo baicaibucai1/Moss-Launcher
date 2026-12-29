@@ -4,6 +4,8 @@ import { chooseServerReleaseManifest, getInstances, previewLocalServerRelease, t
 import type { PackSourceController } from "../hooks/usePackSource";
 import { RefreshIcon, Spinner } from "./Icons";
 import { Field, Notice, StatusBadge } from "./Primitives";
+import { GuestSessionPanel } from "./GuestSessionPanel";
+import { guestEligibility } from "../lib/guestSession";
 
 const admissionLabels: Record<string, string> = {
   disabled: "关闭",
@@ -20,6 +22,7 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
   const securityFailure = source.discoveryError?.code === "identityMismatch" || source.discoveryError?.code === "security";
   const currentOrigin = matchingSourceOrigin(source.cliUrl);
   const trusted = source.trustedSources.find((item) => item.origin === currentOrigin);
+  const guestHint = source.discovery && guestEligibility(source.discoveryOrigin, source.discovery, trusted);
 
   return (
     <>
@@ -135,9 +138,7 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
               : "未提供"}</dd></div>
           </dl>
           <p>检测信息只用于查看。整合包来源、账户绑定和自动加入设置需分别操作。</p>
-          {!source.discovery.capabilities.includes("sessions") && (
-            <p>当前未声明玩家账户会话能力。服务器账户绑定仍是独立的 V1 操作。</p>
-          )}
+          {guestHint && <p>{guestHint}</p>}
           <div className="section-actions">
             <button className="button button-primary" type="button" disabled={source.trustBusy || !source.discoveryConfirmable} onClick={() => { if (window.confirm(`确认记住来源 ${source.discoveryOrigin} 与服务器身份 ${source.discovery?.serverId}？`)) void source.rememberSource(); }}>
               {source.trustBusy ? "正在确认" : "记住这个来源"}
@@ -154,8 +155,12 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
             <code>{item.serverId}</code>
             <button className="text-button" type="button" disabled={source.trustBusy} onClick={() => { if (window.confirm(`撤销 ${item.origin} 的来源记录？`)) void source.revokeSource(item.origin); }}>撤销来源记录</button>
           </li>)}</ul>
-          <p>撤销只移除这条来源记录，不影响账户、实例或游戏文件。</p>
+          <p>撤销会移除来源记录并清除本机游客会话，不影响账户、实例或游戏文件。</p>
         </Notice>
+      )}
+      {trusted && !securityFailure && trusted.origin.startsWith("https://") && (
+        <GuestSessionPanel key={trusted.origin + "/" + trusted.serverId + "/" + !!source.discovery} source={trusted}
+          allowLogin={!!source.discovery && !guestHint && !source.trustBusy && !source.trustError} />
       )}
       {trusted && !source.trustBusy && !securityFailure && (
         <LocalReleasePreview key={trusted.origin + "/" + trusted.serverId} trusted={trusted} />

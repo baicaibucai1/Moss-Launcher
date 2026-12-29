@@ -37,6 +37,8 @@ pub fn discover_server(origin: &str, expected_server_id: Option<&str>) -> Result
     }
     let response = discovery_client(&endpoint)?
         .get(endpoint)
+        // A request-level deadline also covers a slowly streamed body.
+        .timeout(DISCOVERY_TIMEOUT)
         .header(ACCEPT, "application/json")
         .send()
         .map_err(|error| {

@@ -1,0 +1,182 @@
+//! Draft session endpoints and local limits. Never propagate response bodies or HTTP errors.
+use super::{Failure, now};
+use reqwest::{
+    StatusCode, Url,
+    blocking::Client,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+};
+use serde::Deserialize;
+use std::{
+    collections::HashSet,
+    io::Read,
+    time::{Duration, Instant},
+};
+
+pub(super) const MAX_IN_FLIGHT: usize = 4;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BODY: u64 = 16 * 1024;
+const MAX_LIFETIME: u64 = 15 * 60;
+const MAX_TOKEN: usize = 2048;
+const MAX_SUBJECT: usize = 128;
+const MAX_SCOPES: usize = 32;
+const MAX_SCOPE: usize = 64;
+
+// Neither the wire response nor the credential implements Debug or Serialize.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Response {
+    session_token: String,
+    expires_at: u64,
+    subject_id: String,
+    scopes: Vec<String>,
+}
+
+pub(super) struct Credential {
+    value: HeaderValue,
+    pub expires_at: u64,
+    pub deadline: Instant,
+}
+
+impl Credential {
+    // Moving the wall clock back must not extend an already-issued session.
+    pub fn expired(&self) -> bool {
+        now() >= self.expires_at || Instant::now() >= self.deadline
+    }
+}
+
+pub(super) fn allowed(origin: &str) -> bool {
+    #[cfg(test)]
+    if let Ok(url) = Url::parse(origin)
+        && url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+    {
+        return true;
+    }
+    origin.starts_with("https://")
+}
+
+fn endpoint(origin: &str, path: &str) -> Result<(Client, Url), Failure> {
+    if !allowed(origin) {
+        return Err(Failure::Source);
+    }
+    let mut url = Url::parse(origin).map_err(|_| Failure::Source)?;
+    url.set_path(path);
+    let local = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+        || url.host_str() == Some("localhost");
+    let client = if local {
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|_| Failure::Network)?
+    } else {
+        launcher_core::http::session_client(&url, REQUEST_TIMEOUT).map_err(|_| Failure::Network)?
+    };
+    Ok((client, url))
+}
+
+fn valid_id(id: &str, max: usize) -> bool {
+    (1..=max).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+fn parse(body: &[u8], clock: u64) -> Result<Credential, Failure> {
+    // Serde also accepts positional arrays for structs. Require a JSON object.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(Failure::Invalid);
+    }
+    let wire: Response = serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+    let token = wire.session_token.trim_end_matches('=');
+    let mut unique = HashSet::new();
+    if token.is_empty()
+        || wire.session_token.len() > MAX_TOKEN
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+        || wire.expires_at <= clock
+        || wire.expires_at - clock > MAX_LIFETIME
+        || !valid_id(&wire.subject_id, MAX_SUBJECT)
+        || wire.scopes.len() > MAX_SCOPES
+        || !wire
+            .scopes
+            .iter()
+            .all(|s| valid_id(s, MAX_SCOPE) && unique.insert(s))
+    {
+        return Err(Failure::Invalid);
+    }
+    let mut header = HeaderValue::from_str(&format!("Bearer {}", wire.session_token))
+        .map_err(|_| Failure::Invalid)?;
+    header.set_sensitive(true);
+    Ok(Credential {
+        value: header,
+        expires_at: wire.expires_at,
+        deadline: Instant::now() + Duration::from_secs(wire.expires_at - clock),
+    })
+}
+
+pub(super) fn login(
+    origin: &str,
+    player: &str,
+    check: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Credential, Failure> {
+    let (client, url) = endpoint(origin, "/v2/sessions")?;
+    let request = client
+        .post(url)
+        .timeout(REQUEST_TIMEOUT)
+        .header(ACCEPT, "application/json")
+        .json(&serde_json::json!({"method":"guest", "playerName":player}));
+    check()?;
+    let response = request.send().map_err(|_| Failure::Network)?;
+    match response.status() {
+        StatusCode::OK | StatusCode::CREATED => (),
+        status if status.is_client_error() => return Err(Failure::Rejected),
+        _ => return Err(Failure::Invalid),
+    }
+    let mut types = response.headers().get_all(CONTENT_TYPE).iter();
+    if !types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+        || types.next().is_some()
+        || response.content_length().is_some_and(|n| n > MAX_BODY)
+    {
+        return Err(Failure::Invalid);
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| Failure::Network)?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(Failure::Invalid);
+    }
+    parse(&body, now())
+}
+
+pub(super) fn logout(
+    origin: &str,
+    credential: Credential,
+    check: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let (client, url) = endpoint(origin, "/v2/sessions/current")?;
+    check()?;
+    if credential.expired() {
+        return Err(Failure::Invalid);
+    }
+    let response = client
+        .delete(url)
+        .timeout(REQUEST_TIMEOUT)
+        .header(AUTHORIZATION, credential.value)
+        .send()
+        .map_err(|_| Failure::Network)?;
+    if response.status() != StatusCode::NO_CONTENT {
+        return Err(Failure::Invalid);
+    }
+    Ok(())
+}

@@ -4,6 +4,7 @@ mod content;
 mod crash;
 mod diagnosis;
 mod friends;
+mod guest_sessions;
 mod instances;
 mod library;
 mod local_skins;
@@ -46,6 +47,7 @@ pub struct AppState {
     instances: Arc<RwLock<instances::InstanceManager>>,
     pub(crate) server_accounts: Arc<RwLock<launcher_core::ServerAccountStore>>,
     pub(crate) trusted_source_lock: Arc<Mutex<()>>,
+    guest_sessions: Arc<guest_sessions::Sessions>,
     pub(crate) pending_source_confirmations: Arc<Mutex<Vec<server_sources::PendingConfirmation>>>,
     pub(crate) tasks: launcher_core::TaskRegistry,
     friends: Arc<friends::Friends>,
@@ -86,6 +88,7 @@ impl AppState {
             instances: Arc::new(RwLock::new(manager)),
             server_accounts: Arc::new(RwLock::new(server_accounts)),
             trusted_source_lock: Arc::default(),
+            guest_sessions: Arc::default(),
             pending_source_confirmations: Arc::default(),
             tasks: launcher_core::TaskRegistry::default(),
             friends: Arc::default(),
@@ -727,6 +730,7 @@ pub fn run() {
             pack_portal::install_pack_instance,
             server_accounts::list_server_accounts,
             server_discovery::discover_moss_server,
+            guest_sessions::guest_session,
             server_sources::list_trusted_server_sources,
             server_sources::remember_trusted_server_source,
             server_sources::revoke_trusted_server_source,

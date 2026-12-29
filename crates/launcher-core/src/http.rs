@@ -65,12 +65,28 @@ pub fn server_client(url: &reqwest::Url, timeout: Duration, redirects: Policy) -
     build_client(timeout, Some(redirects), Some(url))
 }
 
+/// Keep the same origin-specific TLS and proxy settings as discovery. Never
+/// redirect or replay a private request, even on a transport-level retry.
+pub fn session_client(url: &reqwest::Url, timeout: Duration) -> Result<Client> {
+    let builder = Client::builder().retry(reqwest::retry::never());
+    configure_client(builder, timeout, Some(Policy::none()), Some(url))
+}
+
 fn build_client(
     timeout: Duration,
     redirects: Option<Policy>,
     server: Option<&reqwest::Url>,
 ) -> Result<Client> {
-    let mut builder = Client::builder()
+    configure_client(Client::builder(), timeout, redirects, server)
+}
+
+fn configure_client(
+    builder: reqwest::blocking::ClientBuilder,
+    timeout: Duration,
+    redirects: Option<Policy>,
+    server: Option<&reqwest::Url>,
+) -> Result<Client> {
+    let mut builder = builder
         .user_agent(format!(
             "{}/{}",
             crate::LAUNCHER_NAME,

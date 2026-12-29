@@ -288,11 +288,12 @@ pub(crate) async fn remember_with_state(
                 .ok_or_else(|| "检测确认已过期或已使用，请重新检测。".to_owned())?;
             entry.server_id = None;
         }
-        let descriptor = launcher_core::discover_server(&origin, Some(&expected_server_id))
-            .map_err(|e| {
-                cancel_confirmation(&state, &confirmation_token);
-                format!("再次检测失败，来源未保存：{e}")
-            })?;
+        let descriptor =
+            crate::guest_sessions::discover(&state, &canonical, Some(&expected_server_id))
+                .map_err(|e| {
+                    cancel_confirmation(&state, &confirmation_token);
+                    format!("再次检测失败，来源未保存：{e}")
+                })?;
         let _guard = source_lock(&state).map_err(|e| e.to_string())?;
         complete_confirmation(&state, &confirmation_token, descriptor.server_id.clone());
         consume_confirmation(&state, &confirmation_token, &canonical, &expected_server_id)
@@ -331,6 +332,7 @@ pub fn revoke_trusted_server_source(
 pub(crate) fn revoke_with_state(state: &AppState, origin: String) -> Result<bool, String> {
     let _guard = source_lock(state).map_err(|e| e.to_string())?;
     let canonical = normalize_discovery_origin(&origin).map_err(|_| "服务地址无效。".to_owned())?;
+    state.guest_sessions.invalidate(&canonical);
     if let Ok(mut pending) = state.pending_source_confirmations.lock() {
         pending.retain(|item| item.origin != canonical);
     }
@@ -553,7 +555,7 @@ fn reject_network_share(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         fs,
@@ -717,7 +719,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    pub(crate) fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         fn visit(
             root: &Path,
             current: &Path,
