@@ -4753,6 +4753,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "servicelink-transport"
+version = "0.1.4"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "hex",
+ "rustix",
+ "serde_json",
+ "servicelink-core",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "servo_arc"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

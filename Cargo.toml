@@ -3,6 +3,7 @@ members = [
     "crates/mossbridge-protocol",
     "crates/server-core",
     "crates/servicelink-core",
+    "crates/servicelink-transport",
     "crates/launcher-core",
     "src-tauri",
     "apps/service/src-tauri",

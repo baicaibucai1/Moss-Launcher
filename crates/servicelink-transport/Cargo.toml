@@ -1,0 +1,22 @@
+[package]
+name = "servicelink-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Native single-session OpenSSH transport for ServiceLink P2T"
+
+[dependencies]
+base64 = "0.22"
+servicelink-core = { path = "../servicelink-core" }
+sha2.workspace = true
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[dev-dependencies]
+ed25519-dalek = "3"
+hex.workspace = true
+serde_json.workspace = true

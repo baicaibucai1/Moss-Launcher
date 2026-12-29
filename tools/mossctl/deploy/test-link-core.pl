@@ -20,8 +20,10 @@ sub redirect {
 }
 my $mode=shift // '';
 check($0 eq '/run/test-link-core.pl' && $<==0 && $>==0 && -f 'qa/policy');
-my $ssh=$mode eq '--loopback-ssh';
-check($ssh || $mode eq '--pipes' || $mode eq '--cleanup-check');
+my $native=$mode eq '--native';
+my $driver=$mode eq '--driver-pipes' || $mode eq '--driver-cleanup';
+my $ssh=$mode eq '--loopback-ssh' || $native;
+check($ssh || $driver || $mode eq '--pipes' || $mode eq '--cleanup-check');
 my $mounts=slurp('/proc/self/mountinfo');
 for my $dir (qw(/etc /var/lib /var/log /tmp /run /home /root)) {
     check($mounts =~ m{^\d+ \d+ \d+:\d+ / \Q$dir\E .* - tmpfs }m);
@@ -72,15 +74,20 @@ sub expect {
     my ($rx,$stage)=@_; my $line=<$rx>;
     die "client ended before $stage\n" unless defined $line && $line eq "$stage\n";
 }
-# The socketpair connects Rust to a local OpenSSH client in SSH mode.
 # Only the fixed command on the other side of sshd can reach the broker.
 sub start_sshd {
+    my ($wrong)=@_;
     my $listener=IO::Socket::INET->new(LocalAddr=>'127.0.0.1',LocalPort=>0,Proto=>'tcp',Listen=>1) or die;
     my $port=$listener->sockport;
     my $pid=child();
     if (!$pid) {
         alarm 10; my $sock=$listener->accept() or die; alarm 0; close $listener;
         open STDIN,'<&',$sock or die; open STDOUT,'>&',$sock or die;
+        if ($native) {
+            open STDERR,'>','/dev/null' or die;
+            my $config=$wrong ? '/run/qa/other-host' : '/run/qa/config';
+            exec '/usr/sbin/sshd','-i','-e','-f',$config or die;
+        }
         open STDERR,'>',"qa/sshd-$$.log" or die;
         exec '/usr/sbin/sshd','-i','-e','-o','LogLevel=VERBOSE','-f','/run/qa/config' or die;
     }
@@ -90,22 +97,30 @@ sub finish_sshd {
     my ($pid)=@_;
     check(waitpid($pid,0)==$pid);
     my $status=$?;
+    if ($native) {
+        # sshd -i may report status 255 on a disconnect. The Rust client
+        # independently verifies the protocol outcome and waits for ssh.
+        check($status==0 || $status==255*256 || $status==256);
+        return;
+    }
     my $log="qa/sshd-$pid.log";
     check($status==0 || ($status==255*256 &&
         slurp($log) =~ /Received disconnect [^\r\n]*:11: disconnected by user\s*$/mi));
     unlink $log or die;
 }
-my $activation=child(); workers() unless $activation;
-wait_path('qa/ready');
-my %seen;
-for my $case (qw(reject monitor inflight both)) {
-    my $before=count();
-    my $broker=child();
-    if (!$broker) { redirect('broker'); exec $ctl,'auth','ssh-read','serve',52001,$pin,'--json' or die }
-    wait_path("$dir/device");
-    for (1..300) { last if ((stat($dir))[2]&0777)==0711; pause_short() }
-    check(((stat($dir))[2]&0777)==0711 && (stat("$dir/device"))[4]==52001 && (stat("$dir/owner"))[4]==0);
-    my ($sshd,$port)=start_sshd() if $ssh;
+sub native_client {
+    my ($case,$port)=@_;
+    pipe(my $rx,my $tx) or die;
+    my $pid=child();
+    if (!$pid) {
+        close $rx; open STDIN,'<','/dev/null' or die; open STDOUT,'>&',$tx or die;
+        exec @drop,'--reuid=51001','--regid=51001','/run/link_fixture',$case,$port or die;
+    }
+    close $tx;
+    return ($pid,$rx);
+}
+sub paired_client {
+    my ($case,$port)=@_;
     socketpair(my $client,my $server,AF_UNIX,SOCK_STREAM,PF_UNSPEC) or die;
     my $relay=child();
     if (!$relay) {
@@ -128,9 +143,44 @@ for my $case (qw(reject monitor inflight both)) {
     my $rust=child();
     if (!$rust) {
         close $rx; open STDIN,'<&',$client or die; open STDOUT,'>&',$tx or die;
+        if ($driver) {
+            # Keep the test harness' own progress output out of the stage pipe.
+            open STDERR,'>&',$tx or die; open STDOUT,'>','/dev/null' or die;
+            $ENV{MOSS_DRIVER_CASE}=$case;
+            exec @drop,'--reuid=51001','--regid=51001','/run/link_fixture','--exact',
+                'tests::isolated_driver','--ignored','--nocapture','--test-threads=1' or die;
+        }
         exec @drop,'--reuid=51001','--regid=51001','/run/link_fixture',$case or die;
     }
     close $tx; close $client;
+    return ($rust,$rx,$relay);
+}
+my $activation=child(); workers() unless $activation;
+wait_path('qa/ready');
+sub changed_host_key {
+    # Keep a working broker available. A client that ignored the pin would
+    # consume the one-shot device socket and receive a valid challenge.
+    my ($sshd,$port)=start_sshd(1);
+    my ($rust,$rx)=native_client('wrong-host',$port);
+    expect($rx,'REFUSED'); check(!defined <$rx>); close $rx;
+    check(waitpid($rust,0)==$rust && $?==0);
+    finish_sshd($sshd);
+    check(-S "$dir/device" && -S "$dir/owner" && count()==0);
+    print "PASS native OpenSSH refused a changed server key, zero signatures and dispatches\n";
+}
+my %seen;
+my @cases=qw(reject monitor inflight both);
+unshift @cases,'cancel' if $native || $driver;
+for my $case (@cases) {
+    my $before=count();
+    my $broker=child();
+    if (!$broker) { redirect('broker'); exec $ctl,'auth','ssh-read','serve',52001,$pin,'--json' or die }
+    wait_path("$dir/device");
+    for (1..300) { last if ((stat($dir))[2]&0777)==0711; pause_short() }
+    check(((stat($dir))[2]&0777)==0711 && (stat("$dir/device"))[4]==52001 && (stat("$dir/owner"))[4]==0);
+    changed_host_key() if $native && $case eq 'cancel';
+    my ($sshd,$port)=start_sshd() if $ssh;
+    my ($rust,$rx,$relay)=$native ? native_client($case,$port) : paired_client($case,$port);
     expect($rx,'PENDING'); check(count()==$before);
     my $req=field(owner('list'),'requestId'); check(!$seen{$req}++);
     my $proposal=owner('show',$req);
@@ -138,8 +188,10 @@ for my $case (qw(reject monitor inflight both)) {
                   '"instance":"survival"','"actions":"monitor.read,logs.read"','"maxSeconds":180') {
         check(index($proposal,$word)>=0);
     }
-    exit 73 if $mode eq '--cleanup-check';
-    if ($case eq 'reject') {
+    exit 73 if $mode eq '--cleanup-check' || $mode eq '--driver-cleanup';
+    if ($case eq 'cancel') {
+        mark('cancel');
+    } elsif ($case eq 'reject') {
         check(index(owner('reject',$req),'"stage":"rejected"')>=0);
     } else {
         mark('qa/hold') if $case eq 'inflight';
@@ -157,12 +209,12 @@ for my $case (qw(reject monitor inflight both)) {
     }
     expect($rx,'CLOSED'); check(!defined <$rx>); close $rx;
     check(waitpid($rust,0)==$rust && $?==0);
-    for my $pid ($relay,$broker) {
+    for my $pid (grep {defined} ($relay,$broker)) {
         check(waitpid($pid,0)==$pid && ($?==0 || ($case ne 'monitor' && $?==256)));
     }
     finish_sshd($sshd) if $ssh;
     my $delta=count()-$before;
-    check(!-e $dir && $delta==($case eq 'reject' ? 0 : $case eq 'both' ? 2 : 1));
+    check(!-e $dir && $delta==($case eq 'reject' || $case eq 'cancel' ? 0 : $case eq 'both' ? 2 : 1));
     print "PASS $case, $delta worker dispatch(es), client closed and broker sockets removed\n";
 }
 mark('qa/done'); check(waitpid($activation,0)==$activation && $?==0);

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Explicit, one-shot P2T fixture. No host fallback, SSH process or network listener.
 set -euo pipefail
-if [[ $EUID != 0 || $# != 3 || ! $1 =~ ^--(pipes|cleanup-check)$ || $2 != /* || $3 != /* || ! -x $2 || ! -x $3 ]]; then
+if [[ $EUID != 0 || $# != 3 || ! $1 =~ ^--(pipes|cleanup-check|driver-pipes|driver-cleanup)$ || $2 != /* || $3 != /* || ! -x $2 || ! -x $3 ]]; then
+    echo '       sudo bash test-link-core.sh --driver-pipes|--driver-cleanup /absolute/mossctl /absolute/servicelink_transport-<hash>' >&2
     echo 'usage: sudo bash test-link-core.sh --pipes|--cleanup-check /absolute/mossctl /absolute/link_fixture' >&2
     exit 2
 fi
@@ -16,7 +17,7 @@ set +x
 umask 077
 ulimit -c 0
 trap 'echo "isolated setup failure at line $LINENO" >&2' ERR
-[[ $$ == 1 && $2 != "$(readlink /proc/self/ns/mnt)" && $3 != "$(readlink /proc/self/ns/net)" ]]
+[[ $$ == 1 && $2 == mnt:* && $3 == net:* && $2 != "$(readlink /proc/self/ns/mnt)" && $3 != "$(readlink /proc/self/ns/net)" ]]
 for dir in /run /etc /var/lib /var/log /tmp /home /root; do
     mount -t tmpfs -o mode=0755,size=64M tmpfs "$dir"
 done
@@ -65,16 +66,24 @@ device=$(field deviceId qa/approved)
 [[ $device =~ ^dev-[a-f0-9]{32}$ && $service =~ ^svc-[a-f0-9]{32}$ ]]
 printf '%s\n' "$service" "$device" "$fp" "$pin" "$mapping" > target
 chmod 0644 transport-host.blob target
+if [[ $1 == --driver-* ]]; then
+    # Exercise the native profile checks. No login key, ssh or TCP in this mode.
+    install -d -o 0 -g 0 -m 0755 /run/moss-link
+    { printf '51001\n'; readlink /proc/self/ns/{mnt,pid,net}; } > moss-link/isolation
+    printf 'moss-read-1 52001\n' > moss-link/account
+    printf 'moss-servicelink ssh-ed25519 %s\n' "$(base64 -w0 transport-host.blob)" > moss-link/known_hosts
+    chmod 0644 moss-link/{account,known_hosts,isolation}
+fi
 setpriv --no-new-privs --clear-groups --reuid=52001 --regid=52000 /bin/bash -ec '
     [[ ! -r /run/client-1/key && ! -r /run/client-1/device.der && ! -r /var/lib/survival/logs/latest.log ]]
     [[ ! -r /var/lib/moss-control-auth/state.json && ! -r /etc/moss-control/config.json ]]'
 echo 'PASS isolated synthetic pairing and separate UIDs, simulated SSH transport only'
 exec timeout 75 perl /run/test-link-core.pl "$1"
 ISOLATED
-if [[ $1 == --cleanup-check && $result == 73 ]]; then
+if [[ ( $1 == --cleanup-check || $1 == --driver-cleanup ) && $result == 73 ]]; then
     echo 'PASS injected failure during approval, private PID, mount and network namespaces exited'
     exit 0
 fi
 if (( result != 0 )); then echo "isolated link test unavailable or failed ($result)" >&2; exit "$result"; fi
-[[ $1 == --pipes ]]
+[[ $1 == --pipes || $1 == --driver-pipes ]]
 echo 'PASS namespace exit, temporary keys and policy confined to tmpfs'

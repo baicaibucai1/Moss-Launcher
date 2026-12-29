@@ -37,6 +37,7 @@ impl DeviceSigner for Device {
     }
 }
 struct Stream {
+    bootstrap: Option<HelloStart>,
     peer: Peer,
     inbound: VecDeque<u8>,
     outbound: Vec<u8>,
@@ -46,6 +47,9 @@ struct Stream {
     cancel_on_read: Option<Cancellation>,
 }
 impl VerifiedTransport for Stream {
+    fn take_hello_start(&mut self) -> Option<HelloStart> {
+        self.bootstrap.take()
+    }
     fn peer(&self) -> Peer {
         self.peer
     }
@@ -91,6 +95,7 @@ fn setup() -> (Stream, Device, Target) {
         host_key_sha256: [0x9a; 32],
     };
     let stream = Stream {
+        bootstrap: None,
         peer,
         inbound: VecDeque::new(),
         outbound: Vec::new(),
@@ -231,6 +236,36 @@ impl App {
         assert!(self.signer.is_none() && self.input.is_empty() && self.output.is_empty());
         assert_eq!(self.poll().err(), Some(Error::Closed));
         assert_eq!(self.status(), Err(Error::Closed));
+    }
+}
+
+#[test]
+fn bootstrap_marker_rejects_future_stale_and_pre_hello_challenges() {
+    for case in 0..3 {
+        let mut c = client(Reads::Both);
+        let calls = c.signer.as_ref().unwrap().calls.clone();
+        let mut mark = c.last;
+        match case {
+            0 => mark.wall += 1,
+            1 => mark.mono -= Duration::from_secs(15),
+            _ => {
+                c.last.wall += 2;
+                c.clock = Some(c.last);
+                mark.wall += 1;
+                mark.mono -= Duration::from_secs(1);
+            }
+        }
+        c.stream.bootstrap = Some(HelloStart(mark));
+        if case == 2 {
+            c.write_frame();
+            c.respond(challenge(&message(&c)));
+        }
+        c.fail(if case == 0 {
+            Error::Clock
+        } else {
+            Error::Expired
+        });
+        assert_eq!(calls.get(), 0);
     }
 }
 

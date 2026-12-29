@@ -32,6 +32,11 @@ pub struct Peer {
 /// close must discard pending writes, release the stream and never reconnect.
 pub trait VerifiedTransport {
     fn peer(&self) -> Peer;
+    /// Only for adapters that already sent and byte-matched this exact hello
+    /// while establishing the channel. Never derive this mark from peer data.
+    fn take_hello_start(&mut self) -> Option<HelloStart> {
+        None
+    }
     fn try_read(&mut self, dst: &mut [u8]) -> io::Result<usize>;
     fn try_write(&mut self, src: &[u8]) -> io::Result<usize>;
     fn close(&mut self);
@@ -159,6 +164,14 @@ impl Now {
 
 const MAX_RESPONSE: usize = 16384;
 const MAX_REQUEST: usize = 2048;
+/// One-use local timestamp captured just before queuing the bootstrap hello.
+pub struct HelloStart(Now);
+impl HelloStart {
+    pub fn capture() -> Result<Self, Error> {
+        Now::read().map(Self)
+    }
+}
+
 const FRAME_SECONDS: u64 = 2;
 
 pub struct Client<T: VerifiedTransport, S: DeviceSigner> {
@@ -411,13 +424,27 @@ impl<T: VerifiedTransport, S: DeviceSigner> Client<T, S> {
             self.check()?;
             if next == Expect::Challenge {
                 // The peer can already have processed the LF when write returns.
-                self.sent = before_write;
+                self.sent = match self.stream.take_hello_start() {
+                    Some(HelloStart(mark)) => {
+                        if mark.mono > before_write.mono
+                            || (mark.wall, mark.nanos) > (before_write.wall, before_write.nanos)
+                        {
+                            return Err(Error::Clock);
+                        }
+                        if self.last.mono >= mark.after(15) {
+                            return Err(Error::Expired);
+                        }
+                        mark
+                    }
+                    None => before_write,
+                };
             }
             self.phase = Phase::Waiting(next);
-            self.io_deadline = Some(self.last.after(match next {
-                Expect::Status | Expect::Events(_) => 16,
-                _ => 15,
-            }));
+            self.io_deadline = Some(match next {
+                Expect::Challenge => self.sent.after(15),
+                Expect::Status | Expect::Events(_) => self.last.after(16),
+                _ => self.last.after(15),
+            });
         }
         Ok(())
     }

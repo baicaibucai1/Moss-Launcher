@@ -3,7 +3,8 @@
 set -euo pipefail
 if [[ $EUID != 0 || $# -lt 2 || $2 != /* || ! -x $2 ]] ||
    ! { [[ $# == 2 && $1 =~ ^--(loopback-ssh|pipes|cleanup-check)$ ]] ||
-       [[ $# == 3 && $1 == --link-ssh && $3 == /* && -x $3 ]]; }; then
+       [[ $# == 3 && $1 =~ ^--link-(ssh|native)$ && $3 == /* && -x $3 ]]; }; then
+    echo '       sudo bash test-transport.sh --link-native /absolute/mossctl /absolute/native_fixture' >&2
     echo '       sudo bash test-transport.sh --link-ssh /absolute/mossctl /absolute/link_fixture' >&2
     echo 'usage: sudo bash test-transport.sh --loopback-ssh|--pipes|--cleanup-check /absolute/path/to/static/mossctl' >&2
     exit 2
@@ -11,7 +12,7 @@ fi
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 here=$(dirname "$(realpath "$0")")
 exec 4< "$2" 5< "$here/test-transport.pl" 6< "$here/read-device.pl" 7< "$here/device-sshd.conf.example"
-if [[ $1 == --link-ssh ]]; then
+if [[ $1 == --link-ssh || $1 == --link-native ]]; then
     exec 8< "$3" 9< "$here/test-link-core.pl"
 fi
 # Failure, timeout and normal exit all tear down the child PID and mount namespaces.
@@ -19,12 +20,15 @@ fi
 result=0
 env -i PATH="$PATH" LC_ALL=C OPENSSL_CONF=/dev/null \
   unshare --mount --propagation private --net --pid --fork --kill-child --mount-proc -- \
-  /bin/bash -euo pipefail -s -- "$1" <<'ISOLATED' || result=$?
+  /bin/bash -euo pipefail -s -- "$1" "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/net)" <<'ISOLATED' || result=$?
 set +x
 umask 077
 ulimit -c 0
 trap 'echo "isolation or fixture failed at line $LINENO" >&2' ERR
 [[ $$ == 1 ]]
+if [[ $1 == --link-native ]]; then
+    [[ $2 == mnt:* && $3 == net:* && $2 != "$(readlink /proc/self/ns/mnt)" && $3 != "$(readlink /proc/self/ns/net)" ]]
+fi
 for name in /run /etc /var/lib /var/log /tmp /home /root; do
     mount -t tmpfs -o mode=0755,size=64M tmpfs "$name"
 done
@@ -40,7 +44,7 @@ mkdir -m 0700 qa
 perl -c test-transport.pl
 perl -c read-device.pl
 mode=$1
-if [[ $mode == --link-ssh ]]; then
+if [[ $mode == --link-ssh || $mode == --link-native ]]; then
     install -m 0755 /proc/self/fd/8 link_fixture
     install -m 0600 /proc/self/fd/9 test-link-core.pl
     exec 8<&- 9<&-
@@ -170,7 +174,7 @@ setpriv --no-new-privs --clear-groups --reuid=53003 --regid=1 /bin/bash -ec '
     [[ ! -r /var/lib/moss-control-auth/state.json && ! -w /etc/moss-control/config.json ]]
     [[ -r /var/lib/survival/logs/latest.log && ! -w /var/lib/survival/logs/latest.log ]]'
 echo 'PASS two P2A pairings, separate client, transport and worker UIDs, private fixture data'
-if [[ $1 == --link-ssh ]]; then
+if [[ $1 == --link-ssh || $1 == --link-native ]]; then
     uid=51001
     client openssl pkey -in client-1/key -outform DER -out client-1/device.der
     # Pin the exact game mapping independently of any server frame.
@@ -178,6 +182,24 @@ if [[ $1 == --link-ssh ]]; then
     { cat trust-1; printf %s "$instance" | sha256sum | cut -d ' ' -f1; } > target
     install -m 0644 qa/blob transport-host.blob
     chmod 0644 target
+    if [[ $1 == --link-native ]]; then
+        # Independent account authorization and a single exact host key. In
+        # the negative test the server alone presents a different host key.
+        install -d -o 0 -g 0 -m 0755 /run/moss-link
+        install -o 51001 -g 51001 -m 0400 client-1/login moss-link/login
+        # The private /etc intentionally hides Debian's alternatives symlinks.
+        while IFS=: read -r login _ login_uid _; do
+            if [[ $login == moss-read-1 ]]; then printf '%s %s\n' "$login" "$login_uid"; fi
+        done < /etc/passwd > moss-link/account
+        grep -Fxq 'moss-read-1 52001' moss-link/account
+        printf 'moss-servicelink ssh-ed25519 %s\n' "$(base64 -w0 qa/blob)" > moss-link/known_hosts
+        { printf '%s\n' "$uid"; readlink /proc/self/ns/{mnt,pid,net}; } > moss-link/isolation
+        chmod 0644 moss-link/account moss-link/known_hosts moss-link/isolation
+        sed 's|^HostKey /run/qa/host$|HostKey /run/qa/untrusted|' qa/config > qa/other-host
+        grep -Fxq 'HostKey /run/qa/untrusted' qa/other-host
+        /usr/sbin/sshd -t -f /run/qa/other-host
+        exec timeout 120 perl /run/test-link-core.pl --native
+    fi
     exec timeout 120 perl /run/test-link-core.pl --loopback-ssh
 fi
 exec timeout 150 perl /run/test-transport.pl "$mode"
@@ -188,3 +210,6 @@ if [[ $1 == --cleanup-check && $result == 73 ]]; then
 fi
 if [[ $result != 0 ]]; then echo "isolated transport test unavailable or failed ($result)" >&2; exit "$result"; fi
 [[ $1 != --cleanup-check ]]
+if [[ $1 == --link-native ]]; then
+    echo 'PASS native client namespace exit, ephemeral profile confined to tmpfs'
+fi
