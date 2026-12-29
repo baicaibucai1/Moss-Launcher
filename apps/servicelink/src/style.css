@@ -1058,3 +1058,30 @@ dialog h2 {
   color: var(--hot);
   margin-bottom: 10px;
 }
+
+.observation .spread {
+  flex-wrap: wrap;
+}
+.observation .spread + p {
+  margin-top: 16px;
+}
+.observation .summary {
+  flex-wrap: wrap;
+  row-gap: 12px;
+}
+.observation .summary > div {
+  flex: 1 0 80px;
+}
+.observation .summary strong {
+  font-size: clamp(18px, 2.2vw, 25px);
+}
+.observation p svg {
+  vertical-align: middle;
+  margin-right: 4px;
+}
+.metrics.observationUnits {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+}
+.observationUnits dl {
+  margin-bottom: 0;
+}

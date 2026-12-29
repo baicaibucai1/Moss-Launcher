@@ -7,7 +7,15 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 1432,
     strictPort: true,
-    fs: { allow: ["apps/servicelink", "node_modules", "src/assets/bridge.png", "src/assets/mark.svg"] },
+    fs: {
+      allow: [
+        "apps/servicelink",
+        "node_modules",
+        "src/assets/bridge.png",
+        "crates/servicelink-core/examples/observations.json",
+        "src/assets/mark.svg",
+      ],
+    },
   },
   build: {
     outDir: "../../target/servicelink-preview",

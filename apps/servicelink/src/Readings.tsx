@@ -114,7 +114,7 @@ export function Metrics({ data, max, open }: { data: Snapshot; max: number; open
   );
 }
 
-function Rows({ items }: { items: EventRow[] }) {
+export function Rows({ items }: { items: EventRow[] }) {
   return (
     <div className="rows">
       {items.map((item, i) => (

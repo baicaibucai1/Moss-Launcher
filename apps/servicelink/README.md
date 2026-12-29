@@ -27,3 +27,7 @@ node apps/servicelink/tests/pack.mjs
 在「任务中心」粘贴服主在本机导出的 `mossctl auth drill status <任务编号> --json` 紧凑单行输出，点击「查看记录」。无需连接。输入只在本页处理，切换页面、主机、实例或会话状态会清除记录。只收 [P2C](../../tools/mossctl/README.md#local-drill) 的单条演练摘要，不能粘贴计划、凭据或原始日志。
 
 [查看器](src/DrillStatus.tsx) 校验字段、时序、演练标记和结果。它无法确认来源和当前有效性，不把实例同名视作身份匹配。导出时的审计告警会保留。自动化默认使用内建样例，设置 `LINK_DRILL_SAMPLE` 可选用隔离环境生成的已完成演练摘要文件。只使用合成数据，截图会显示任务编号和实例标识。
+
+## 只读样例
+
+侧栏「只读样例」直接引用 [两份合成观测](../../crates/servicelink-core/examples/observations.json)。隔离联调页展示管理通道可用但游戏不可达的情况，零值测试页保留在线人数、探测延迟与内存的真实零值。空缺指标不回填模拟数据，事件只展示类别和级别。此页面不会创建连接、修改授权或查阅真实日志。复现见 [核心联调说明](../../crates/servicelink-core/README.md)。

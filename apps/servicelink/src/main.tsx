@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Icon, type Glyph } from "./Icon";
+import { ObservationExample } from "./ObservationExample";
 import { DrillStatus } from "./DrillStatus";
 import { Events, History, Metrics, Recent } from "./Readings";
 import {
@@ -28,6 +29,7 @@ const pages = {
   history: "采样历史",
   tasks: "任务中心",
   shield: "设备与权限",
+  lab: "只读样例",
   settings: "偏好设置",
 };
 type Page = keyof typeof pages;
@@ -258,6 +260,7 @@ function App() {
           <label>管理</label>
           {nav("tasks")}
           {nav("shield")}
+          {nav("lab")}
         </nav>
         <div className="push" />
         <nav>{nav("settings")}</nav>
@@ -275,26 +278,38 @@ function App() {
         <header>
           <h1>{pages[page]}</h1>
           <i />
-          <button className="instance" aria-label="切换实例" onClick={() => setModal("instance")}>
-            <Icon name="box" size={16} />
-            {instance.id}
-            <Icon name="down" size={14} />
-          </button>
-          <div className="push" />
-          <button className="demo" title="选择模拟连接场景" onClick={() => setModal("fixture")}>
-            <Icon name="lab" size={14} />
-            模拟数据
-          </button>
-          {active && (
-            <button
-              className="timer"
-              onClick={() => go("shield")}
-              title="查看会话权限"
-              aria-label="查看会话权限"
-            >
-              <Icon name="shield" size={16} />
-              <span>只读</span> {duration(seconds)}
-            </button>
+          {page === "lab" ? (
+            <>
+              <div className="push" />
+              <span className="demo">
+                <Icon name="lab" size={14} />
+                离线样例
+              </span>
+            </>
+          ) : (
+            <>
+              <button className="instance" aria-label="切换实例" onClick={() => setModal("instance")}>
+                <Icon name="box" size={16} />
+                {instance.id}
+                <Icon name="down" size={14} />
+              </button>
+              <div className="push" />
+              <button className="demo" title="选择模拟连接场景" onClick={() => setModal("fixture")}>
+                <Icon name="lab" size={14} />
+                模拟数据
+              </button>
+              {active && (
+                <button
+                  className="timer"
+                  onClick={() => go("shield")}
+                  title="查看会话权限"
+                  aria-label="查看会话权限"
+                >
+                  <Icon name="shield" size={16} />
+                  <span>只读</span> {duration(seconds)}
+                </button>
+              )}
+            </>
           )}
           <i />
           {theme}
@@ -302,7 +317,9 @@ function App() {
         <main>
           <div className="content">
             {page === "tasks" && <DrillStatus key={session.deadline + "-" + stage} />}
-            {page === "settings" ? (
+            {page === "lab" ? (
+              <ObservationExample />
+            ) : page === "settings" ? (
               <>
                 <section className="card">
                   <h2>偏好设置</h2>
