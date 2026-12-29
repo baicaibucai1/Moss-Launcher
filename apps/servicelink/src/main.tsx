@@ -132,19 +132,24 @@ function App() {
     setSession(start(target, mode, mode === "mismatch" ? "mismatch" : "waiting"));
   }
   useEffect(() => {
+    if (active) return;
+    setRefreshing(false);
+    setModal((current) =>
+      current === "details" || current === "task" || current === "leave" ? undefined : current,
+    );
+  }, [active]);
+  useEffect(() => {
     if (!active) return;
-    const timer = window.setInterval(() => {
-      if (!remaining(session)) {
-        setSession(start(target, mode, "expired"));
-        close();
-      } else setTick((x) => x + 1);
-    }, 1000);
     const check = () => {
       if (!remaining(session)) {
-        setSession(start(target, mode, "expired"));
-        close();
-      }
+        setSession((current) =>
+          current.stage === "connected" && !remaining(current)
+            ? start(current.target, current.mode, "expired")
+            : current,
+        );
+      } else setTick((x) => x + 1);
     };
+    const timer = window.setInterval(check, 1000);
     document.addEventListener("visibilitychange", check);
     return () => {
       clearInterval(timer);
@@ -158,17 +163,20 @@ function App() {
   }, [active, interval, session.deadline]);
   useEffect(() => {
     if (stage !== "waiting") return;
-    const timer = window.setTimeout(
-      () => setSession(start(target, mode, mode === "denied" ? "denied" : "connected")),
-      2000,
-    );
+    const timer = window.setTimeout(() => {
+      const result = start(target, mode, mode === "denied" ? "denied" : "connected");
+      setSession((current) => (current === session ? result : current));
+    }, 2000);
     return () => clearTimeout(timer);
   }, [session, stage]);
   useEffect(() => {
     if (!active || mode !== "revoked") return;
     const timer = window.setTimeout(() => {
-      setSession(start(target, mode, "revoked"));
-      close();
+      setSession((current) =>
+        current.stage === "connected" && current.mode === "revoked" && current.deadline === session.deadline
+          ? start(current.target, current.mode, "revoked")
+          : current,
+      );
     }, 6000);
     return () => clearTimeout(timer);
   }, [session.deadline, active, mode]);

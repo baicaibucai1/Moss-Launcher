@@ -134,8 +134,12 @@ try {
       await see("已停止");
       await scenario("服主撤销权限");
       await see("山谷原版服");
+      await click("任务中心");
+      await page.locator("main .choice").click();
+      await see("等待独立审批");
       await page.clock.fastForward(6100);
       await see("授权已撤销");
+      assert.equal(await page.locator("dialog").count(), 0);
       assert.equal(await page.locator(".row").count(), 0);
       await scenario("正常只读连接");
       await click("设备与权限");
