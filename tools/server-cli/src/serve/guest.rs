@@ -5,6 +5,9 @@ mod tests;
 
 use super::{dispatch_connections, is_link_or_reparse, open_no_follow};
 use anyhow::{Result, ensure};
+use mossbridge_protocol::v2::presentation::{
+    MAX_PRESENTATION_BYTES, Presentation, parse_presentation,
+};
 use mossbridge_protocol::{
     v2::{AdmissionPolicy, EntryPolicy, ServerDescriptor, validate_server_id},
     validate_player_name,
@@ -27,6 +30,8 @@ use std::{
 
 pub(crate) const FLAG: &str = "--experimental-guest-sessions";
 const FILE: &str = "guest-policy.json";
+const CONTENT: &str = "presentation.json";
+const READ: &str = "presentation:read";
 const MAX_CONNECTIONS: usize = 8;
 const MAX_ACTIVE: usize = 32;
 const RATE_LIMIT: usize = 128;
@@ -70,6 +75,10 @@ fn parse(args: &[String]) -> Result<Options> {
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Policy {
+    #[serde(default)]
+    presentation: bool,
+    #[serde(skip)]
+    content: Option<Presentation>,
     server_id: String,
     reserved_names: Vec<String>,
     restricted_names: Vec<String>,
@@ -82,6 +91,21 @@ fn default_ttl() -> u64 {
 
 fn valid_name(name: &str) -> bool {
     name.trim() == name && validate_player_name(name).is_ok()
+}
+
+fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_link_or_reparse(&meta) || !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let file = open_no_follow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 impl Policy {
@@ -98,27 +122,28 @@ impl Policy {
             return None;
         }
         let mut files = fs::read_dir(dir).ok()?;
-        let entry = files.next()?.ok()?;
-        if files.next().is_some() || entry.file_name() != FILE {
+        let mut names = HashSet::new();
+        for entry in files.by_ref().take(3) {
+            names.insert(entry.ok()?.file_name().into_string().ok()?);
+        }
+        if !names.remove(FILE) || names.len() > 1 || files.next().is_some() {
             return None;
         }
-        let meta = entry.metadata().ok()?;
-        if is_link_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_POLICY {
+        let bytes = read_file(&dir.join(FILE), MAX_POLICY)?;
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return None;
         }
-        let file = open_no_follow(&entry.path()).ok()?;
-        let meta = file.metadata().ok()?;
-        if is_link_or_reparse(&meta) || !meta.is_file() {
+        let mut policy: Self = serde_json::from_slice(&bytes).ok()?;
+        if policy.presentation {
+            if !names.remove(CONTENT) {
+                return None;
+            }
+            let data = read_file(&dir.join(CONTENT), MAX_PRESENTATION_BYTES as u64)?;
+            policy.content = Some(parse_presentation(&data).ok()?);
+        }
+        if !names.is_empty() {
             return None;
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_POLICY + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_POLICY
-            || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
-        {
-            return None;
-        }
-        let policy: Self = serde_json::from_slice(&bytes).ok()?;
         let mut seen = HashSet::new();
         if policy.server_id != id
             || !(1..=600).contains(&policy.ttl_seconds)
@@ -150,6 +175,7 @@ enum Error {
 struct Session {
     name: String,
     digest: [u8; 32],
+    presentation_owner: Option<String>,
     expires_at: u64,
     deadline: Instant,
 }
@@ -161,7 +187,7 @@ struct Issued {
     session_token: String,
     subject_id: String,
     expires_at: u64,
-    scopes: [String; 0],
+    scopes: &'static [&'static str],
 }
 
 struct Service {
@@ -181,6 +207,9 @@ impl Service {
         let mut descriptor =
             discovery::descriptor(id, "Moss Guest Loopback", "game.invalid:25565")?;
         descriptor.capabilities.push("sessions".into());
+        if policy.content.is_some() {
+            descriptor.capabilities.push("presentation".into());
+        }
         descriptor.admission = Some(ADMISSION);
         descriptor.validate()?;
         Ok(Self {
@@ -261,6 +290,11 @@ impl Service {
             sessions.push(Session {
                 name: player.to_ascii_lowercase(),
                 digest,
+                presentation_owner: self
+                    .policy
+                    .content
+                    .as_ref()
+                    .map(|_| self.policy.server_id.clone()),
                 expires_at,
                 deadline: instant + Duration::from_secs(self.policy.ttl_seconds),
             });
@@ -268,11 +302,15 @@ impl Service {
                 session_token,
                 subject_id: format!("guest:{}", hex::encode(subject)),
                 expires_at,
-                scopes: [],
+                scopes: if self.policy.content.is_some() {
+                    &[READ]
+                } else {
+                    &[]
+                },
             })
         })
     }
-    fn logout(&self, token: &str) -> Result<(), Error> {
+    fn token_digest(token: &str) -> Result<[u8; 32], Error> {
         if token.len() != 64
             || !token
                 .bytes()
@@ -280,7 +318,26 @@ impl Service {
         {
             return Err(Error::Unauthorized);
         }
-        let digest = Sha256::digest(token.as_bytes());
+        Ok(Sha256::digest(token.as_bytes()).into())
+    }
+    fn presentation(&self, token: &str) -> Result<Vec<u8>, Error> {
+        let digest = Self::token_digest(token)?;
+        self.available()?;
+        self.with_active(|sessions, now, _| {
+            let session = sessions
+                .iter()
+                .find(|s| super::constant_time_eq(&s.digest, &digest))
+                .ok_or(Error::Unauthorized)?;
+            if session.presentation_owner.as_deref() != Some(&self.descriptor.server_id) {
+                return Err(Error::Denied);
+            }
+            let mut content = self.policy.content.clone().ok_or(Error::Denied)?;
+            content.announcements.retain(|a| a.is_visible_at(now));
+            content.encode().map_err(|_| Error::Unavailable)
+        })
+    }
+    fn logout(&self, token: &str) -> Result<(), Error> {
+        let digest = Self::token_digest(token)?;
         self.with_active(|sessions, _, _| {
             let index = sessions
                 .iter()

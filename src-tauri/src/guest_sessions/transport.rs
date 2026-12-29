@@ -32,12 +32,16 @@ struct Response {
 }
 
 pub(super) struct Credential {
+    pub presentation_generation: Option<String>,
     value: HeaderValue,
     pub expires_at: u64,
     pub deadline: Instant,
 }
 
 impl Credential {
+    pub(super) fn authorization(&self) -> HeaderValue {
+        self.value.clone()
+    }
     // Moving the wall clock back must not extend an already-issued session.
     pub fn expired(&self) -> bool {
         now() >= self.expires_at || Instant::now() >= self.deadline
@@ -118,14 +122,20 @@ fn parse(body: &[u8], clock: u64) -> Result<Credential, Failure> {
         || !wire
             .scopes
             .iter()
-            .all(|s| valid_id(s, MAX_SCOPE) && unique.insert(s))
+            .all(|s| valid_id(s, MAX_SCOPE) && unique.insert(s.as_str()))
     {
         return Err(Failure::Invalid);
     }
     let mut header = HeaderValue::from_str(&format!("Bearer {}", wire.session_token))
         .map_err(|_| Failure::Invalid)?;
     header.set_sensitive(true);
+    // A public local generation distinguishes re-logins, including within one second.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Ok(Credential {
+        presentation_generation: unique.contains("presentation:read").then(|| {
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string()
+        }),
         value: header,
         expires_at: wire.expires_at,
         deadline: Instant::now() + Duration::from_secs(wire.expires_at - clock),
@@ -213,4 +223,74 @@ pub(super) fn logout(
         return Err(Failure::Invalid);
     }
     Ok(())
+}
+
+pub(super) fn presentation(
+    #[cfg(test)] https: Option<&TestHttps>,
+    origin: &str,
+    authorize: impl FnOnce() -> Result<HeaderValue, Failure>,
+) -> Result<mossbridge_protocol::v2::presentation::Presentation, Failure> {
+    use mossbridge_protocol::v2::presentation::{MAX_PRESENTATION_BYTES, parse_presentation};
+    let (client, url) = endpoint(
+        #[cfg(test)]
+        https,
+        origin,
+        "/v2/presentation",
+    )?;
+    let auth = authorize()?;
+    let response = client
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .header(ACCEPT, "application/json")
+        .header(AUTHORIZATION, auth.clone())
+        .send()
+        .map_err(|_| Failure::Network)?;
+    match response.status() {
+        StatusCode::OK => (),
+        StatusCode::UNAUTHORIZED => return Err(Failure::SessionExpired),
+        StatusCode::FORBIDDEN => return Err(Failure::Unauthorized),
+        status if status.is_server_error() => return Err(Failure::Network),
+        _ => return Err(Failure::Invalid),
+    }
+    let mut types = response.headers().get_all(CONTENT_TYPE).iter();
+    let mime = types
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .ok_or(Failure::Invalid)?;
+    let mut parts = mime.split(';').map(str::trim);
+    if !parts
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("application/json"))
+        || parts
+            .next()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("charset=utf-8"))
+        || parts.next().is_some()
+        || types.next().is_some()
+        || response
+            .content_length()
+            .is_some_and(|size| size > MAX_PRESENTATION_BYTES as u64)
+    {
+        return Err(Failure::Invalid);
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_PRESENTATION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::Network)?;
+    let data = parse_presentation(&bytes).map_err(|_| Failure::Invalid)?;
+    // Reject even escaped echoes of our own bearer before projecting text for IPC.
+    let token = auth
+        .to_str()
+        .ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(Failure::Invalid)?;
+    if data.display_name.contains(token)
+        || data
+            .announcements
+            .iter()
+            .any(|a| a.title.contains(token) || a.body.contains(token))
+    {
+        return Err(Failure::Invalid);
+    }
+    Ok(data)
 }

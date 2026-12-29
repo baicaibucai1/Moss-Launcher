@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PRESENTATION: &str = "/v2/presentation";
 const LOGIN: &str = "/v2/sessions";
 const LOGOUT: &str = "/v2/sessions/current";
 const MAX_BODY: usize = 1024;
@@ -26,6 +27,7 @@ enum Request {
     Discover,
     Login(String),
     Logout(String),
+    Presentation(String),
 }
 
 fn read(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Result<(), Error> {
@@ -116,7 +118,8 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
     let start = end + 4;
     if bytes.len() > start + length
         || (path != LOGIN && length != 0)
-        || (path != LOGOUT && headers.contains_key("authorization"))
+        || (!matches!(path, LOGOUT | PRESENTATION) && headers.contains_key("authorization"))
+        || (path == PRESENTATION && headers.contains_key("content-type"))
     {
         return Err(Error::Invalid);
     }
@@ -124,7 +127,8 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
         DISCOVERY_PATH if !matches!(method, "GET" | "HEAD") => Err(Error::Method("GET, HEAD")),
         DISCOVERY_PATH => Ok(Request::Discover),
         LOGOUT if method != "DELETE" => Err(Error::Method("DELETE")),
-        LOGOUT => {
+        PRESENTATION if method != "GET" => Err(Error::Method("GET")),
+        LOGOUT | PRESENTATION => {
             let (scheme, token) = headers
                 .get("authorization")
                 .and_then(|v| v.split_once(' '))
@@ -132,7 +136,11 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
             if !scheme.eq_ignore_ascii_case("bearer") {
                 return Err(Error::Unauthorized);
             }
-            Ok(Request::Logout(token.into()))
+            Ok(if path == LOGOUT {
+                Request::Logout(token.into())
+            } else {
+                Request::Presentation(token.into())
+            })
         }
         LOGIN if method != "POST" => Err(Error::Method("POST")),
         LOGIN => {
@@ -239,6 +247,18 @@ pub(super) fn handle(mut stream: TcpStream, service: &Service) -> anyhow::Result
         },
         Ok(Request::Login(player)) => match service.login(&player) {
             Ok(issued) => success(&mut stream, &issued, false),
+            Err(e) => failure(&mut stream, e, head),
+        },
+        Ok(Request::Presentation(token)) => match service.presentation(&token) {
+            Ok(bytes) => send_response(
+                &mut stream,
+                200,
+                reason(200),
+                "application/json; charset=utf-8",
+                &bytes,
+                "private, no-store",
+                true,
+            ),
             Err(e) => failure(&mut stream, e, head),
         },
         Ok(Request::Logout(token)) => match service.logout(&token) {

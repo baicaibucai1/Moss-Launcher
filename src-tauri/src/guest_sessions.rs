@@ -1,5 +1,6 @@
 //! Only summaries cross IPC. Each network operation owns a unique marker so
 //! revoke, cancellation and re-confirmation cannot make a late reply current.
+pub(crate) mod presentation;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -40,6 +41,9 @@ pub enum Action {
     Cancel {
         request_id: String,
     },
+    CancelRead {
+        request_id: String,
+    },
     Logout,
 }
 
@@ -55,6 +59,8 @@ pub enum Summary {
     SignedIn {
         player_name: String,
         expires_at: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        presentation_generation: Option<String>,
     },
     Expired,
     SigningOut,
@@ -74,6 +80,8 @@ pub enum Failure {
     Cancelled,
     Network,
     Rejected,
+    Unauthorized,
+    SessionExpired,
     Invalid,
 }
 
@@ -88,6 +96,7 @@ enum Phase {
         request_id: String,
         player: String,
         credential: Credential,
+        read: presentation::ReadState,
     },
     Expired,
     Logout(Arc<()>),
@@ -107,6 +116,7 @@ impl Phase {
             } => Summary::SignedIn {
                 player_name: player.clone(),
                 expires_at: credential.expires_at,
+                presentation_generation: credential.presentation_generation.clone(),
             },
             Self::Expired => Summary::Expired,
             Self::Logout(_) => Summary::SigningOut,
@@ -196,6 +206,16 @@ pub(crate) fn discover(
             Some(launcher_core::TaskErrorCode::Network | launcher_core::TaskErrorCode::Timeout)
         ),
     };
+    if let Ok(d) = &result
+        && !presentation::advertised(d)
+        && let Ok(mut entries) = state.guest_sessions.lock()
+        && let Some(Entry {
+            phase: Phase::Active { credential, .. },
+            ..
+        }) = entries.get_mut(origin)
+    {
+        credential.presentation_generation = None;
+    }
     if invalidate {
         state.guest_sessions.invalidate(origin);
     }
@@ -235,7 +255,7 @@ impl Operation<'_> {
         }
         Ok(())
     }
-    fn verify(&self) -> Result<(), Failure> {
+    fn verify(&self) -> Result<ServerDescriptor, Failure> {
         self.check()?;
         let discovery = fetch_descriptor(
             self.state,
@@ -249,7 +269,8 @@ impl Operation<'_> {
                 Failure::Network
             }
         })?;
-        policy(&d)
+        policy(&d)?;
+        Ok(d)
     }
     fn login(&self, player: String) -> Reply {
         let result = (|| {
@@ -259,14 +280,17 @@ impl Operation<'_> {
                 .permits
                 .try_acquire()
                 .map_err(|_| Failure::Busy)?;
-            self.verify()?;
-            let c = transport::login(
+            let descriptor = self.verify()?;
+            let mut c = transport::login(
                 #[cfg(test)]
                 self.state.guest_sessions.https.as_ref(),
                 &self.source.origin,
                 &player,
                 || self.check(),
             )?;
+            if !presentation::advertised(&descriptor) {
+                c.presentation_generation = None;
+            }
             self.check()?;
             Ok(c)
         })();
@@ -292,6 +316,7 @@ impl Operation<'_> {
             request_id,
             player,
             credential,
+            read: Default::default(),
         };
         let status = phase.summary();
         entries.insert(
@@ -365,6 +390,17 @@ fn execute(state: &AppState, source: TrustedServerSource, action: Action) -> Rep
     };
     match action {
         Action::Status => Ok(phase.map_or(Summary::SignedOut, |p| p.summary())),
+        Action::CancelRead { request_id } => {
+            if request_id.is_empty() || request_id.len() > 64 {
+                return Err(Failure::Invalid);
+            }
+            if let Some(Phase::Active { read, .. }) = phase {
+                read.cancel(request_id);
+            }
+            Ok(entries
+                .get(origin)
+                .map_or(Summary::SignedOut, |e| e.phase.summary()))
+        }
         Action::Cancel { request_id } => {
             if request_id.is_empty() || request_id.len() > 64 {
                 return Err(Failure::Invalid);

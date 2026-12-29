@@ -1,4 +1,5 @@
 mod https;
+mod presentation_tests;
 mod real_service;
 
 use super::*;
@@ -42,6 +43,8 @@ struct Config {
     descriptor: Value,
     body: String,
     mime: &'static str,
+    presentation: String,
+    presentation_status: u16,
     post: u16,
     delete: u16,
     pause: &'static str,
@@ -49,6 +52,7 @@ struct Config {
 struct Wire {
     config: Mutex<Config>,
     gets: AtomicUsize,
+    reads: AtomicUsize,
     posts: AtomicUsize,
     deletes: AtomicUsize,
     paused: AtomicBool,
@@ -88,11 +92,14 @@ impl Mock {
                 descriptor: descriptor(),
                 body: session().to_string(),
                 mime: "application/json; charset=utf-8",
+                presentation: json!({"displayName":"Synthetic","announcements":[]}).to_string(),
+                presentation_status: 200,
                 post: 200,
                 delete: 204,
                 pause: "",
             }),
             gets: 0.into(),
+            reads: 0.into(),
             posts: 0.into(),
             deletes: 0.into(),
             paused: false.into(),
@@ -184,7 +191,11 @@ impl Wire {
         let mut reader = BufReader::new(&socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let method = line.split_whitespace().next().unwrap();
+        let method = if line.starts_with("GET /v2/presentation ") {
+            "READ"
+        } else {
+            line.split_whitespace().next().unwrap()
+        };
         let mut length = 0;
         let mut auth = false;
         for line in reader.by_ref().lines() {
@@ -202,7 +213,7 @@ impl Wire {
             }
             assert!(!name.eq_ignore_ascii_case("cookie"));
         }
-        assert_eq!(auth, method == "DELETE");
+        assert_eq!(auth, matches!(method, "DELETE" | "READ"));
         let (status, mime, body, paused) = {
             let cfg = self.config.lock().unwrap();
             let (status, mime, body) = match method {
@@ -210,6 +221,11 @@ impl Wire {
                     self.gets.fetch_add(1, SeqCst);
                     assert!(line.starts_with("GET /v2/server "));
                     (200, "application/json", cfg.descriptor.to_string())
+                }
+                "READ" => {
+                    self.reads.fetch_add(1, SeqCst);
+                    assert_eq!(length, 0);
+                    (cfg.presentation_status, cfg.mime, cfg.presentation.clone())
                 }
                 "POST" => {
                     self.posts.fetch_add(1, SeqCst);
@@ -257,6 +273,10 @@ impl Wire {
     }
 }
 
+fn install_audit() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| log::set_logger(&Audit).unwrap());
+}
 struct Audit;
 static LEAK: AtomicBool = AtomicBool::new(false);
 static LOGS: AtomicUsize = AtomicUsize::new(0);
@@ -308,7 +328,7 @@ fn real_command_json_restart_and_log_redaction() {
         response
     };
     let before = crate::server_sources::tests::tree_snapshot(dir.path());
-    log::set_logger(&Audit).unwrap();
+    install_audit();
     let old = log::max_level();
     log::set_max_level(log::LevelFilter::Debug);
     let request = json!({"action":"login","playerName":"Guest_7","requestId":"scope-a"});

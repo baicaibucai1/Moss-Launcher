@@ -20,7 +20,8 @@ impl Ipc {
             .invoke_handler(tauri::generate_handler![
                 crate::server_discovery::discover_moss_server,
                 crate::server_sources::remember_trusted_server_source,
-                guest_session
+                guest_session,
+                crate::guest_sessions::presentation::guest_presentation
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -52,6 +53,9 @@ impl Ipc {
         .unwrap_or_else(|_| panic!("discovery IPC failed"))
     }
     fn confirm(&self, origin: &str) {
+        self.confirm_capabilities(origin, json!(["sessions"]));
+    }
+    fn confirm_capabilities(&self, origin: &str, capabilities: Value) {
         let result = self.discover(origin);
         assert!(
             result["status"] == "found" && result["origin"] == origin,
@@ -59,7 +63,7 @@ impl Ipc {
         );
         assert!(
             result["descriptor"]["serverId"] == ID
-                && result["descriptor"]["capabilities"] == json!(["sessions"])
+                && result["descriptor"]["capabilities"] == capabilities
         );
         let saved=self.call("remember_trusted_server_source",json!({"origin":origin,"expectedServerId":ID,"confirmationToken":result["confirmationToken"]}));
         assert!(
@@ -77,6 +81,16 @@ impl Ipc {
         self.call(
             "guest_session",
             json!({"source":{"origin":origin,"serverId":ID},"request":request}),
+        )
+    }
+    fn presentation(&self, origin: &str, generation: &str) -> Result<Value, Value> {
+        self.call(
+            "guest_presentation",
+            json!({
+                "source":{"origin":origin,"serverId":ID},
+                "generation": generation,
+                "requestId": "read-test"
+            }),
         )
     }
     fn signed_in(&self, origin: &str, action: &str) {
@@ -148,6 +162,13 @@ fn https_ipc_roundtrip_and_redirects() {
         ctl.mode("valid");
         ipc.signed_in(&origin, "login");
         ipc.signed_in(&origin, "status");
+        let before = ctl.stats();
+        assert!(
+            ipc.presentation(&origin, "1")
+                .is_err_and(|e| e == "unauthorized")
+        );
+        assert_eq!(ctl.stats(), before);
+        assert_eq!(before.presentation, 0);
         ipc.logout(&origin, "loggedOut");
         ipc.signed_in(&origin, "login");
         ctl.mode("redirect_delete");
@@ -375,4 +396,103 @@ fn independent_https_origins_and_replaced_server_id() {
         ipc.logout(&b.origin, "loggedOut");
         assert_eq!(b.stats().delete, 1);
     });
+}
+
+#[test]
+#[ignore = "requires explicit ML-L6 HTTPS opt-in, player binary, OpenSSL and Python"]
+fn authorized_presentation_is_explicit_private_and_bound_to_one_login() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let dir = policy(ID, 600);
+    let file = dir.path().join("guest-policy.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    config["presentation"] = json!(true);
+    fs::write(file, config.to_string()).unwrap();
+    let title = "<b>News</b>";
+    let body = "<script>test</script> https://example.invalid/";
+    let content = json!({"displayName":"Synthetic Hub","announcements":[
+        {"id":"first","revision":1,"title":title,"body":body,"publishedAt":1},
+        {"id":"old","revision":1,"title":"Expired","body":"Past","publishedAt":1,"expiresAt":2},
+        {"id":"future","revision":1,"title":"Later","body":"Future","publishedAt":now()+3600}
+    ]});
+    fs::write(dir.path().join("presentation.json"), content.to_string()).unwrap();
+    let registry = tree_snapshot(dir.path());
+    let backend = Process::start(dir.path(), ID, 0, true);
+    let mut clients = transport::TestHttps::default();
+    let (_front, mut ctl) = Front::start(backend.port(), &mut clients);
+    let state = setup(path, clients);
+    fs::create_dir_all(path.join("minecraft/saves/demo")).unwrap();
+    fs::write(path.join("minecraft/saves/demo/level.dat"), b"world").unwrap();
+    fs::create_dir_all(path.join("v1")).unwrap();
+    fs::write(path.join("v1/accounts.json"), b"synthetic").unwrap();
+    let before = tree_snapshot(path);
+    let origin = ctl.origin.clone();
+    let expected = json!({"version":1,"sources":[{"origin":origin,"serverId":ID}]});
+    bounded(move || {
+        let ipc = Ipc::new(state);
+        ipc.confirm_capabilities(&origin, json!(["sessions", "presentation"]));
+        assert!(
+            ipc.presentation(&origin, "1")
+                .is_err_and(|e| e == "unauthorized")
+        );
+        let login = ipc
+            .session(&origin, "login")
+            .unwrap_or_else(|_| panic!("login"));
+        let gen_id = login["presentationGeneration"].as_str().unwrap();
+        assert!(gen_id.parse::<u64>().is_ok());
+        assert!(
+            login
+                == json!({"status":"signedIn","playerName":"Guest_7","expiresAt":login["expiresAt"],"presentationGeneration":gen_id})
+        );
+        assert_eq!(ctl.stats().presentation, 0);
+        let result = ipc.presentation(&origin, gen_id);
+        let text = json!({
+            "displayName":"Synthetic Hub",
+            "announcements":[{"title":title,"body":body,"expiresAt":null}]
+        });
+        assert!(result.is_ok_and(|v| v == text));
+        assert_eq!(ctl.stats().presentation, 1);
+        ctl.mode("redirect_presentation");
+        assert!(
+            ipc.presentation(&origin, gen_id)
+                .is_err_and(|e| e == "invalid")
+        );
+        let counts = ctl.mode("after_get_wrong");
+        assert_eq!((counts.presentation, counts.redirects), (2, 1));
+        assert!(
+            ipc.presentation(&origin, gen_id)
+                .is_err_and(|e| e == "network")
+        );
+        let next = ctl.mode("valid");
+        assert_eq!(
+            next,
+            fixture::Counts {
+                get: counts.get + 1,
+                http: counts.http + 1,
+                connections: counts.connections + 2,
+                ..counts
+            }
+        );
+        ipc.logout(&origin, "loggedOut");
+        assert!(
+            ipc.presentation(&origin, gen_id)
+                .is_err_and(|e| e == "unauthorized")
+        );
+        let second = ipc
+            .session(&origin, "login")
+            .unwrap_or_else(|_| panic!("second login"));
+        assert!(second["presentationGeneration"] != gen_id);
+        assert!(
+            ipc.presentation(&origin, gen_id)
+                .is_err_and(|e| e == "unauthorized")
+        );
+        assert_eq!(ctl.stats().presentation, 2);
+        ipc.logout(&origin, "loggedOut");
+    });
+    let mut after = tree_snapshot(path);
+    let store = after
+        .remove(Path::new("trusted-server-sources.json"))
+        .unwrap();
+    assert!(serde_json::from_slice::<Value>(&store).is_ok_and(|v| v == expected));
+    assert!(before == after && registry == tree_snapshot(dir.path()));
 }

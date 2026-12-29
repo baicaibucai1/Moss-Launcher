@@ -1895,9 +1895,20 @@ export async function discoverMossServer(
   });
 }
 
-export async function guestSession(source: TrustedServerSource, request: GuestRequest): Promise<GuestSummary> {
+export type GuestState = GuestSummary & { presentationGeneration?: string };
+export interface GuestPresentation {
+  displayName: string;
+  announcements: { title: string; body: string; expiresAt: number | null }[];
+}
+
+export async function guestPresentation(source: TrustedServerSource, generation: string, requestId: string): Promise<GuestPresentation> {
+  if (!isTauriRuntime()) throw new Error("请在桌面应用中查看公告。");
+  return invoke<GuestPresentation>("guest_presentation", { source, generation, requestId });
+}
+
+export async function guestSession(source: TrustedServerSource, request: GuestRequest | { action: "cancelRead"; requestId: string }): Promise<GuestState> {
   if (!isTauriRuntime()) throw new Error("游客会话需要在桌面应用中使用。");
-  return invoke<GuestSummary>("guest_session", { source, request });
+  return invoke<GuestState>("guest_session", { source, request });
 }
 
 export async function listTrustedServerSources(): Promise<TrustedServerSource[]> {

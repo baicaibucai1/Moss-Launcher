@@ -731,6 +731,7 @@ pub fn run() {
             server_accounts::list_server_accounts,
             server_discovery::discover_moss_server,
             guest_sessions::guest_session,
+            guest_sessions::presentation::guest_presentation,
             server_sources::list_trusted_server_sources,
             server_sources::remember_trusted_server_source,
             server_sources::revoke_trusted_server_source,

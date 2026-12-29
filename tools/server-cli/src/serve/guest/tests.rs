@@ -207,6 +207,7 @@ fn strict_http_framing_targets_and_guest_schema() {
         r#"{"method":"official","playerName":"Guest_7"}"#,
         r#"{"method":"guest","playerName":"Guest_7","verified":true}"#,
         r#"{"method":"guest","playerName":"Guest_7","scopes":["join"]}"#,
+        r#"{"method":"guest","playerName":"Guest_7","scopes":["presentation:read"]}"#,
         r#"{"method":"guest","playerName":"Guest_7","subjectId":"fake"}"#,
     ] {
         exchange(
@@ -293,4 +294,123 @@ fn concurrent_case_variants_share_one_slot_and_logout_is_atomic() {
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     assert!(results.contains(&Err(Error::Unauthorized)));
     assert!(s.login("shared").is_ok());
+}
+
+fn enable(dir: &Path) {
+    let mut policy = registry();
+    policy["presentation"] = json!(true);
+    fs::write(dir.join(FILE), policy.to_string()).unwrap();
+    fs::write(
+        dir.join(CONTENT),
+        json!({"displayName":"Synthetic","announcements":[]}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn presentation_is_bound_to_policy_owner_and_live_grant() {
+    let (dir, default) = setup();
+    let old = default.login("Guest").unwrap();
+    assert!(
+        old.scopes.is_empty()
+            && !default
+                .descriptor
+                .capabilities
+                .iter()
+                .any(|c| c == "presentation")
+    );
+    assert!(matches!(
+        default.presentation(&old.session_token),
+        Err(Error::Denied)
+    ));
+    enable(dir.path());
+    let start = || Service::load(dir.path().into(), ID).unwrap();
+    let service = start();
+    assert!(
+        service
+            .descriptor
+            .capabilities
+            .iter()
+            .any(|c| c == "presentation")
+    );
+    let first = service.login("Guest").unwrap();
+    assert_eq!(first.scopes, [READ]);
+    let key = &first.session_token;
+    assert!(parse_presentation(&service.presentation(key).unwrap()).is_ok());
+    assert!(matches!(
+        start().presentation(key),
+        Err(Error::Unauthorized)
+    ));
+    service.sessions.lock().unwrap()[0].presentation_owner = Some("other".into());
+    assert!(matches!(service.presentation(key), Err(Error::Denied)));
+    service.logout(key).unwrap();
+    assert!(matches!(
+        service.presentation(key),
+        Err(Error::Unauthorized)
+    ));
+    let next = service.login("Guest").unwrap();
+    service.sessions.lock().unwrap()[0].deadline = Instant::now();
+    assert!(matches!(
+        service.presentation(&next.session_token),
+        Err(Error::Unauthorized)
+    ));
+    let last = service.login("Guest").unwrap();
+    let mut changed = registry();
+    changed["presentation"] = json!(true);
+    changed["restrictedNames"] = json!(["Guest"]);
+    fs::write(dir.path().join(FILE), changed.to_string()).unwrap();
+    assert!(matches!(
+        service.presentation(&last.session_token),
+        Err(Error::Unavailable)
+    ));
+    enable(dir.path());
+    fs::write(
+        dir.path().join(CONTENT),
+        json!({"displayName":"Changed","announcements":[]}).to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        service.presentation(&last.session_token),
+        Err(Error::Unavailable)
+    ));
+    for invalid in [
+        "{}".into(),
+        " ".repeat(MAX_PRESENTATION_BYTES + 1),
+        r#"{"displayName":"One","displayName":"Two","announcements":[]}"#.into(),
+    ] {
+        fs::write(dir.path().join(CONTENT), invalid).unwrap();
+        assert!(Service::load(dir.path().into(), ID).is_err());
+    }
+    fs::remove_file(dir.path().join(CONTENT)).unwrap();
+    assert!(Service::load(dir.path().into(), ID).is_err());
+}
+
+#[test]
+fn presentation_requires_exact_get_and_current_bearer() {
+    let (dir, _) = setup();
+    enable(dir.path());
+    let s = Service::load(dir.path().into(), ID).unwrap();
+    let path = "/v2/presentation";
+    for method in ["HEAD", "POST", "PUT", "DELETE"] {
+        exchange(&s, method, path, "", "", 405);
+    }
+    exchange(&s, "GET", path, "", "", 401);
+    exchange(
+        &s,
+        "GET",
+        path,
+        "Authorization: Bearer invalid\r\n",
+        "",
+        401,
+    );
+    exchange(&s, "GET", "/v2/presentation?x=y", "", "", 400);
+    exchange(&s, "GET", path, "Content-Length: 1\r\n", "x", 400);
+    exchange(
+        &s,
+        "GET",
+        path,
+        "Content-Type: application/json\r\n",
+        "",
+        400,
+    );
 }

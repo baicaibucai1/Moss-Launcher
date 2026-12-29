@@ -141,6 +141,7 @@ pub(super) struct Counts {
     pub get: u32,
     pub post: u32,
     pub delete: u32,
+    pub presentation: u32,
     pub bearer: u32,
     pub redirected: u32,
     pub denied: u32,
@@ -158,7 +159,7 @@ impl Control {
         writeln!(self.input, "{mode}").unwrap();
         let counts = self.rx.recv_timeout(LIMIT).expect("fixture counters");
         assert_eq!(counts.redirected, 0, "unexpected redirect connection");
-        assert_eq!(counts.bearer, counts.delete);
+        assert_eq!(counts.bearer, counts.delete + counts.presentation);
         counts
     }
     pub fn stats(&mut self) -> Counts {

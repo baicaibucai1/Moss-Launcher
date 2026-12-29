@@ -12,7 +12,7 @@ import time
 HOST = "127.0.0.1"
 CRLF = bytes([13, 10])
 ROUTES = {"get": ("GET", "/v2/server"), "post": ("POST", "/v2/sessions"),
-          "delete": ("DELETE", "/v2/sessions/current")}
+          "delete": ("DELETE", "/v2/sessions/current"), "presentation": ("GET", "/v2/presentation")}
 TARGETS = {f"{m} {p} HTTP/1.1".encode(): k for k, (m, p) in ROUTES.items()}
 HEADERS = {b"host", b"accept", b"connection", b"content-type", b"content-length", b"authorization"}
 
@@ -57,7 +57,7 @@ def decode_request(sock, authority, first):
     require(re.fullmatch(rb"0|[1-9][0-9]{0,3}", length) and int(length) <= 1024)
     require((route == "post") == (int(length) > 0))
     auth = headers.get(b"authorization")
-    if route == "delete":
+    if route in ("delete", "presentation"):
         require(auth and re.fullmatch(rb"Bearer [0-9a-f]{64}", auth))
     else:
         require(auth is None)
@@ -89,8 +89,11 @@ def forward(port, route, body, auth):
     try:
         backend.request(method, path, body or None, headers)
         with backend.getresponse() as response:
-            data = response.read(16385)
-            require(len(data) <= 16384 and response.getheader("Cache-Control") == "no-store")
+            private = route == "presentation" and response.status == 200
+            limit = 65536 if private else 16384
+            data = response.read(limit + 1)
+            require(len(data) <= limit and response.getheader("Cache-Control") ==
+                    ("private, no-store" if private else "no-store"))
             require(response.status in (200, 204, 400, 401, 403, 409, 429, 503))
             if response.status != 204:
                 require(response.getheader("Content-Type").split(";")[0] == "application/json")
@@ -99,9 +102,9 @@ def forward(port, route, body, auth):
         backend.close()
 
 
-def reply(sock, status, data=b"", location=None):
+def reply(sock, status, data=b"", location=None, private=False):
     lines = [f"HTTP/1.1 {status} {http.client.responses[status]}",
-             "Connection: close", "Cache-Control: no-store"]
+             "Connection: close", "Cache-Control: private, no-store" if private else "Cache-Control: no-store"]
     if location:
         lines.append(f"Location: {location}")
     if status != 204:
@@ -140,7 +143,7 @@ def run(backend):
         authority = f"{HOST}:{port}".encode("ascii")
         target = f"https://{HOST}:{sink.getsockname()[1]}"
         counts = dict(port=port, connections=0, http=0, get=0, post=0, delete=0,
-                      bearer=0, redirected=0, denied=0, invalid=0, redirects=0)
+                      presentation=0, bearer=0, redirected=0, denied=0, invalid=0, redirects=0)
         print(json.dumps(counts), flush=True)
         while time.monotonic() < until:
             try:
@@ -156,7 +159,7 @@ def run(backend):
                     return
                 if cmd != "stats":
                     require(cmd in contexts or cmd in ("redirect_get", "redirect_post", "redirect_delete",
-                                                       "after_get_wrong", "after_get_unknown"))
+                                                       "after_get_wrong", "after_get_unknown", "redirect_presentation"))
                     mode = cmd
                 print(json.dumps(counts), flush=True)
             except queue.Empty:
@@ -191,7 +194,7 @@ def run(backend):
                             mode = mode.removeprefix("after_get_")
                         status, data = forward(backend, route, body, auth)
                         counts["denied"] += int(status == 403)
-                        reply(tls, status, data)
+                        reply(tls, status, data, private=route == "presentation" and status == 200)
                 except OSError:
                     # Native TLS may close either during or just after the handshake.
                     continue
