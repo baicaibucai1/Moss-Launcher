@@ -1,6 +1,6 @@
 # Moss Service 与 ServiceLink 设计方案及操作流程
 
-**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L2 与 MS-P2B**
+**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L3 与 MS-P2T**
 
 适用于 Moss Launcher、服务器端 Moss Service、管理端 Moss ServiceLink、管理员 CLI 与受限 Agent 会话。本文记录产品决策与目标流程。现阶段可执行的命令、运维步骤和限制见 [Moss Service 服务端管理入口](../tools/mossctl/README.md)，测试进度见 [分期记录](#delivery)。
 
@@ -45,12 +45,12 @@
 
 | 本地依据 | 已有能力 | 设计需要补齐的部分 |
 |---|---|---|
-| [Moss Service 管理 CLI](../tools/mossctl/README.md) | Linux 双实例只读接管、受限 SSH、事件审计、本机主体和设备配对、独立审批的本机只读会话 | 远程设备传输、ServiceLink 接入和写操作审批执行 |
+| [Moss Service 管理 CLI](../tools/mossctl/README.md) | Linux 双实例只读接管、受限 SSH、事件审计、本机主体和设备配对、独立审批的本机与受限 SSH 只读会话 | ServiceLink 正式客户端、写操作审批与执行 |
 | [服务端 CLI](../tools/server-cli/README.md) 与 [命令入口](../tools/server-cli/src/main.rs) | `mossbridge-server` 提供 `serve`、`publish`、`verify`、`mods`、`backup`、`panel` 等命令，部分支持 JSON | 常驻管理服务、远端控制、角色、审批和可恢复任务 |
 | [部署模板](../tools/server-cli/mossbridge-update.service) 与 [项目模式](../tools/server-cli/src/ops.rs) | 模板只启动 `serve --root`。`serve --dir` 读取项目配置和发布目录 | 统一项目注册与权限检查，显式区分已有部署方式 |
 | [管理动作](../tools/server-cli/src/admin.rs) 与 [备份](../tools/server-cli/src/backup.rs) | 文件写锁、模组标识与摘要检查、单 JAR 历史回退、配置备份、停服后手动备份世界 | `--stopped` 目前依赖操作者声明。远程变更需独立确认进程状态和恢复条件 |
 | [服务器回环面板](../tools/server-cli/src/serve/panel.rs) 与 [原桌面端](../apps/service/README.md) | `panel` 是服务器上的独立 Web 入口。`apps/service` 是旧版 Windows 桌面管理应用 | 后者对应未来 ServiceLink。旧面板、CLI 和脚本的写操作必须纳入同一授权路径 |
-| [玩家协议](protocol/README.md) 与 [游戏登录桥](../server-bridge/README.md) | 已有 V1 账户和分发、可选 V2 发现、桌面来源确认与离线预览、部分准入逻辑和特定 NeoForge 离线登录集成 | V2 短期票据、严格入服、完整私有分发仍需运行层接入及联调 |
+| [玩家协议](protocol/README.md) 与 [游戏登录桥](../server-bridge/README.md) | 已有 V1 账户和分发、可选 V2 发现、桌面来源确认、离线预览、游客会话客户端、部分准入逻辑和特定 NeoForge 离线登录集成 | V2 短期票据、严格入服、完整私有分发仍需运行层接入及联调 |
 
 现有 [V2 设计](protocol/v2.md) 限定第一阶段不开放远程管理员 HTTP 接口。本方案新增独立的管理协议，沿用原有玩家端约束。仓库内的部署模板无法证明线上启用了哪些组件。
 
@@ -544,7 +544,15 @@ Linux 首选评估 [nftables](https://netfilter.org/projects/nftables/manpage.ht
 | [Service](engineering/MS-P2B.md) `b91e747` | 服主按需开启本机设备连接。配对设备证明持有私钥，服主独立查看并审批，限单个实例、最长 300 秒。请求前和返回前都复核授权。Windows 36 项、Linux 43 项、配对 4 组、本机会话 13 组及受限 SSH 5 组验收通过 | 仅支持状态和脱敏事件。P1 受限 SSH Agent 不能调用审批命令。尚无远程设备登录、ServiceLink 接入或受管写操作 |
 | 测试机 | 备份 P2A 后升级管理程序。隔离测试身份库连接宿主 systemd worker，连续三轮通过审批、状态查询、拒绝跨实例、脱敏事件和撤权断开。两实例健康，原六个服务的 PID 和重启计数不变，临时账户和授权已清理 | 首轮额外隔离 PID 时查询失败并回退。保留挂载和网络隔离、使用宿主进程视图后通过。具体失败原因尚未单独证明。未改变系统 SSH、游戏配置或防火墙 |
 
-**下一批**　[ML-L3 游客会话](engineering/ML-L3.md) 使用模拟玩家服务验证登录和注销。[MS-P2T 只读管理传输](engineering/MS-P2T.md) 在隔离回环 SSH 环境验证远程设备原型。玩家 `serverId` 与管理 `serviceId` 独立。原有本机入口继续限本机使用。完成独立审批、重放防护和断线撤权验收后，再评审 ServiceLink 接入和写任务。以下各阶段描述目标范围。
+**ML-L3 与 MS-P2T 集成验收**
+
+| 交付 | 已核实 | 尚未覆盖 |
+|---|---|---|
+| [Launcher](engineering/ML-L3.md) `303c7b5` | 已记住且允许游客的来源可显式发起短期会话。令牌仅保存在 Rust 内存中，身份变化、来源撤销和到期均可清理。Windows Rust 分包测试 670 项通过、15 项忽略，前端 12 项通过。单调时钟限制本地时长，防止回拨延长会话 | 使用模拟回环服务与 Tauri 测试运行时。未验证实际玩家服务登录、公网 TLS、桌面 GUI 或入服。仅本机清理时，远端仍可能有效至到期 |
+| [Service](engineering/MS-P2T.md) `0f73988` | 独立 SSH 强制命令、设备证明和服主审批，单实例只读。Windows 38 项、Linux 48 项，配对 4 组、本机 13 组、模拟传输 11 组、OpenSSH 回环 12 组及故障清理通过。测试脚本逐连接核对正常断开原因及命令退出结果 | 固定测试客户端与临时身份。无对外管理监听或常驻设备入口，未接正式 ServiceLink。SSH 主机公钥与服务身份需独立预置 |
+| 测试机 | 已备份并更新管理程序。三轮隔离 OpenSSH 经真实 systemd worker 查询状态和脱敏事件，验证跨实例拒绝与撤权。审计确认六次读取成功。两实例健康，六个服务的 PID 和重启计数未变，临时身份及目录已清理 | 首次联调脚本未能挂载控制套接字，已自动回退。修正临时挂载路径后重新验收。系统 SSH、游戏和防火墙未变 |
+
+**下一批**　[ML-L4](engineering/ML-L4.md) 由客户端开发者补齐玩家服务的回环实验接口与跨进程联调。[MS-P2C](engineering/MS-P2C.md) 先在独立的本机演练入口验证更新申请、独立审批和持久化恢复，禁止真实部署。P2T 保持只读。ServiceLink 首版可按已验证的只读协议设计，正式接入前需审查主机与设备密钥保管。以下各阶段描述目标范围。
 
 | 阶段 | 要交付的能力 | 进入下一阶段前的验证 |
 |---|---|---|
