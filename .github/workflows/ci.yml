@@ -126,18 +126,29 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Test Rust workspace
-        # Hosted Windows often supplies an 8.3 path under RUNNER~1.
-        # Use the runner's absolute scratch directory consistently for test fixtures.
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: cargo test --workspace --locked
+        # The identity tests require a private, current-user-owned base. Hosted
+        # scratch directories may be owned by Administrators or use a short alias.
+        shell: pwsh
+        run: |
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;${sid})")
+          $path = Join-Path $env:RUNNER_TEMP ("moss-tests-" + [guid]::NewGuid().ToString("N"))
+          [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($path), $acl)
+          $env:TEMP = $env:TMP = $path
+          cargo test --workspace --locked
 
       - name: Lint Rust workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build frontend
         run: pnpm build
+
+      - name: Check real ServiceLink desktop
+        run: |
+          pnpm servicelink:ui
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo check --locked -p moss-servicelink --features desktop
 
       - name: Build independent Moss Service desktop
         run: pnpm service:tauri build --no-bundle -- --locked
