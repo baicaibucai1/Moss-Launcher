@@ -4,11 +4,13 @@ import {
   guestConfirmation, guestError, guestPurpose, guestRequests, guestStatus,
   type GuestRequest,
 } from "../lib/guestSession";
+import { GuestReleasePreview } from "./GuestReleasePreview";
 import { Field, Notice } from "./Primitives";
 
-export function GuestSessionPanel({ source: { origin, serverId }, allowLogin }: {
+export function GuestSessionPanel({ source: { origin, serverId }, allowLogin, releasesAvailable }: {
   source: TrustedServerSource;
   allowLogin: boolean;
+  releasesAvailable: boolean;
 }) {
   const source = useMemo(() => ({ origin, serverId }), [origin, serverId]);
   const [name, setName] = useState("");
@@ -80,6 +82,11 @@ export function GuestSessionPanel({ source: { origin, serverId }, allowLogin }: 
       {active && (
         <GuestAnnouncements key={summary.presentationGeneration} source={source}
           generation={summary.presentationGeneration} expiresAt={summary.expiresAt}
+          refreshStatus={() => void run({ action: "status" })} />
+      )}
+      {active && allowLogin && releasesAvailable && (
+        <GuestReleasePreview key={"release-" + summary.releaseGeneration} source={source}
+          generation={summary.releaseGeneration} expiresAt={summary.expiresAt}
           refreshStatus={() => void run({ action: "status" })} />
       )}
     </Notice>

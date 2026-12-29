@@ -88,12 +88,19 @@ import { renderToStaticMarkup } from "react-dom/server";
 const panel = await readFile(new URL("../../src/components/GuestSessionPanel.tsx", import.meta.url), "utf8");
 const { code } = await transformWithOxc(panel, "GuestSessionPanel.tsx", { jsx: { runtime: "automatic" } });
 const moduleUrl = (source) => "data:text/javascript;base64," + Buffer.from(source).toString("base64");
-const compiled = code
+const releasePanel = await readFile(new URL("../../src/components/GuestReleasePreview.tsx", import.meta.url), "utf8");
+const releaseCode = (await transformWithOxc(releasePanel, "GuestReleasePreview.tsx", { jsx: { runtime: "automatic" } })).code;
+function compile(code) {
+  return code
   .replace('"react"', JSON.stringify(import.meta.resolve("react")))
   .replace('"react/jsx-runtime"', JSON.stringify(import.meta.resolve("react/jsx-runtime")))
   .replace('"../lib/guestSession"', JSON.stringify(new URL("../../src/lib/guestSession.ts", import.meta.url).href))
-  .replace('"../api"', JSON.stringify(moduleUrl("export function guestPresentation(){throw Error('unexpected read')} export const guestSession=guestPresentation;")))
+  .replace('"../api"', JSON.stringify(moduleUrl("export function guestPresentation(){throw Error('unexpected read')} export const guestSession=guestPresentation, releaseTargets=guestPresentation, previewGuestRelease=guestPresentation;")))
   .replace('"./Primitives"', JSON.stringify(moduleUrl("export const Notice='section', Field='label';")));
+}
+const releaseModule = moduleUrl(compile(releaseCode));
+const { GuestReleasePreview, Comparison, ReleaseDetails, releaseError, releaseRequests, validChannel } = await import(releaseModule);
+const compiled = compile(code).replace('"./GuestReleasePreview"', JSON.stringify(releaseModule));
 const { AnnouncementText, visibleText, presentationError, GuestSessionPanel, GuestAnnouncements } = await import(moduleUrl(compiled));
 
 test("only an active login with the presentation grant renders a manual read button", () => {
@@ -137,4 +144,49 @@ test("local expiry removes content at the boundary, empty and failed states stay
 test("expired announcement credentials require login while denial only removes read access", () => {
   assert.match(presentationError("sessionExpired"), /重新登录/);
   assert.match(presentationError("unauthorized"), /无权读取/);
+});
+
+test("release checks require permission, a live session, channel and explicit instance", () => {
+  const props = { source: trusted, expiresAt: Math.floor(Date.now()/1000) + 60 };
+  const render = (component, extra) => renderToStaticMarkup(createElement(component, { ...props, ...extra }));
+  assert.match(render(GuestReleasePreview, {}), /无权预览/);
+  assert.equal(render(GuestReleasePreview, { generation: "3", expiresAt: 1 }), "");
+  const selected = { generation: "3", target: { id: "local", name: "Demo" }, channel: "stable" };
+  assert.match(render(Comparison, { ...selected, target: undefined }), /disabled/);
+  assert.match(render(Comparison, { ...selected, channel: "" }), /disabled/);
+  const html = render(Comparison, selected);
+  assert.match(html, /预览服务器更新/);
+  assert.doesNotMatch(html, /disabled|安装|应用更新|下载/);
+});
+
+test("release display uses actual counts and inert text, never infers installation or running state", () => {
+  const data = { channel: "stable", packVersion: "<script>v2</script>", minecraft: "1.21.1", maintenance: true,
+    counts: { added: 501, changed: 2, deleted: 3, conflict: 4, extra: 0, unchanged: 0, userModified: 1 },
+    needsReview: true, entriesTruncated: true, entries: [{ change: "conflict", relativePath: "mods/a.jar" }] };
+  const html = renderToStaticMarkup(createElement(ReleaseDetails, { data, instanceName: "Demo" }));
+  for (const word of ["stable", "维护中", "&lt;script&gt;", "新增 501", "修改 2", "删除 3", "冲突 4", "前 500", "mods/a.jar", "人工核对"]) assert.ok(html.includes(word));
+  assert.doesNotMatch(html, /<script|已安装|运行中|<button/);
+  assert.match(releaseError("ownership"), /归属/);
+  assert.match(releaseError("staleRelease"), /切换版本/);
+  assert.match(releaseError("sessionExpired"), /重新登录/);
+  assert.match(releaseError("unauthorized"), /无权/);
+  assert.doesNotMatch(releaseError("private-detail"), /private-detail/);
+});
+test("release selection rejects aliases, prevents duplicate checks and discards late results", () => {
+  for (const value of ["", "_stable", "-a", "../stable", "Stable", "a.b", "a".repeat(33), "st%61ble", "stable "]) {
+    assert.equal(validChannel(value), false);
+  }
+  for (const value of ["stable", "1_beta-2", "a".repeat(32)]) assert.ok(validChannel(value));
+  const requests = releaseRequests();
+  const old = requests.begin();
+  assert.ok(old);
+  assert.equal(requests.begin(), null);
+  assert.equal(requests.cancel(), old);
+  const current = requests.begin();
+  assert.notEqual(current, old);
+  assert.equal(requests.finish(old), false);
+  assert.equal(requests.begin(), null);
+  assert.ok(requests.finish(current));
+  assert.equal(requests.finish(current), false);
+  assert.equal(requests.cancel(), null);
 });

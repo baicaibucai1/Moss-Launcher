@@ -21,7 +21,9 @@ impl Ipc {
                 crate::server_discovery::discover_moss_server,
                 crate::server_sources::remember_trusted_server_source,
                 guest_session,
-                crate::guest_sessions::presentation::guest_presentation
+                crate::guest_sessions::presentation::guest_presentation,
+                crate::guest_sessions::releases::preview_guest_release,
+                crate::guest_sessions::releases::release_targets
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -91,6 +93,20 @@ impl Ipc {
                 "generation": generation,
                 "requestId": "read-test"
             }),
+        )
+    }
+    fn preview(
+        &self,
+        origin: &str,
+        generation: &str,
+        id: &str,
+        channel: &str,
+    ) -> Result<Value, Value> {
+        self.call(
+            "preview_guest_release",
+            json!({"source":{"origin":origin,"serverId":ID},"selection":{
+                "generation":generation,"requestId":"compare","instanceId":id,"channel":channel
+            }}),
         )
     }
     fn signed_in(&self, origin: &str, action: &str) {
@@ -169,6 +185,11 @@ fn https_ipc_roundtrip_and_redirects() {
         );
         assert_eq!(ctl.stats(), before);
         assert_eq!(before.presentation, 0);
+        assert!(
+            ipc.preview(&origin, "1", "missing", "stable")
+                .is_err_and(|e| e == "unauthorized")
+        );
+        assert_eq!(ctl.stats(), before);
         ipc.logout(&origin, "loggedOut");
         ipc.signed_in(&origin, "login");
         ctl.mode("redirect_delete");
@@ -444,7 +465,13 @@ fn authorized_presentation_is_explicit_private_and_bound_to_one_login() {
             login
                 == json!({"status":"signedIn","playerName":"Guest_7","expiresAt":login["expiresAt"],"presentationGeneration":gen_id})
         );
-        assert_eq!(ctl.stats().presentation, 0);
+        let before = ctl.stats();
+        assert_eq!(before.presentation, 0);
+        assert!(
+            ipc.preview(&origin, gen_id, "missing", "stable")
+                .is_err_and(|e| e == "unauthorized")
+        );
+        assert_eq!(ctl.stats(), before);
         let result = ipc.presentation(&origin, gen_id);
         let text = json!({
             "displayName":"Synthetic Hub",
@@ -495,4 +522,159 @@ fn authorized_presentation_is_explicit_private_and_bound_to_one_login() {
         .unwrap();
     assert!(serde_json::from_slice::<Value>(&store).is_ok_and(|v| v == expected));
     assert!(before == after && registry == tree_snapshot(dir.path()));
+}
+
+#[test]
+#[ignore = "requires explicit ML-L7 HTTPS opt-in, player binary, OpenSSL and Python"]
+fn active_release_requires_current_reference_session_and_selection() {
+    let dir = policy(ID, 600);
+    release_tests::data(dir.path(), true);
+    let registry = tree_snapshot(dir.path());
+    let backend = Process::start(dir.path(), ID, 0, true);
+    let mut clients = transport::TestHttps::default();
+    let (_front, mut ctl) = Front::start(backend.port(), &mut clients);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_path_buf();
+    let state = setup(&path, clients);
+    let id = release_tests::target(&state);
+    let origin = ctl.origin.clone();
+    bounded(move || {
+        let ipc = Ipc::new(state.clone());
+        ipc.confirm_capabilities(&origin, json!(["sessions", "presentation", "releases"]));
+        let before = tree_snapshot(&path);
+        let targets = ipc.call("release_targets", json!({})).unwrap();
+        assert!(targets == json!([{"id":id,"name":"Demo"}]));
+        let login = || {
+            ipc.session(&origin, "login")
+                .unwrap_or_else(|_| panic!("login"))
+        };
+        let first = login();
+        let generation = first["releaseGeneration"].as_str().unwrap();
+        let run = || ipc.preview(&origin, generation, &id, "stable");
+        let zero = ctl.stats();
+        assert_eq!((zero.channel, zero.manifest), (0, 0));
+        for (instance, channel) in [("missing", "stable"), (&id, "../beta"), (&id, "Stable")] {
+            assert!(ipc.preview(&origin, generation, instance, channel).is_err());
+        }
+        assert_eq!(ctl.stats(), zero);
+        release_tests::check(run().unwrap_or_else(|_| panic!("HTTPS preview")));
+        let c = ctl.stats();
+        assert_eq!((c.channel, c.manifest, c.invalid), (2, 1, 0));
+        assert!(
+            ipc.preview(&origin, generation, &id, "beta")
+                .is_err_and(|e| e == "noRelease")
+        );
+        assert_eq!(ctl.stats().manifest, 1);
+        for (mode, reason) in [
+            ("redirect_channel", "invalid"),
+            ("redirect_manifest", "invalid"),
+            ("drift", "staleRelease"),
+            ("tamper", "invalid"),
+            ("bad_cache", "invalid"),
+            ("oversize", "invalid"),
+            ("after_get_wrong", "network"),
+        ] {
+            ctl.mode(mode);
+            assert!(run().is_err_and(|e| e == reason), "{mode}");
+        }
+        let source = TrustedServerSource {
+            origin: origin.clone(),
+            server_id: ID.into(),
+        };
+        let selection = release_tests::selection(&id, generation);
+        let prior = ctl.mode("pause_manifest");
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| releases::preview(&state, &source, &selection));
+            assert_eq!(ctl.paused().manifest, prior.manifest + 1);
+            assert!(run().is_err_and(|e| e == "busy"));
+            let cancel = json!({"source":source,"request":{
+                "action":"cancelRelease","requestId":"compare","generation":generation
+            }});
+            assert!(ipc.call("guest_session", cancel).is_ok());
+            ctl.mode("valid");
+            assert!(matches!(pending.join().unwrap(), Err(Failure::Cancelled)));
+        });
+        assert_eq!(ctl.stats().channel, prior.channel + 1);
+        ctl.mode("deny_manifest");
+        let other = release_tests::selection(&id, generation);
+        let other = releases::Selection {
+            request_id: "other".into(),
+            ..other
+        };
+        assert!(matches!(
+            releases::preview(&state, &source, &other),
+            Err(Failure::Unauthorized)
+        ));
+        let denied = ctl.stats();
+        assert!(run().is_err());
+        assert_eq!(denied, ctl.stats());
+        assert!(
+            ipc.presentation(&origin, first["presentationGeneration"].as_str().unwrap())
+                .is_ok()
+        );
+        ipc.logout(&origin, "loggedOut");
+        let second = login();
+        let next = second["releaseGeneration"].as_str().unwrap();
+        assert_ne!(generation, next);
+        assert!(run().is_err());
+        ctl.mode("expire_manifest");
+        assert!(
+            ipc.preview(&origin, next, &id, "stable")
+                .is_err_and(|e| e == "sessionExpired")
+        );
+        assert!(
+            ipc.session(&origin, "status")
+                .is_ok_and(|v| v["status"] == "expired")
+        );
+        let last = ctl.stats();
+        assert_eq!(last.invalid, 0);
+        assert!(ipc.preview(&origin, next, &id, "stable").is_err());
+        assert_eq!(last, ctl.stats());
+        assert!(before == tree_snapshot(&path));
+    });
+    assert!(registry == tree_snapshot(dir.path()));
+}
+
+#[test]
+#[ignore = "requires explicit ML-L7 HTTPS opt-in, player binary, OpenSSL and Python"]
+fn revocation_during_manifest_read_discards_the_response() {
+    let dir = policy(ID, 600);
+    release_tests::data(dir.path(), true);
+    let registry = tree_snapshot(dir.path());
+    let backend = Process::start(dir.path(), ID, 0, true);
+    let mut clients = transport::TestHttps::default();
+    let (_front, mut ctl) = Front::start(backend.port(), &mut clients);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_path_buf();
+    let state = setup(&path, clients);
+    let id = release_tests::target(&state);
+    let origin = ctl.origin.clone();
+    bounded(move || {
+        let ipc = Ipc::new(state.clone());
+        ipc.confirm_capabilities(&origin, json!(["sessions", "presentation", "releases"]));
+        let before = tree_snapshot(&path);
+        let source = TrustedServerSource {
+            origin: origin.clone(),
+            server_id: ID.into(),
+        };
+        let fresh = ipc.session(&origin, "login").unwrap();
+        let new_selection =
+            release_tests::selection(&id, fresh["releaseGeneration"].as_str().unwrap());
+        let prior = ctl.mode("pause_manifest");
+        thread::scope(|scope| {
+            let pending = scope.spawn(|| releases::preview(&state, &source, &new_selection));
+            assert_eq!(ctl.paused().manifest, prior.manifest + 1);
+            assert!(revoke_with_state(&state, origin.clone()).unwrap());
+            ctl.mode("valid");
+            assert!(matches!(pending.join().unwrap(), Err(Failure::Source)));
+        });
+        assert_eq!(ctl.stats().channel, prior.channel + 1);
+        ipc.confirm_capabilities(&origin, json!(["sessions", "presentation", "releases"]));
+        assert!(
+            ipc.session(&origin, "status")
+                .is_ok_and(|v| v["status"] == "signedOut")
+        );
+        assert!(before == tree_snapshot(&path));
+    });
+    assert!(registry == tree_snapshot(dir.path()));
 }

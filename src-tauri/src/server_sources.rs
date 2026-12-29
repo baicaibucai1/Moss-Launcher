@@ -106,11 +106,18 @@ pub struct ReleasePreview {
     channel: String,
     revision: String,
     manifest_sha256: String,
+    #[serde(flatten)]
+    diff: ReleaseDiff,
+    note: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReleaseDiff {
     counts: ReleaseCounts,
     needs_review: bool,
     entries_truncated: bool,
     entries: Vec<ReleasePreviewEntry>,
-    note: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -418,30 +425,7 @@ fn preview_local_server_release_inner(
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() as u64 <= MAX_MANIFEST_BYTES, "清单超过 2 MiB");
-    let root = {
-        let registry = state
-            .instances
-            .read()
-            .map_err(|_| anyhow!("实例列表暂不可用。"))?;
-        let instance = registry
-            .instance(&instance_id)
-            .context("所选实例不存在。")?;
-        ensure!(
-            matches!(
-                registry
-                    .list()
-                    .instances
-                    .iter()
-                    .find(|i| i.id == instance_id)
-                    .map(|i| &i.install_state),
-                Some(InstanceInstallState::Ready | InstanceInstallState::NeedsRepair)
-            ),
-            "实例当前不可预览（需要可识别的本地游戏目录）"
-        );
-        instance.game_root
-    };
-    launcher_core::paths::safe_destination_for_inspection(&root, "mods/.moss-preview-check")
-        .context("实例目录不安全")?;
+    let root = preview_root(state, &instance_id)?;
     let managed = ManagedFileStore::snapshot(&root).context("无法只读读取归属记录")?;
     let plan = launcher_core::server_release::plan_server_release(
         &trusted.server_id,
@@ -460,6 +444,48 @@ fn preview_local_server_release_inner(
         state.instance_by_id(&instance_id)?.game_root == root,
         "预览期间实例已变化，请重新选择。"
     );
+    Ok(ReleasePreview {
+        origin: canonical,
+        server_id: trusted.server_id.clone(),
+        channel: reference.channel.clone(),
+        revision: reference.revision.clone(),
+        // ReleaseManifest::verify binds the supplied bytes to this expected digest.
+        manifest_sha256: reference.revision.clone(),
+        diff: release_diff(plan, false),
+        note: "本地预览，未验证远程发布",
+    })
+}
+
+pub(crate) fn preview_root(state: &AppState, instance_id: &str) -> Result<PathBuf> {
+    let root = {
+        let registry = state
+            .instances
+            .read()
+            .map_err(|_| anyhow!("实例列表暂不可用。"))?;
+        let instance = registry.instance(instance_id).context("所选实例不存在。")?;
+        ensure!(
+            matches!(
+                registry
+                    .list()
+                    .instances
+                    .iter()
+                    .find(|i| i.id == instance_id)
+                    .map(|i| &i.install_state),
+                Some(InstanceInstallState::Ready | InstanceInstallState::NeedsRepair)
+            ),
+            "实例当前不可预览（需要可识别的本地游戏目录）"
+        );
+        instance.game_root
+    };
+    launcher_core::paths::safe_destination_for_inspection(&root, "mods/.moss-preview-check")
+        .context("实例目录不安全")?;
+    Ok(root)
+}
+
+pub(crate) fn release_diff(
+    plan: launcher_core::server_release::ServerReleasePlan,
+    online: bool,
+) -> ReleaseDiff {
     let needs_review = plan.needs_review();
     let update = plan.update;
     let entries_truncated = update
@@ -468,13 +494,7 @@ fn preview_local_server_release_inner(
         .filter(|entry| entry.change != UpdateChange::Unchanged)
         .count()
         > 500;
-    Ok(ReleasePreview {
-        origin: canonical,
-        server_id: trusted.server_id.clone(),
-        channel: reference.channel.clone(),
-        revision: reference.revision.clone(),
-        // ReleaseManifest::verify binds the supplied bytes to this expected digest.
-        manifest_sha256: reference.revision.clone(),
+    ReleaseDiff {
         counts: ReleaseCounts {
             added: update.count(UpdateChange::Added),
             changed: update.count(UpdateChange::Changed),
@@ -494,11 +514,10 @@ fn preview_local_server_release_inner(
             .map(|e| ReleasePreviewEntry {
                 relative_path: e.relative_path,
                 change: e.change,
-                reason: e.reason,
+                reason: if online { String::new() } else { e.reason },
             })
             .collect(),
-        note: "本地预览，未验证远程发布",
-    })
+    }
 }
 
 fn reject_network_share(path: &Path) -> Result<()> {
@@ -832,8 +851,8 @@ pub(crate) mod tests {
         assert!(run("missing", &reference.revision).is_err());
         assert!(run(&instance_id, &"0".repeat(64)).is_err());
         let actual = run(&instance_id, &reference.revision).unwrap();
-        assert!(actual.needs_review);
-        assert_eq!(actual.counts.added, 1);
+        assert!(actual.diff.needs_review);
+        assert_eq!(actual.diff.counts.added, 1);
         assert_eq!(actual.server_id, id);
         assert_eq!(tree_snapshot(&root), before);
         assert_eq!(fs::read(sidecar).unwrap(), sidecar_before);

@@ -1895,7 +1895,26 @@ export async function discoverMossServer(
   });
 }
 
-export type GuestState = GuestSummary & { presentationGeneration?: string };
+export type GuestState = GuestSummary & { presentationGeneration?: string; releaseGeneration?: string };
+export type ReleaseTarget = { id: string; name: string };
+export type GuestRelease = Pick<ServerReleasePreview, "channel" | "counts" | "needsReview" | "entriesTruncated" | "entries"> & {
+  packVersion: string;
+  minecraft: string;
+  loader: PackLoader | null;
+  maintenance: boolean;
+};
+
+export async function releaseTargets(): Promise<ReleaseTarget[]> {
+  if (!isTauriRuntime()) throw new Error("请在桌面应用中选择实例。");
+  return invoke<ReleaseTarget[]>("release_targets");
+}
+
+export async function previewGuestRelease(source: TrustedServerSource, selection: {
+  instanceId: string; channel: string; generation: string; requestId: string;
+}): Promise<GuestRelease> {
+  if (!isTauriRuntime()) throw new Error("请在桌面应用中预览更新。");
+  return invoke<GuestRelease>("preview_guest_release", { source, selection });
+}
 export interface GuestPresentation {
   displayName: string;
   announcements: { title: string; body: string; expiresAt: number | null }[];
@@ -1906,7 +1925,7 @@ export async function guestPresentation(source: TrustedServerSource, generation:
   return invoke<GuestPresentation>("guest_presentation", { source, generation, requestId });
 }
 
-export async function guestSession(source: TrustedServerSource, request: GuestRequest | { action: "cancelRead"; requestId: string }): Promise<GuestState> {
+export async function guestSession(source: TrustedServerSource, request: GuestRequest | { action: "cancelRead"; requestId: string } | { action: "cancelRelease"; generation: string; requestId: string }): Promise<GuestState> {
   if (!isTauriRuntime()) throw new Error("游客会话需要在桌面应用中使用。");
   return invoke<GuestState>("guest_session", { source, request });
 }

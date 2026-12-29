@@ -1,6 +1,7 @@
 //! Only summaries cross IPC. Each network operation owns a unique marker so
 //! revoke, cancellation and re-confirmation cannot make a late reply current.
 pub(crate) mod presentation;
+pub(crate) mod releases;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -41,6 +42,10 @@ pub enum Action {
     Cancel {
         request_id: String,
     },
+    CancelRelease {
+        generation: String,
+        request_id: String,
+    },
     CancelRead {
         request_id: String,
     },
@@ -61,6 +66,8 @@ pub enum Summary {
         expires_at: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         presentation_generation: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        release_generation: Option<String>,
     },
     Expired,
     SigningOut,
@@ -82,6 +89,11 @@ pub enum Failure {
     Rejected,
     Unauthorized,
     SessionExpired,
+    NoRelease,
+    StaleRelease,
+    Instance,
+    Ownership,
+    Inspection,
     Invalid,
 }
 
@@ -95,8 +107,9 @@ enum Phase {
     Active {
         request_id: String,
         player: String,
-        credential: Credential,
+        credential: Box<Credential>,
         read: presentation::ReadState,
+        preview: releases::Pending,
     },
     Expired,
     Logout(Arc<()>),
@@ -117,6 +130,7 @@ impl Phase {
                 player_name: player.clone(),
                 expires_at: credential.expires_at,
                 presentation_generation: credential.presentation_generation.clone(),
+                release_generation: credential.release_generation.clone(),
             },
             Self::Expired => Summary::Expired,
             Self::Logout(_) => Summary::SigningOut,
@@ -170,6 +184,19 @@ impl Sessions {
     }
 }
 
+// A 401 belongs to the bearer, even if its original capability was withdrawn
+// while the request was in flight. Never expire a subsequent login.
+fn expire_login(entries: &mut HashMap<String, Entry>, origin: &str, login: &Arc<()>) -> Failure {
+    if let Some(entry) = entries.get_mut(origin)
+        && matches!(&entry.phase, Phase::Active { credential, .. } if Arc::ptr_eq(login, &credential.login))
+    {
+        entry.phase = Phase::Expired;
+        Failure::SessionExpired
+    } else {
+        Failure::Cancelled
+    }
+}
+
 fn policy(d: &ServerDescriptor) -> Result<(), Failure> {
     if !d.capabilities.iter().any(|c| c == "sessions") {
         return Err(Failure::Unavailable);
@@ -207,14 +234,24 @@ pub(crate) fn discover(
         ),
     };
     if let Ok(d) = &result
-        && !presentation::advertised(d)
         && let Ok(mut entries) = state.guest_sessions.lock()
         && let Some(Entry {
-            phase: Phase::Active { credential, .. },
+            phase:
+                Phase::Active {
+                    credential,
+                    preview,
+                    ..
+                },
             ..
         }) = entries.get_mut(origin)
     {
-        credential.presentation_generation = None;
+        if !presentation::advertised(d) {
+            credential.presentation_generation = None;
+        }
+        if !releases::advertised(d) {
+            credential.release_generation = None;
+            preview.stop();
+        }
     }
     if invalidate {
         state.guest_sessions.invalidate(origin);
@@ -288,6 +325,9 @@ impl Operation<'_> {
                 &player,
                 || self.check(),
             )?;
+            if !releases::advertised(&descriptor) {
+                c.release_generation = None;
+            }
             if !presentation::advertised(&descriptor) {
                 c.presentation_generation = None;
             }
@@ -315,8 +355,9 @@ impl Operation<'_> {
         let phase = Phase::Active {
             request_id,
             player,
-            credential,
+            credential: Box::new(credential),
             read: Default::default(),
+            preview: Default::default(),
         };
         let status = phase.summary();
         entries.insert(
@@ -380,7 +421,7 @@ fn execute(state: &AppState, source: TrustedServerSource, action: Action) -> Rep
         marker: Arc::new(()),
     };
     let mut entries = state.guest_sessions.lock()?;
-    let phase = match entries.get_mut(origin) {
+    let mut phase = match entries.get_mut(origin) {
         Some(entry) if entry.id == source.server_id => {
             entry.phase.expire();
             Some(&mut entry.phase)
@@ -390,6 +431,21 @@ fn execute(state: &AppState, source: TrustedServerSource, action: Action) -> Rep
     };
     match action {
         Action::Status => Ok(phase.map_or(Summary::SignedOut, |p| p.summary())),
+        Action::CancelRelease {
+            generation,
+            request_id,
+        } => {
+            if let Some(Phase::Active {
+                credential,
+                preview,
+                ..
+            }) = phase.as_deref_mut()
+                && credential.release_generation.as_ref() == Some(&generation)
+            {
+                preview.cancel(request_id)?;
+            }
+            Ok(phase.map_or(Summary::SignedOut, |p| p.summary()))
+        }
         Action::CancelRead { request_id } => {
             if request_id.is_empty() || request_id.len() > 64 {
                 return Err(Failure::Invalid);
@@ -477,7 +533,7 @@ fn execute(state: &AppState, source: TrustedServerSource, action: Action) -> Rep
                 return Err(Failure::Cancelled);
             };
             drop(entries);
-            op.logout(credential)
+            op.logout(*credential)
         }
     }
 }

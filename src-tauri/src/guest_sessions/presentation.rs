@@ -89,9 +89,9 @@ pub(super) fn read(
     };
     let sessions = &state.guest_sessions;
     let _slot = sessions.permits.try_acquire().map_err(|_| Failure::Busy)?;
-    {
+    let login = {
         let mut entries = sessions.lock()?;
-        let (_, read) = active(&mut entries, source, generation)?;
+        let (credential, read) = active(&mut entries, source, generation)?;
         if read.cancelled.contains(&marker) {
             return Err(Failure::Cancelled);
         }
@@ -99,7 +99,8 @@ pub(super) fn read(
             return Err(Failure::Busy);
         }
         read.current = Some(marker.clone());
-    }
+        credential.login.clone()
+    };
     let result = (|| {
         let d = fetch_descriptor(state, origin, Some(&source.server_id)).map_err(|e| {
             if e.is::<launcher_core::server_discovery::ServerIdentityMismatch>() {
@@ -129,6 +130,9 @@ pub(super) fn read(
     })();
     trusted(state, source)?;
     let mut entries = sessions.lock()?;
+    if matches!(result, Err(Failure::SessionExpired)) {
+        return Err(expire_login(&mut entries, origin, &login));
+    }
     let (credential, read) =
         active(&mut entries, source, generation).map_err(|_| Failure::Cancelled)?;
     // A denial applies to this login even if its initiating view went away.
@@ -138,12 +142,6 @@ pub(super) fn read(
         read.current = None;
     }
     match result {
-        Err(Failure::SessionExpired) => {
-            // active() checked the current login generation under this same lock.
-            // A 401 invalidates its bearer, even after the initiating view closes.
-            entries.get_mut(origin).ok_or(Failure::Cancelled)?.phase = Phase::Expired;
-            Err(Failure::SessionExpired)
-        }
         Err(Failure::Unauthorized) => {
             credential.presentation_generation = None;
             Err(Failure::Unauthorized)

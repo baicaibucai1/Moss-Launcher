@@ -233,3 +233,78 @@ fn delayed_read_cannot_outlive_revocation_expiry_logout_or_view() {
         );
     }
 }
+
+#[test]
+fn late_announcement_401_expires_login_after_presentation_grant_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = fresh(dir.path());
+    let server = Mock::start();
+    let mut body = session();
+    body["scopes"] = json!(["presentation:read", "release:read"]);
+    {
+        let mut cfg = server.config();
+        cfg.descriptor["capabilities"] = json!(["sessions", "presentation", "releases"]);
+        cfg.body = body.to_string();
+        cfg.presentation_status = 401;
+        cfg.pause = "READ";
+    }
+    server.trust(&state);
+    let Summary::SignedIn {
+        presentation_generation: Some(generation),
+        release_generation: Some(_),
+        ..
+    } = server.call(&state, login()).unwrap()
+    else {
+        panic!("expected both grants")
+    };
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| read(&state, &server, &generation));
+        wait_for(|| server.wire.paused.load(SeqCst));
+        {
+            // Simulate discovery removing only the announcement grant in flight.
+            let mut entries = state.guest_sessions.lock().unwrap();
+            let Phase::Active { credential, .. } =
+                &mut entries.get_mut(&server.source.origin).unwrap().phase
+            else {
+                panic!("expected login")
+            };
+            credential.presentation_generation = None;
+        }
+        server.config().pause = "";
+        assert_eq!(pending.join().unwrap().err(), Some(Failure::SessionExpired));
+    });
+    assert!(matches!(
+        server.call(&state, Action::Status),
+        Ok(Summary::Expired)
+    ));
+}
+
+#[test]
+fn announcement_requires_private_no_store_and_late_401_cannot_expire_relogin() {
+    let (_dir, state, server, generation) = setup(true, true);
+    server.config().presentation_cache = "public";
+    assert_eq!(
+        read(&state, &server, &generation).err(),
+        Some(Failure::Invalid)
+    );
+    server.config().presentation_cache = "no-store, private";
+    assert!(read(&state, &server, &generation).is_ok());
+    let old = {
+        let entries = state.guest_sessions.lock().unwrap();
+        let Phase::Active { credential, .. } = &entries[&server.source.origin].phase else {
+            panic!("expected login")
+        };
+        credential.login.clone()
+    };
+    server.call(&state, Action::Logout).unwrap();
+    server.call(&state, login()).unwrap();
+    let mut entries = state.guest_sessions.lock().unwrap();
+    assert_eq!(
+        expire_login(&mut entries, &server.source.origin, &old),
+        Failure::Cancelled
+    );
+    assert!(matches!(
+        entries[&server.source.origin].phase,
+        Phase::Active { .. }
+    ));
+}

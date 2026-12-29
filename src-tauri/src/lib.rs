@@ -732,6 +732,8 @@ pub fn run() {
             server_discovery::discover_moss_server,
             guest_sessions::guest_session,
             guest_sessions::presentation::guest_presentation,
+            guest_sessions::releases::preview_guest_release,
+            guest_sessions::releases::release_targets,
             server_sources::list_trusted_server_sources,
             server_sources::remember_trusted_server_source,
             server_sources::revoke_trusted_server_source,

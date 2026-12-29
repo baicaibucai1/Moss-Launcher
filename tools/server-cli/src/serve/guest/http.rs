@@ -1,5 +1,5 @@
 //! Strict one-request HTTP/1.1 subset for the isolated loopback listener.
-use super::{Error, Service};
+use super::{Error, Service, releases::Resource};
 use crate::serve::{MAX_HEADER_BYTES, find_header_end, reason, send_response, send_response_extra};
 use mossbridge_protocol::v2::{DISCOVERY_PATH, ErrorResponse};
 use serde::Deserialize;
@@ -28,6 +28,7 @@ enum Request {
     Login(String),
     Logout(String),
     Presentation(String),
+    Release(String, Resource),
 }
 
 fn read(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Result<(), Error> {
@@ -46,7 +47,11 @@ fn read(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> Resu
     Ok(())
 }
 
-fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
+fn parse(
+    stream: &mut TcpStream,
+    head: &mut bool,
+    releases_enabled: bool,
+) -> Result<Request, Error> {
     let deadline = Instant::now() + TIMEOUT;
     let local = stream.local_addr().map_err(|_| Error::Invalid)?;
     if !local.ip().is_loopback() || !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()) {
@@ -71,13 +76,18 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
     let method = parts.next().ok_or(Error::Invalid)?;
     *head = method == "HEAD";
     let path = parts.next().ok_or(Error::Invalid)?;
+    let resource = if releases_enabled {
+        Resource::parse(path)?
+    } else {
+        None
+    };
     if method.is_empty()
         || !method.bytes().all(|c| c.is_ascii_uppercase())
         || parts.next() != Some("HTTP/1.1")
         || parts.next().is_some()
         || !path.starts_with('/')
         || path.starts_with("//")
-        || !path.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')
+        || (resource.is_none() && !path.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/'))
     {
         return Err(Error::Invalid);
     }
@@ -118,8 +128,10 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
     let start = end + 4;
     if bytes.len() > start + length
         || (path != LOGIN && length != 0)
-        || (!matches!(path, LOGOUT | PRESENTATION) && headers.contains_key("authorization"))
-        || (path == PRESENTATION && headers.contains_key("content-type"))
+        || (resource.is_none()
+            && !matches!(path, LOGOUT | PRESENTATION)
+            && headers.contains_key("authorization"))
+        || ((path == PRESENTATION || resource.is_some()) && headers.contains_key("content-type"))
     {
         return Err(Error::Invalid);
     }
@@ -127,8 +139,10 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
         DISCOVERY_PATH if !matches!(method, "GET" | "HEAD") => Err(Error::Method("GET, HEAD")),
         DISCOVERY_PATH => Ok(Request::Discover),
         LOGOUT if method != "DELETE" => Err(Error::Method("DELETE")),
-        PRESENTATION if method != "GET" => Err(Error::Method("GET")),
-        LOGOUT | PRESENTATION => {
+        _ if (path == PRESENTATION || resource.is_some()) && method != "GET" => {
+            Err(Error::Method("GET"))
+        }
+        _ if matches!(path, LOGOUT | PRESENTATION) || resource.is_some() => {
             let (scheme, token) = headers
                 .get("authorization")
                 .and_then(|v| v.split_once(' '))
@@ -136,7 +150,9 @@ fn parse(stream: &mut TcpStream, head: &mut bool) -> Result<Request, Error> {
             if !scheme.eq_ignore_ascii_case("bearer") {
                 return Err(Error::Unauthorized);
             }
-            Ok(if path == LOGOUT {
+            Ok(if let Some(target) = resource {
+                Request::Release(token.into(), target)
+            } else if path == LOGOUT {
                 Request::Logout(token.into())
             } else {
                 Request::Presentation(token.into())
@@ -239,9 +255,13 @@ pub(super) fn handle(mut stream: TcpStream, service: &Service) -> anyhow::Result
     let mut head = false;
     // Consume a bounded request even on 429, so HEAD stays bodyless and the
     // peer can read the reply before close. Never dispatch a limited request.
-    let result = service.rate().and(parse(&mut stream, &mut head));
+    let result = service.rate().and(parse(
+        &mut stream,
+        &mut head,
+        !service.policy.releases.is_empty(),
+    ));
     match result {
-        Ok(Request::Discover) => match service.available() {
+        Ok(Request::Discover) => match service.ready() {
             Ok(()) => success(&mut stream, &service.descriptor, head),
             Err(e) => failure(&mut stream, e, head),
         },
@@ -249,18 +269,10 @@ pub(super) fn handle(mut stream: TcpStream, service: &Service) -> anyhow::Result
             Ok(issued) => success(&mut stream, &issued, false),
             Err(e) => failure(&mut stream, e, head),
         },
-        Ok(Request::Presentation(token)) => match service.presentation(&token) {
-            Ok(bytes) => send_response(
-                &mut stream,
-                200,
-                reason(200),
-                "application/json; charset=utf-8",
-                &bytes,
-                "private, no-store",
-                true,
-            ),
-            Err(e) => failure(&mut stream, e, head),
-        },
+        Ok(Request::Presentation(token)) => private(&mut stream, service.presentation(&token)),
+        Ok(Request::Release(token, target)) => {
+            private(&mut stream, service.release(&token, target))
+        }
         Ok(Request::Logout(token)) => match service.logout(&token) {
             Ok(()) => Ok(stream.write_all(
                 b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -268,5 +280,20 @@ pub(super) fn handle(mut stream: TcpStream, service: &Service) -> anyhow::Result
             Err(e) => failure(&mut stream, e, head),
         },
         Err(e) => failure(&mut stream, e, head),
+    }
+}
+
+fn private(stream: &mut TcpStream, result: Result<Vec<u8>, Error>) -> anyhow::Result<()> {
+    match result {
+        Ok(bytes) => send_response(
+            stream,
+            200,
+            reason(200),
+            "application/json; charset=utf-8",
+            &bytes,
+            "private, no-store",
+            true,
+        ),
+        Err(e) => failure(stream, e, false),
     }
 }

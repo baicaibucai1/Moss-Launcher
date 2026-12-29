@@ -32,6 +32,9 @@ struct Response {
 }
 
 pub(super) struct Credential {
+    // One identity for all grants of this login. Never sent to the WebView.
+    pub login: std::sync::Arc<()>,
+    pub release_generation: Option<String>,
     pub presentation_generation: Option<String>,
     value: HeaderValue,
     pub expires_at: u64,
@@ -132,6 +135,11 @@ fn parse(body: &[u8], clock: u64) -> Result<Credential, Failure> {
     // A public local generation distinguishes re-logins, including within one second.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Ok(Credential {
+        login: Default::default(),
+        release_generation: unique.contains("release:read").then(|| {
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string()
+        }),
         presentation_generation: unique.contains("presentation:read").then(|| {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .to_string()
@@ -231,11 +239,44 @@ pub(super) fn presentation(
     authorize: impl FnOnce() -> Result<HeaderValue, Failure>,
 ) -> Result<mossbridge_protocol::v2::presentation::Presentation, Failure> {
     use mossbridge_protocol::v2::presentation::{MAX_PRESENTATION_BYTES, parse_presentation};
-    let (client, url) = endpoint(
+    let (bytes, auth) = private_get(
         #[cfg(test)]
         https,
         origin,
         "/v2/presentation",
+        MAX_PRESENTATION_BYTES,
+        authorize,
+    )?;
+    let data = parse_presentation(&bytes).map_err(|_| Failure::Invalid)?;
+    // Reject even escaped echoes of our own bearer before projecting text for IPC.
+    let token = auth
+        .to_str()
+        .ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(Failure::Invalid)?;
+    if data.display_name.contains(token)
+        || data
+            .announcements
+            .iter()
+            .any(|a| a.title.contains(token) || a.body.contains(token))
+    {
+        return Err(Failure::Invalid);
+    }
+    Ok(data)
+}
+
+pub(super) fn private_get(
+    #[cfg(test)] https: Option<&TestHttps>,
+    origin: &str,
+    path: &str,
+    limit: usize,
+    authorize: impl FnOnce() -> Result<HeaderValue, Failure>,
+) -> Result<(Vec<u8>, HeaderValue), Failure> {
+    let (client, url) = endpoint(
+        #[cfg(test)]
+        https,
+        origin,
+        path,
     )?;
     let auth = authorize()?;
     let response = client
@@ -249,8 +290,27 @@ pub(super) fn presentation(
         StatusCode::OK => (),
         StatusCode::UNAUTHORIZED => return Err(Failure::SessionExpired),
         StatusCode::FORBIDDEN => return Err(Failure::Unauthorized),
+        StatusCode::NOT_FOUND if path != "/v2/presentation" => return Err(Failure::NoRelease),
         status if status.is_server_error() => return Err(Failure::Network),
         _ => return Err(Failure::Invalid),
+    }
+    {
+        let mut headers = response
+            .headers()
+            .get_all(reqwest::header::CACHE_CONTROL)
+            .iter();
+        let policy = headers
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .ok_or(Failure::Invalid)?;
+        let mut directives = policy
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        directives.sort_unstable();
+        if headers.next().is_some() || directives != ["no-store", "private"] {
+            return Err(Failure::Invalid);
+        }
     }
     let mut types = response.headers().get_all(CONTENT_TYPE).iter();
     let mime = types
@@ -268,29 +328,17 @@ pub(super) fn presentation(
         || types.next().is_some()
         || response
             .content_length()
-            .is_some_and(|size| size > MAX_PRESENTATION_BYTES as u64)
+            .is_some_and(|size| size > limit as u64)
     {
         return Err(Failure::Invalid);
     }
     let mut bytes = Vec::new();
     response
-        .take(MAX_PRESENTATION_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Failure::Network)?;
-    let data = parse_presentation(&bytes).map_err(|_| Failure::Invalid)?;
-    // Reject even escaped echoes of our own bearer before projecting text for IPC.
-    let token = auth
-        .to_str()
-        .ok()
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(Failure::Invalid)?;
-    if data.display_name.contains(token)
-        || data
-            .announcements
-            .iter()
-            .any(|a| a.title.contains(token) || a.body.contains(token))
-    {
+    if bytes.len() > limit {
         return Err(Failure::Invalid);
     }
-    Ok(data)
+    Ok((bytes, auth))
 }

@@ -1,5 +1,6 @@
 //! An opt-in, synthetic player service. No V1 state, file serving or project configuration.
 mod http;
+mod releases;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +77,8 @@ fn parse(args: &[String]) -> Result<Options> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Policy {
     #[serde(default)]
+    releases: Vec<releases::Channel>,
+    #[serde(default)]
     presentation: bool,
     #[serde(skip)]
     content: Option<Presentation>,
@@ -123,10 +126,10 @@ impl Policy {
         }
         let mut files = fs::read_dir(dir).ok()?;
         let mut names = HashSet::new();
-        for entry in files.by_ref().take(3) {
+        for entry in files.by_ref().take(4) {
             names.insert(entry.ok()?.file_name().into_string().ok()?);
         }
-        if !names.remove(FILE) || names.len() > 1 || files.next().is_some() {
+        if !names.remove(FILE) || files.next().is_some() {
             return None;
         }
         let bytes = read_file(&dir.join(FILE), MAX_POLICY)?;
@@ -141,6 +144,7 @@ impl Policy {
             let data = read_file(&dir.join(CONTENT), MAX_PRESENTATION_BYTES as u64)?;
             policy.content = Some(parse_presentation(&data).ok()?);
         }
+        releases::validate_slots(&policy, &mut names)?;
         if !names.is_empty() {
             return None;
         }
@@ -176,6 +180,7 @@ struct Session {
     name: String,
     digest: [u8; 32],
     presentation_owner: Option<String>,
+    release_grants: Vec<(String, String)>,
     expires_at: u64,
     deadline: Instant,
 }
@@ -187,7 +192,7 @@ struct Issued {
     session_token: String,
     subject_id: String,
     expires_at: u64,
-    scopes: &'static [&'static str],
+    scopes: Vec<&'static str>,
 }
 
 struct Service {
@@ -210,6 +215,13 @@ impl Service {
         if policy.content.is_some() {
             descriptor.capabilities.push("presentation".into());
         }
+        for (slot, channel) in policy.releases.iter().enumerate() {
+            releases::load(&dir, id, slot, channel)
+                .ok_or_else(|| anyhow::anyhow!("invalid synthetic release"))?;
+        }
+        if policy.releases.iter().any(|c| c.guest_visible) {
+            descriptor.capabilities.push("releases".into());
+        }
         descriptor.admission = Some(ADMISSION);
         descriptor.validate()?;
         Ok(Self {
@@ -225,6 +237,14 @@ impl Service {
             || Policy::read(&self.dir, &self.descriptor.server_id).as_ref() != Some(&self.policy)
         {
             return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+    fn ready(&self) -> Result<(), Error> {
+        self.available()?;
+        for (slot, channel) in self.policy.releases.iter().enumerate() {
+            releases::load(&self.dir, &self.descriptor.server_id, slot, channel)
+                .ok_or(Error::Unavailable)?;
         }
         Ok(())
     }
@@ -260,7 +280,7 @@ impl Service {
         if !valid_name(player) {
             return Err(Error::Invalid);
         }
-        self.available()?;
+        self.ready()?;
         let matches = |n: &String| n.eq_ignore_ascii_case(player);
         admission::decide(
             ADMISSION,
@@ -287,7 +307,22 @@ impl Service {
                 return Err(Error::Limited);
             }
             let expires_at = now + self.policy.ttl_seconds;
+            let release_grants: Vec<_> = self
+                .policy
+                .releases
+                .iter()
+                .filter(|c| c.guest_visible)
+                .map(|c| (self.policy.server_id.clone(), c.channel.clone()))
+                .collect();
+            let mut scopes = Vec::new();
+            if self.policy.content.is_some() {
+                scopes.push(READ);
+            }
+            if !release_grants.is_empty() {
+                scopes.push("release:read");
+            }
             sessions.push(Session {
+                release_grants,
                 name: player.to_ascii_lowercase(),
                 digest,
                 presentation_owner: self
@@ -302,11 +337,7 @@ impl Service {
                 session_token,
                 subject_id: format!("guest:{}", hex::encode(subject)),
                 expires_at,
-                scopes: if self.policy.content.is_some() {
-                    &[READ]
-                } else {
-                    &[]
-                },
+                scopes,
             })
         })
     }

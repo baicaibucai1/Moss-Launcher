@@ -414,3 +414,83 @@ fn presentation_requires_exact_get_and_current_bearer() {
         400,
     );
 }
+
+#[test]
+fn releases_require_explicit_visible_grants_and_exact_active_bytes() {
+    use releases::Resource::*;
+    let (dir, default) = setup();
+    exchange(&default, "GET", "/v2/channels/stable", "", "", 404);
+    exchange(
+        &default,
+        "GET",
+        &format!("/v2/releases/{}", "a".repeat(64)),
+        "",
+        "",
+        404,
+    );
+    let token = default.login("Guest").unwrap().session_token;
+    assert!(matches!(
+        default.release(&token, Channel("stable".into())),
+        Err(Error::Denied)
+    ));
+    let mut policy = registry();
+    policy["releases"] = json!([{"channel":"stable","guestVisible":true,"maintenance":true},{"channel":"beta","guestVisible":false,"maintenance":false}]);
+    fs::write(dir.path().join(FILE), policy.to_string()).unwrap();
+    let start = || Service::load(dir.path().into(), ID);
+    assert!(start().is_err());
+    let manifest = |channel: &str| {
+        json!({"protocolVersion":2,"serverId":ID,"channel":channel,"packVersion":"A","minecraft":"1.21.1","files":[]}).to_string()+"\n"
+    };
+    let active = manifest("stable");
+    let hidden = manifest("beta");
+    let file = dir.path().join("release.json");
+    fs::write(&file, &hidden).unwrap();
+    fs::write(dir.path().join("release-alt.json"), &hidden).unwrap();
+    assert!(start().is_err());
+    fs::write(&file, &active).unwrap();
+    let service = start().unwrap();
+    let issued = service.login("Guest").unwrap();
+    assert_eq!(issued.scopes, ["release:read"]);
+    let get = |target| service.release(&issued.session_token, target);
+    let rev = |data: &str| hex::encode(Sha256::digest(data.as_bytes()));
+    assert!(get(Manifest(rev(&active))).is_ok_and(|v| v == active.as_bytes()));
+    assert!(matches!(get(Manifest(rev(&hidden))), Err(Error::Missing)));
+    assert!(matches!(get(Channel("beta".into())), Err(Error::Missing)));
+    let updated = active.clone() + " ";
+    fs::write(&file, &updated).unwrap();
+    assert!(matches!(get(Manifest(rev(&active))), Err(Error::Missing)));
+    assert!(get(Manifest(rev(&updated))).is_ok());
+    for path in [
+        "/v2/channels/Stable",
+        "/v2/channels/stable/",
+        "/v2/channels/../beta",
+        "/v2/releases/abc",
+        "/v2/channels/stable?x=1",
+        "/v2/channels/%73table",
+    ] {
+        exchange(&service, "GET", path, "", "", 400);
+    }
+    for path in [
+        "/v2/channels/stable",
+        &format!("/v2/releases/{}", rev(&active)),
+    ] {
+        for method in ["HEAD", "POST", "DELETE"] {
+            exchange(&service, method, path, "", "", 405);
+        }
+        exchange(&service, "GET", path, "", "", 401);
+        exchange(&service, "GET", path, "Content-Length: 1\r\n", "x", 400);
+    }
+    fs::write(dir.path().join(FILE), registry().to_string()).unwrap();
+    assert!(matches!(
+        get(Channel("stable".into())),
+        Err(Error::Unavailable)
+    ));
+    fs::write(dir.path().join(FILE), policy.to_string()).unwrap();
+    service.sessions.lock().unwrap()[0].release_grants[0].0 = "other".into();
+    assert!(get(Channel("stable".into())).is_err());
+    service.logout(&issued.session_token).unwrap();
+    assert!(matches!(
+        get(Manifest(rev(&updated))),
+        Err(Error::Unauthorized)
+    ));
+}

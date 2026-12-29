@@ -1,6 +1,7 @@
 mod https;
 mod presentation_tests;
 mod real_service;
+mod release_tests;
 
 use super::*;
 use crate::{
@@ -45,6 +46,7 @@ struct Config {
     mime: &'static str,
     presentation: String,
     presentation_status: u16,
+    presentation_cache: &'static str,
     post: u16,
     delete: u16,
     pause: &'static str,
@@ -94,6 +96,7 @@ impl Mock {
                 mime: "application/json; charset=utf-8",
                 presentation: json!({"displayName":"Synthetic","announcements":[]}).to_string(),
                 presentation_status: 200,
+                presentation_cache: "private, no-store",
                 post: 200,
                 delete: 204,
                 pause: "",
@@ -214,7 +217,7 @@ impl Wire {
             assert!(!name.eq_ignore_ascii_case("cookie"));
         }
         assert_eq!(auth, matches!(method, "DELETE" | "READ"));
-        let (status, mime, body, paused) = {
+        let (status, mime, body, paused, cache) = {
             let cfg = self.config.lock().unwrap();
             let (status, mime, body) = match method {
                 "GET" => {
@@ -255,7 +258,12 @@ impl Wire {
                 }
                 _ => panic!("unexpected method"),
             };
-            (status, mime, body, cfg.pause == method)
+            let cache = if method == "READ" {
+                cfg.presentation_cache
+            } else {
+                "no-store"
+            };
+            (status, mime, body, cfg.pause == method, cache)
         };
         if paused {
             self.paused.store(true, SeqCst);
@@ -267,7 +275,7 @@ impl Wire {
         }
         let _ = write!(
             socket,
-            "HTTP/1.1 {status} Test\r\nLocation: /forbidden\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} Test\r\nLocation: /forbidden\r\nCache-Control: {cache}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
     }

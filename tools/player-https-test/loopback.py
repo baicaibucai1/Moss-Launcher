@@ -42,7 +42,13 @@ def decode_request(sock, authority, first):
         read()
     head, _, _ = bytes(data).partition(CRLF * 2)
     lines = head.split(CRLF)
-    route = TARGETS[lines[0]]
+    route = TARGETS.get(lines[0])
+    path = None
+    if route is None:
+        match = re.fullmatch(rb"GET (/v2/(channels/[a-z0-9][a-z0-9_-]{0,31}|releases/[a-f0-9]{64})) HTTP/1[.]1", lines[0])
+        require(match)
+        path = match[1].decode("ascii")
+        route = "channel" if path.startswith("/v2/channels/") else "manifest"
     headers = {}
     for line in lines[1:]:
         key, sep, value = line.partition(b":")
@@ -57,7 +63,7 @@ def decode_request(sock, authority, first):
     require(re.fullmatch(rb"0|[1-9][0-9]{0,3}", length) and int(length) <= 1024)
     require((route == "post") == (int(length) > 0))
     auth = headers.get(b"authorization")
-    if route in ("delete", "presentation"):
+    if route in ("delete", "presentation", "channel", "manifest"):
         require(auth and re.fullmatch(rb"Bearer [0-9a-f]{64}", auth))
     else:
         require(auth is None)
@@ -74,12 +80,12 @@ def decode_request(sock, authority, first):
         obj = json.loads(body.decode("utf-8"), object_pairs_hook=unique)
         require(isinstance(obj, dict) and set(obj) == {"method", "playerName"})
         require(obj["method"] == "guest" and obj["playerName"] in ("Guest_7", "Blocked"))
-    return route, body, auth
+    return route, body, auth, path
 
 
-def forward(port, route, body, auth):
+def forward(port, route, body, auth, path):
     # Never use the incoming authority, target or arbitrary headers for routing.
-    method, path = ROUTES[route]
+    method, path = ROUTES[route] if path is None else ("GET", path)
     headers = {"Host": f"{HOST}:{port}", "Connection": "close", "Accept": "application/json"}
     if body:
         headers["Content-Type"] = "application/json"
@@ -89,12 +95,13 @@ def forward(port, route, body, auth):
     try:
         backend.request(method, path, body or None, headers)
         with backend.getresponse() as response:
-            private = route == "presentation" and response.status == 200
-            limit = 65536 if private else 16384
+            private = route in ("presentation", "channel", "manifest") and response.status == 200
+            limit = {"manifest": 2097152, "presentation": 65536}.get(route, 16384) if private else 16384
             data = response.read(limit + 1)
             require(len(data) <= limit and response.getheader("Cache-Control") ==
                     ("private, no-store" if private else "no-store"))
-            require(response.status in (200, 204, 400, 401, 403, 409, 429, 503))
+            require(response.status in (200, 204, 400, 401, 403, 409, 429, 503) or
+                    (route in ("channel", "manifest") and response.status == 404))
             if response.status != 204:
                 require(response.getheader("Content-Type").split(";")[0] == "application/json")
             return response.status, data
@@ -143,7 +150,7 @@ def run(backend):
         authority = f"{HOST}:{port}".encode("ascii")
         target = f"https://{HOST}:{sink.getsockname()[1]}"
         counts = dict(port=port, connections=0, http=0, get=0, post=0, delete=0,
-                      presentation=0, bearer=0, redirected=0, denied=0, invalid=0, redirects=0)
+                      presentation=0, channel=0, manifest=0, bearer=0, redirected=0, denied=0, invalid=0, redirects=0)
         print(json.dumps(counts), flush=True)
         while time.monotonic() < until:
             try:
@@ -159,8 +166,11 @@ def run(backend):
                     return
                 if cmd != "stats":
                     require(cmd in contexts or cmd in ("redirect_get", "redirect_post", "redirect_delete",
-                                                       "after_get_wrong", "after_get_unknown", "redirect_presentation"))
+                                                       "after_get_wrong", "after_get_unknown", "redirect_presentation",
+                                                       "redirect_channel", "redirect_manifest", "drift", "tamper",
+                                                       "oversize", "bad_cache", "deny_manifest", "expire_manifest", "pause_manifest"))
                     mode = cmd
+                    first_channel = counts["channel"]
                 print(json.dumps(counts), flush=True)
             except queue.Empty:
                 pass
@@ -179,7 +189,7 @@ def run(backend):
                             continue
                         counts["http"] += 1
                         try:
-                            route, body, auth = decode_request(tls, authority, first)
+                            route, body, auth, path = decode_request(tls, authority, first)
                         except (ValueError, KeyError, TypeError, RecursionError):
                             counts["invalid"] += 1
                             reply(tls, 400)
@@ -192,9 +202,28 @@ def run(backend):
                             continue
                         if route == "get" and mode.startswith("after_get_"):
                             mode = mode.removeprefix("after_get_")
-                        status, data = forward(backend, route, body, auth)
+                        status, data = forward(backend, route, body, auth, path)
+                        if route == "manifest" and status == 200:
+                            if mode == "tamper":
+                                data += b" "
+                            elif mode == "oversize":
+                                data += b" " * (2097153 - len(data))
+                            elif mode == "deny_manifest":
+                                status, data = 403, b"{}"
+                            elif mode == "expire_manifest":
+                                status, data = 401, b"{}"
+                            elif mode == "pause_manifest":
+                                print(json.dumps(counts), flush=True)
+                                require(commands.get(timeout=6) == "valid")
+                                mode = "valid"
+                                print(json.dumps(counts), flush=True)
+                        if route == "channel" and mode == "drift" and counts["channel"] > first_channel and status == 200:
+                            doc = json.loads(data)
+                            doc["active"]["revision"] = "0" * 64
+                            data = json.dumps(doc).encode()
                         counts["denied"] += int(status == 403)
-                        reply(tls, status, data, private=route == "presentation" and status == 200)
+                        private = route in ("presentation", "channel", "manifest") and status == 200
+                        reply(tls, status, data, private=private and mode != "bad_cache")
                 except OSError:
                     # Native TLS may close either during or just after the handshake.
                     continue

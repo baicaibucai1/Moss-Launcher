@@ -486,3 +486,89 @@ fn restart_multiple_origins_and_replacement_identity() {
         assert_eq!(transport::LOGOUT_SENDS.get(), deletes + 1);
     });
 }
+
+#[test]
+#[ignore = "requires explicit ML-L7 isolated loopback process"]
+fn release_bytes_channel_isolation_logout_and_read_only_plan() {
+    use sha2::{Digest, Sha256};
+    let dir = fixture(ID, 600);
+    let bytes = release_tests::data(dir.path(), false);
+    let secret = fs::read(dir.path().join("release-alt.json")).unwrap();
+    let registry = tree_snapshot(dir.path());
+    let backend = Process::start(dir.path(), ID, 0, true);
+    let root = tempfile::tempdir().unwrap();
+    let state = fresh(root.path());
+    let id = release_tests::target(&state);
+    let source = TrustedServerSource {
+        origin: backend.origin.clone(),
+        server_id: ID.into(),
+    };
+    let path = root.path().to_path_buf();
+    bounded(move || {
+        let origin = &source.origin;
+        let wire = serde_json::to_value(
+            tauri::async_runtime::block_on(discover_with_state(
+                state.clone(),
+                origin.clone(),
+                None,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(wire["descriptor"]["capabilities"] == json!(["sessions", "releases"]));
+        tauri::async_runtime::block_on(remember_with_state(
+            state.clone(),
+            origin.clone(),
+            ID.into(),
+            wire["confirmationToken"].as_str().unwrap().into(),
+        ))
+        .unwrap();
+        let before = tree_snapshot(&path);
+        let call = |action| execute(&state, source.clone(), action);
+        let summary = serde_json::to_value(call(login()).unwrap()).unwrap();
+        assert!(summary.get("presentationGeneration").is_none());
+        let sel = release_tests::selection(&id, summary["releaseGeneration"].as_str().unwrap());
+        assert!(presentation::read(&state, &source, &sel.generation, "old".into()).is_err());
+        let result = releases::preview(&state, &source, &sel)
+            .unwrap_or_else(|_| panic!("HTTP release preview"));
+        release_tests::check(serde_json::to_value(result).unwrap());
+        assert!(matches!(call(Action::Logout), Ok(Summary::LoggedOut)));
+        assert!(releases::preview(&state, &source, &sel).is_err());
+        let session: Value = client()
+            .post(format!("{origin}/v2/sessions"))
+            .json(&json!({"method":"guest","playerName":"Other"}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert!(session["scopes"] == json!(["release:read"]));
+        let key = session["sessionToken"].as_str().unwrap();
+        let get = |path: &str| {
+            client()
+                .get(format!("{origin}/v2/{path}"))
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+        };
+        let revision = hex::encode(Sha256::digest(&bytes));
+        let route = format!("releases/{revision}");
+        let channel = get("channels/stable");
+        assert_eq!(channel.headers()["cache-control"], "private, no-store");
+        assert!(
+            channel.json::<Value>().unwrap()
+                == json!({"active":{"channel":"stable","revision":revision},"staged":null,"running":null,"maintenance":true,"observedAt":null})
+        );
+        let response = get(&route);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        assert!(response.bytes().unwrap().as_ref() == bytes);
+        assert_eq!(get("channels/beta").status(), 404);
+        assert_eq!(
+            get(&format!("releases/{}", hex::encode(Sha256::digest(secret)))).status(),
+            404
+        );
+        delete(origin, Some(key), 204);
+        assert_eq!(get(&route).status(), 401);
+        assert!(before == tree_snapshot(&path));
+    });
+    assert!(registry == tree_snapshot(dir.path()));
+}

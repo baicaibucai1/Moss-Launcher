@@ -160,6 +160,7 @@ export function ServerPackConnection({ source }: { source: PackSourceController 
       )}
       {trusted && !securityFailure && trusted.origin.startsWith("https://") && (
         <GuestSessionPanel key={trusted.origin + "/" + trusted.serverId + "/" + !!source.discovery} source={trusted}
+          releasesAvailable={!!source.discovery?.capabilities.includes("releases") && !source.discoveryBusy}
           allowLogin={!!source.discovery && !guestHint && !source.trustBusy && !source.trustError} />
       )}
       {trusted && !source.trustBusy && !securityFailure && (
