@@ -1,6 +1,6 @@
 # Moss Service 与 ServiceLink 设计方案及操作流程
 
-**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L4、MS-P2C 与 ServiceLink 离线演练摘要**
+**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L5、MS-P2D 与 ServiceLink 离线只读样例**
 
 适用于 Moss Launcher、服务器端 Moss Service、管理端 Moss ServiceLink、管理员 CLI 与受限 Agent 会话。本文记录产品决策与目标流程。现阶段可执行的命令、运维步骤和限制见 [Moss Service 服务端管理入口](../tools/mossctl/README.md)，测试进度见 [分期记录](#delivery)。
 
@@ -561,7 +561,15 @@ Linux 首选评估 [nftables](https://netfilter.org/projects/nftables/manpage.ht
 | 测试机 | 管理程序已备份并原子升级，安装后重跑隔离演练。两实例健康，六项服务 PID 与重启数未变化，身份和配置文件摘要不变 | 宿主未初始化演练库，未修改系统 SSH、防火墙、游戏及玩家服务。没有开放新的管理端口 |
 | [ServiceLink](../apps/servicelink/README.md) `dfc1c92` | 可离线查看单条 CLI 演练摘要。合成任务经过实际 Linux CLI 导出，四种窗口尺寸验证读取、异常状态拒绝和清除。隔离环境屏蔽日志投递，界面保留对应告警 | 离线记录无法认证来源或表示最新状态。联网、审批和应用更新均未接入。界面里的连接与监控仍为模拟 |
 
-**下一批**　[ML-L5](engineering/ML-L5.md) 验证本机 HTTPS 游客链路。[MS-P2D](engineering/MS-P2D.md) 实现可独立测试的 ServiceLink 原生只读客户端核心。下一步再核验 SSH 传输、系统密钥保管和 Tauri 接入。P2C 的演练批准永远不能转换为部署批准。
+**ML-L5、MS-P2D 与 ServiceLink 只读样例**
+
+| 工作 | 已验收 | 适用范围 |
+|---|---|---|
+| [玩家 HTTPS](engineering/ML-L5.md) `81be6e2` | [隔离服务](../tools/player-https-test/README.md)通过 4 项 HTTPS、3 项 HTTP 跨进程测试，覆盖确认、登录、注销、重登、证书或来源不符、重定向和拒绝访问。Launcher 核心 493 项、桌面包默认 177 项、前端 12 项通过，显式联调后共剩 15 项忽略 | 临时 CA 限测试客户端和指定来源，未改系统信任。未启用公网玩家实验或使用真实玩家身份 |
+| [原生只读设备客户端](engineering/MS-P2D.md) `fbf159d` | [协议核心](../crates/servicelink-core/README.md) 在 Windows 和 Linux 各通过 22 项，另有 Windows 文档测试 1 项和 mossctl 51 项。隔离 OpenSSH 验证拒批、仅监控、请求中撤权、双权限读取后吊销设备。原 P2T 回归通过 | SSH 由隔离夹具提供，正式传输与密钥保管尚未接入。测试服沿用原程序与配置，两个实例健康，六项原服务无重启 |
+| [离线只读样例](../apps/servicelink/README.md) `8840252` | Rust 验证两组[合成观测](../crates/servicelink-core/examples/observations.json)，前端四种尺寸无界面检查通过。区分管理可用而游戏不可达、指标缺失、零值与未授权 | 编译时读取样例，不建立真实连接。没有远程操作入口 |
+
+**下一批**　[ML-L6](engineering/ML-L6.md) 为已获授权的游客提供纯文本公告读取实验。[MS-P2E](engineering/MS-P2E.md) 实现原生只读 SSH 传输和会话驱动。两者独立验收。随后再衔接系统密钥保管、Tauri 接口和实时只读页面。P2C 的演练批准永远不能转换为部署批准。
 
 | 阶段 | 要交付的能力 | 进入下一阶段前的验证 |
 |---|---|---|
