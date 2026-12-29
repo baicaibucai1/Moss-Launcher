@@ -12,7 +12,7 @@ V2 公开发现与离线预览 · [协议与准入](v2.md) · [发布、展示�
 |---|---|---|
 | [mossbridge-protocol](../../crates/mossbridge-protocol/src/v2.rs) | 发现、策略、错误体、发布引用及[清单校验](../../crates/mossbridge-protocol/src/v2/release.rs) | 共享数据和校验，不访问网络或数据库 |
 | [server-core](../../crates/server-core/src/lib.rs) | 生成公开描述、根据已核实的事实判定准入 | 纯逻辑，没有验证凭证或签发会话 |
-| [server-cli](../../tools/server-cli/src/serve.rs) | 在原服务上显式启用 `GET/HEAD /v2/server` | 沿用 V1 发布目录，仅公开启动时的名称和地址等发现信息 |
+| [server-cli](../../tools/server-cli/src/serve.rs) | 在原服务上显式启用 `GET/HEAD /v2/server` | 普通模式沿用 V1 发布目录。另有[隔离游客服务](../../tools/server-cli/src/serve/guest.rs)，仅回环实验可用 |
 | [launcher-core](../../crates/launcher-core/src/server_discovery.rs) 和 [launcher-cli](../../tools/launcher-cli/src/main.rs) | 限制响应大小、比对预期 ID、文本及 JSON 输出 | 不保存绑定，不写实例，不自动探测 V1 |
 | [发布计划](../../tools/launcher-cli/src/release_plan.rs) | `launcher-cli server release-plan` 读取本地清单，校验来源与摘要，计算文件差异 | 只读，不联网、应用或回滚 |
 | [邀请](../../crates/server-core/src/invitations.rs) | 在内存中处理邀请兑换、撤销与成员关系 | 没有持久化、身份验证或网络入口 |
@@ -52,7 +52,7 @@ ML-L1 通过 Windows 单线程分包测试、前端类型检查、构建及请�
 [ML-L2](../engineering/ML-L2.md) 在 Windows 验证了回环发现、显式保存、重建应用状态后读取、拒绝身份变化、撤销和重新确认。Rust 命令返回的 `confirmationToken` 已纳入前端字段契约测试。本地发布预览在临时实例上验证了摘要和路径检查，预览前后实例文件和归属记录一致。未运行桌面界面、真实玩家登录或在线订阅。
 
 1. **已完成** 桌面与 CLI 公开发现、桌面来源确认、纯策略与本地发布计划。部署可直接去掉 `--server-id` 回退，原有 V1 数据无需转换。
-2. **下一步**在 [ML-L4](../engineering/ML-L4.md) 增加隔离的玩家服务进程，跑通真实回环登录和注销。当前玩家服务器未发布 `sessions` 能力。受保护内容目录仍需玩家邀请与身份的事务性存储、会话验证和撤销。
+2. [ML-L4](../engineering/ML-L4.md) 已通过独立玩家服务进程的 HTTP 回环测试。[ML-L5](../engineering/ML-L5.md) 将验证本机 HTTPS。当前常规玩家服务未发布 `sessions` 能力。受保护内容目录仍需玩家邀请与身份的事务性存储、会话验证和撤销。
 3. **强制入服前**要独立验证真实游戏登录、桥接或代理和直连限制。官方验证未完成时禁止宣告对应模式可用。
 4. **开放写入前**要跑通过期计划、删除、保护、跨来源冲突、断电恢复和回滚测试。上传另需通过预览与逐次授权验收。
 
