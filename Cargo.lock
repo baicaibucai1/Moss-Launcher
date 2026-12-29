@@ -4753,6 +4753,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "servicelink-identity"
+version = "0.1.4"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "servicelink-core",
+ "servicelink-transport",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "servicelink-transport"
 version = "0.1.4"
 dependencies = [

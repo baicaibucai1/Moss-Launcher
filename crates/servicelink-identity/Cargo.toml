@@ -1,0 +1,33 @@
+[package]
+name = "servicelink-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "ServiceLink native device identity and local pairing custody"
+
+[dependencies]
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+getrandom = "0.4"
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+servicelink-core = { path = "../servicelink-core" }
+servicelink-transport = { path = "../servicelink-transport" }
+sha2.workspace = true
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }
