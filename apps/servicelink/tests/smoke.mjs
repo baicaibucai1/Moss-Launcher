@@ -1,4 +1,5 @@
 // Run against the single offline artifact, never a live Service.
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -77,6 +78,50 @@ try {
     await click("恢复显示");
     await layout();
     await click("任务中心");
+    const task = {
+      taskId: "drill-" + "a".repeat(32),
+      instance: "survival",
+      phase: "completed",
+      createdAt: 1800000000,
+      updatedAt: 1800000010,
+      expiresAt: 1800000600,
+      reviewedAt: 1800000002,
+      decidedAt: 1800000006,
+      consumedAt: 1800000010,
+      drillOnly: true,
+      deployed: false,
+      result: "演练完成，未部署",
+    };
+    const paste = async (raw) => {
+      await page.getByLabel("演练状态 JSON").fill(raw);
+      await click("查看记录");
+    };
+    for (const bad of [
+      { deployed: true },
+      { phase: "approved" },
+      { drillOnly: false },
+      { consumedAt: null },
+      { instance: "invalid name" },
+      { unexpected: true },
+    ]) {
+      await paste(JSON.stringify({ ok: true, data: { ...task, ...bad } }));
+      await page.getByRole("alert").waitFor();
+      assert.equal(await page.getByLabel("演练状态 JSON").inputValue(), "");
+    }
+    const sample = process.env.LINK_DRILL_SAMPLE
+      ? await readFile(process.env.LINK_DRILL_SAMPLE, "utf8")
+      : JSON.stringify({ ok: true, data: task });
+    await paste(sample);
+    await see("演练完成，未部署");
+    if (JSON.parse(sample).journalWarning) await see("服务报告审计日志投递失败。");
+    await layout();
+    await page.locator("main").evaluate((el) => el.scrollTo(0, 0));
+    await shot("drill");
+    await click("清除记录");
+    await paste(sample);
+    await click("设备与权限");
+    await click("任务中心");
+    assert.equal(await page.locator(".drill dl").count(), 0);
     await page.locator("main .choice").click();
     await see("等待独立审批");
     await click("关闭");
@@ -146,6 +191,24 @@ try {
       await click("断开连接");
       await click("确认断开");
       await see("尚未连接");
+      await click("任务中心");
+      await paste(
+        JSON.stringify({
+          ok: true,
+          data: {
+            ...task,
+            phase: "awaiting_approval",
+            reviewedAt: null,
+            decidedAt: null,
+            consumedAt: null,
+            result: null,
+          },
+        }),
+      );
+      await see("待独立审批");
+      await click("切换实例");
+      await page.keyboard.press("Escape");
+      await click("实例概览");
     }
     assert.deepEqual(errors, []);
     console.log(width, height, "offline smoke passed");

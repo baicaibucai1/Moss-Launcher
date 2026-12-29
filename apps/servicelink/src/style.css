@@ -1033,3 +1033,28 @@ dialog h2 {
     transition: none !important;
   }
 }
+
+.drill textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  background: var(--soft);
+  color: inherit;
+  font:
+    13px/1.6 Consolas,
+    monospace;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 14px 0;
+}
+.drill code {
+  overflow-wrap: anywhere;
+}
+.drill dt {
+  flex: none;
+}
+.drill [role] {
+  color: var(--hot);
+  margin-bottom: 10px;
+}

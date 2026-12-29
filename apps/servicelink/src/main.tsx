@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Icon, type Glyph } from "./Icon";
+import { DrillStatus } from "./DrillStatus";
 import { Events, History, Metrics, Recent } from "./Readings";
 import {
   duration,
@@ -300,6 +301,7 @@ function App() {
         </header>
         <main>
           <div className="content">
+            {page === "tasks" && <DrillStatus key={session.deadline + "-" + stage} />}
             {page === "settings" ? (
               <>
                 <section className="card">
@@ -339,7 +341,10 @@ function App() {
                 </section>
                 <section className="card">
                   <h2>关于 ServiceLink</h2>
-                  <p>独立界面预览。所有数据均为模拟，不建立真实 SSH 连接，不保存设备密钥或执行服务器操作。</p>
+                  <p>
+                    独立界面预览。连接与监控均为模拟，支持查看离线演练摘要，不建立真实 SSH
+                    连接，不保存设备密钥或执行服务器操作。
+                  </p>
                 </section>
               </>
             ) : page === "shield" ? (
@@ -576,8 +581,8 @@ function App() {
               <Facts
                 rows={[
                   ...identity,
-                  ["示例渠道", "stable"],
-                  ["示例差异", "新增 2 项 · 替换 1 项"],
+                  ["示例渠道", "sandbox"],
+                  ["示例差异", "规则与资源变更"],
                   ["状态", "等待独立审批"],
                 ]}
               />
