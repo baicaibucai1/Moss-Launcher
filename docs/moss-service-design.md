@@ -1,6 +1,6 @@
 # Moss Service 与 ServiceLink 设计方案及操作流程
 
-**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L6 与 MS-P2E**
+**设计基线 · 初稿基于 `de7a8c5`，实施记录更新至 ML-L7 与 MS-P2F**
 
 适用于 Moss Launcher、服务器端 Moss Service、管理端 Moss ServiceLink、管理员 CLI 与受限 Agent 会话。本文记录产品决策与目标流程。现阶段可执行的命令、运维步骤和限制见 [Moss Service 服务端管理入口](../tools/mossctl/README.md)，测试进度见 [分期记录](#delivery)。
 
@@ -577,7 +577,15 @@ Linux 首选评估 [nftables](https://netfilter.org/projects/nftables/manpage.ht
 | [原生传输](engineering/MS-P2E.md) `a47c46f` | [系统 OpenSSH 适配器](../crates/servicelink-transport/README.md) 由 Rust 直接启动。绑定主机、专用账号和设备，跨秒挑战从实际排队时间计时。Windows 与 Linux 分别通过传输 20 项、核心 23 项。Windows 另通过文档 2 项与 mossctl 51 项 | Linux 隔离回环的 9 组真实 OpenSSH 验收连续三轮通过。主机密钥变化时签名、派发均为零。测试专用的驱动用例在隔离脚本中单独执行。Windows 真实连接仍关闭 |
 | 宿主复核 | 临时材料清理完成，两个游戏实例与玩家 HTTP 均可达。联调前后运行服务、监听单元、管理配置、身份状态文件和已安装程序的核对结果一致 | 无部署、无新公网端口，未修改生产 SSH 配置。ServiceLink 页面继续使用离线样例 |
 
-**下一批**　[ML-L7](engineering/ML-L7.md) 从玩家服务读取指定渠道的发布清单并只读比较本地文件。[MS-P2F](engineering/MS-P2F.md) 验证 Windows 设备身份和配对配置的安全保管。正式 SSH 登录凭据、受信账户绑定和桌面 IPC 仍需独立验收。P2C 的演练批准永远不能转换为部署批准。
+**ML-L7 与 MS-P2F 联调**
+
+| 工作 | 已验收 | 适用范围 |
+|---|---|---|
+| [在线预览](engineering/ML-L7.md) `8b8bf75` | [隔离玩家服务](../tools/player-https-test/README.md)提供授权渠道与清单。[桌面入口](../src/components/GuestReleasePreview.tsx)逐项展示版本差异和维护状态。公告与发布分开授权。任一请求收到 401 使对应登录失效，旧登录的迟到响应不影响新登录 | 本机合成数据。玩家服务 91 项、启动器核心 493 项、桌面包 186 项、真实进程 HTTP 4 项、HTTPS 7 项、前端 19 项通过，另有 15 项忽略。尚未开放正式发布、下载或应用更新 |
+| [设备身份](engineering/MS-P2F.md) `112cf60` | [Windows 临时身份库](../crates/servicelink-identity/README.md)通过当前用户 DPAPI 保护和文件权限检查，覆盖创建、配对、重开、锁定、轮换、撤销及写入中断。Windows GNU 与 MSVC 各通过三个库 63 项及文档 3 项，WSL 运行 Linux musl 测试 44 项通过、1 项专用隔离测试忽略 | 非 Windows 身份入口保持关闭。DPAPI 不提供硬件不可导出保证。Windows 生产身份库、正式 SSH 登录和实时页面尚未接通 |
+| 工具链 `c9fe59b` | 修复 Rust 1.94 的账户前缀表达式检查。按 CI 固定的 MSVC 版本在本地通过全工作区格式检查和严格 Clippy | 远端 CI 结论以对应提交的 Actions 运行为准 |
+
+**下一步**　用受信的原生任务连接设备身份生命周期与传输驱动。切换、锁定、撤销或超时时先取消原连接，再清理已排队结果和视图。正式持久目录、SSH 登录凭据、受信账户绑定和桌面 IPC 仍需独立验收。P2C 的演练批准永远不能转换为部署批准。
 
 | 阶段 | 要交付的能力 | 进入下一阶段前的验证 |
 |---|---|---|

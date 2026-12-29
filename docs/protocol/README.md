@@ -17,7 +17,7 @@ V2 公开发现与离线预览 · [协议与准入](v2.md) · [发布、展示�
 | [发布计划](../../tools/launcher-cli/src/release_plan.rs) | `launcher-cli server release-plan` 读取本地清单，校验来源与摘要，计算文件差异 | 只读，不联网、应用或回滚 |
 | [邀请](../../crates/server-core/src/invitations.rs) | 在内存中处理邀请兑换、撤销与成员关系 | 没有持久化、身份验证或网络入口 |
 | [展示数据](../../crates/mossbridge-protocol/src/v2/presentation.rs) 和 [诊断预览](../../crates/launcher-core/src/diagnostic_preview.rs) | 校验展示数据，隔离游客服务支持有权限的会话主动读取纯文本公告。过滤本地诊断内容并生成预览 | 未接入图片下载、授权上传或远程存储 |
-| [Tauri](../../src-tauri/src/server_discovery.rs) 与 [React](../../src/components/ServerPackConnection.tsx) | 创建实例和整合包页主动检测，可[保存和撤销来源](../../src-tauri/src/server_sources.rs)，按已确认身份、指定渠道和预期修订预览本地发布清单 | 持久化仅保存 `origin + serverId`。游客会话凭据只在 Rust 内存中保存。不建立实例订阅，不触发 V1 同步、注册、下载或实例变更 |
+| [Tauri](../../src-tauri/src/server_discovery.rs) 与 [React](../../src/components/ServerPackConnection.tsx) | 创建实例和整合包页主动检测，可[保存和撤销来源](../../src-tauri/src/server_sources.rs)，按已确认身份、指定渠道和预期修订预览本地发布清单。隔离实验允许玩家[主动预览在线发布](../../src/components/GuestReleasePreview.tsx) | 持久化仅保存 `origin + serverId`。游客会话凭据只在 Rust 内存中保存。不建立实例订阅，不触发 V1 同步、注册、下载或实例变更 |
 | [NeoForge 桥接](../../server-bridge/README.md) | 保留已有登录集成 | 尚无 V2 游戏票据校验 |
 
 ### 两端最小验证
@@ -52,7 +52,7 @@ ML-L1 通过 Windows 单线程分包测试、前端类型检查、构建及请�
 [ML-L2](../engineering/ML-L2.md) 在 Windows 验证了回环发现、显式保存、重建应用状态后读取、拒绝身份变化、撤销和重新确认。Rust 命令返回的 `confirmationToken` 已纳入前端字段契约测试。本地发布预览在临时实例上验证了摘要和路径检查，预览前后实例文件和归属记录一致。未运行桌面界面、真实玩家登录或在线订阅。
 
 1. **已完成** 桌面与 CLI 公开发现、桌面来源确认、纯策略与本地发布计划。部署可直接去掉 `--server-id` 回退，原有 V1 数据无需转换。
-2. [ML-L4](../engineering/ML-L4.md) 已通过独立玩家服务进程的 HTTP 回环测试。[ML-L5](../engineering/ML-L5.md) 已通过 4 项[本机 HTTPS 跨进程测试](../../tools/player-https-test/README.md)。[ML-L6](../engineering/ML-L6.md) 新增公告读取，累计通过 5 项 HTTPS 测试。[ML-L7](../engineering/ML-L7.md) 将验证只读发布预览。当前常规玩家服务未发布 `sessions` 能力。受保护内容目录仍需玩家邀请与身份的事务性存储、会话验证和撤销。
+2. [ML-L4](../engineering/ML-L4.md) 已通过独立玩家服务进程的 HTTP 回环测试。[ML-L5](../engineering/ML-L5.md) 已通过 4 项[本机 HTTPS 跨进程测试](../../tools/player-https-test/README.md)。[ML-L6](../engineering/ML-L6.md) 新增公告读取，累计通过 5 项 HTTPS 测试。[ML-L7](../engineering/ML-L7.md) 已在隔离服务验证只读发布预览，累计 4 项 HTTP、7 项 HTTPS 跨进程测试通过。当前常规玩家服务未发布 `sessions` 能力。受保护内容目录仍需玩家邀请与身份的事务性存储、会话验证和撤销。
 3. **强制入服前**要独立验证真实游戏登录、桥接或代理和直连限制。官方验证未完成时禁止宣告对应模式可用。
 4. **开放写入前**要跑通过期计划、删除、保护、跨来源冲突、断电恢复和回滚测试。上传另需通过预览与逐次授权验收。
 
