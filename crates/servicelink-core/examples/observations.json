@@ -1,0 +1,23 @@
+{
+  "isolated": {
+    "status": {
+      "game": { "state": "unreachable" },
+      "gameUnit": { "active": "unknown", "restarts": null, "memoryBytes": null },
+      "updateUnit": { "active": "unknown", "restarts": null, "memoryBytes": null },
+      "playerHttp": { "healthy": false, "status": null }
+    },
+    "events": [
+      { "level": "info", "kind": "join" },
+      { "level": "warn", "kind": "tick_lag" }
+    ]
+  },
+  "zero": {
+    "status": {
+      "game": { "state": "reachable", "online": 0, "max": 15, "protocol": null, "gameProbeLatencyMs": 0 },
+      "gameUnit": { "active": "active", "restarts": 0, "memoryBytes": null },
+      "updateUnit": { "active": "unknown", "restarts": null, "memoryBytes": 0 },
+      "playerHttp": { "healthy": false, "status": null }
+    },
+    "events": null
+  }
+}

@@ -1,13 +1,19 @@
 #!/bin/bash
 # Only on a disposable Linux host. Never start the host's SSH service.
 set -euo pipefail
-if [[ $EUID != 0 || $# != 2 || ! $1 =~ ^--(loopback-ssh|pipes|cleanup-check)$ || $2 != /* || ! -x $2 ]]; then
+if [[ $EUID != 0 || $# -lt 2 || $2 != /* || ! -x $2 ]] ||
+   ! { [[ $# == 2 && $1 =~ ^--(loopback-ssh|pipes|cleanup-check)$ ]] ||
+       [[ $# == 3 && $1 == --link-ssh && $3 == /* && -x $3 ]]; }; then
+    echo '       sudo bash test-transport.sh --link-ssh /absolute/mossctl /absolute/link_fixture' >&2
     echo 'usage: sudo bash test-transport.sh --loopback-ssh|--pipes|--cleanup-check /absolute/path/to/static/mossctl' >&2
     exit 2
 fi
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 here=$(dirname "$(realpath "$0")")
 exec 4< "$2" 5< "$here/test-transport.pl" 6< "$here/read-device.pl" 7< "$here/device-sshd.conf.example"
+if [[ $1 == --link-ssh ]]; then
+    exec 8< "$3" 9< "$here/test-link-core.pl"
+fi
 # Failure, timeout and normal exit all tear down the child PID and mount namespaces.
 # The negative cleanup test must observe the specific failure *after* setup.
 result=0
@@ -34,6 +40,13 @@ mkdir -m 0700 qa
 perl -c test-transport.pl
 perl -c read-device.pl
 mode=$1
+if [[ $mode == --link-ssh ]]; then
+    install -m 0755 /proc/self/fd/8 link_fixture
+    install -m 0600 /proc/self/fd/9 test-link-core.pl
+    exec 8<&- 9<&-
+    perl -c test-link-core.pl
+    mode=--loopback-ssh
+fi
 if [[ $mode == --loopback-ssh ]]; then
     for tool in /usr/sbin/sshd /usr/bin/ssh /usr/bin/ssh-keygen; do
         [[ -x $tool ]] || { echo "unavailable: $tool (no fallback)" >&2; exit 3; }
@@ -157,6 +170,16 @@ setpriv --no-new-privs --clear-groups --reuid=53003 --regid=1 /bin/bash -ec '
     [[ ! -r /var/lib/moss-control-auth/state.json && ! -w /etc/moss-control/config.json ]]
     [[ -r /var/lib/survival/logs/latest.log && ! -w /var/lib/survival/logs/latest.log ]]'
 echo 'PASS two P2A pairings, separate client, transport and worker UIDs, private fixture data'
+if [[ $1 == --link-ssh ]]; then
+    uid=51001
+    client openssl pkey -in client-1/key -outform DER -out client-1/device.der
+    # Pin the exact game mapping independently of any server frame.
+    instance='{"id":"survival","game_unit":"qa-a.service","update_unit":"qa-u.service","game_port":25565,"update_port":35384,"root":"/var/lib/survival"}'
+    { cat trust-1; printf %s "$instance" | sha256sum | cut -d ' ' -f1; } > target
+    install -m 0644 qa/blob transport-host.blob
+    chmod 0644 target
+    exec timeout 120 perl /run/test-link-core.pl --loopback-ssh
+fi
 exec timeout 150 perl /run/test-transport.pl "$mode"
 ISOLATED
 if [[ $1 == --cleanup-check && $result == 73 ]]; then
