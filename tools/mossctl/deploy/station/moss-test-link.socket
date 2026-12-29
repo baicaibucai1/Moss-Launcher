@@ -1,0 +1,11 @@
+[Unit]
+Description=Moss ServiceLink test station activation
+[Socket]
+ListenStream=/run/moss-test-link.sock
+Accept=yes
+SocketUser=moss-read-link
+SocketMode=0600
+MaxConnections=1
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

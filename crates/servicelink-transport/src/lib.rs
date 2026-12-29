@@ -451,3 +451,55 @@ fn drive<S: DeviceSigner>(
         thread::park_timeout(TICK);
     }
 }
+
+#[cfg(any(windows, test))]
+fn station_host(dns: &str) -> bool {
+    (1..=253).contains(&dns.len())
+        && dns.split('.').all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+#[cfg(test)]
+#[test]
+fn strict_station_address() {
+    assert!(station_host("read.example.test"));
+    for bad in [
+        "",
+        "-proxy",
+        "a@b",
+        "b:443",
+        "a/b",
+        "a. .b",
+        "a..b",
+        "a\nb",
+        "127.0.0.1 -p 5",
+    ] {
+        assert!(!station_host(bad))
+    }
+}
+/// Trusted native caller only. The station directory, login and command are fixed.
+/// The normal Driver and unauthenticated Config still only support loopback.
+#[cfg(windows)]
+pub fn station(
+    dns: &str,
+    port: u16,
+    enrollment: Enrollment,
+    target: Target,
+) -> Result<impl servicelink_core::VerifiedTransport + use<>, Error> {
+    if !station_host(dns) {
+        return Err(Error::Binding);
+    }
+    let c = Config::new(
+        Ipv4Addr::LOCALHOST,
+        port,
+        "moss-read-link",
+        enrollment,
+        target,
+    )?;
+    let stop = Stop::default();
+    let pipes = Pipes::spawn(ssh::station(&c, dns)?, &stop)?;
+    Channel::authenticate(pipes, &c, stop, Duration::from_secs(12))
+}

@@ -3,6 +3,7 @@
 /dist
 /apps/service/dist/
 /apps/service/src-tauri/gen/
+/apps/servicelink/src-tauri/gen/
 /SudaUI/
 /.tools
 /.minecraft-test

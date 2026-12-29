@@ -585,7 +585,11 @@ Linux 首选评估 [nftables](https://netfilter.org/projects/nftables/manpage.ht
 | [设备身份](engineering/MS-P2F.md) `112cf60` | [Windows 临时身份库](../crates/servicelink-identity/README.md)通过当前用户 DPAPI 保护和文件权限检查，覆盖创建、配对、重开、锁定、轮换、撤销及写入中断。Windows GNU 与 MSVC 各通过三个库 63 项及文档 3 项，WSL 运行 Linux musl 测试 44 项通过、1 项专用隔离测试忽略 | 非 Windows 身份入口保持关闭。DPAPI 不提供硬件不可导出保证。Windows 生产身份库、正式 SSH 登录和实时页面尚未接通 |
 | 工具链 `c9fe59b` | 修复 Rust 1.94 的账户前缀表达式检查。按 CI 固定的 MSVC 版本在本地通过全工作区格式检查和严格 Clippy | 远端 CI 结论以对应提交的 Actions 运行为准 |
 
-**下一步**　用受信的原生任务连接设备身份生命周期与传输驱动。切换、锁定、撤销或超时时先取消原连接，再清理已排队结果和视图。正式持久目录、SSH 登录凭据、受信账户绑定和桌面 IPC 仍需独立验收。P2C 的演练批准永远不能转换为部署批准。
+**ServiceLink 单设备测试服直连**
+
+[Windows 桌面端](../apps/servicelink/README.md)的原生任务使用独立身份和受限 SSH 登录。服务端从现有 SSH 入口按需启动单连接代理，[服主策略](../tools/mossctl/deploy/station/README.md)独立校验设备、修订、实例映射和只读权限。通过设备挑战后才能查看状态与脱敏事件。本机与远端均限制单连接，断开、授权过期或读取失败后清空展示。无新增 TCP 监听，P1 Agent、玩家会话及旧桌面程序均保持独立。
+
+**下一步**　验证实际窗口交互、设备续期、撤销与重配，再讨论多实例选择及审批任务。P2C 的演练批准永远不能转换为部署批准。
 
 | 阶段 | 要交付的能力 | 进入下一阶段前的验证 |
 |---|---|---|

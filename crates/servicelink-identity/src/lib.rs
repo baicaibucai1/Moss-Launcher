@@ -9,7 +9,7 @@ mod windows;
 #[cfg(windows)]
 use windows::Store;
 #[cfg(windows)]
-pub use windows::Workspace;
+pub use windows::{Workspace, station};
 #[cfg(not(windows))]
 mod unavailable;
 #[cfg(not(windows))]
@@ -55,6 +55,7 @@ pub enum Error {
     Clock,
     Interrupted,
     Protection,
+    Connection,
     Corrupt,
     Storage,
     CommitUncertain,

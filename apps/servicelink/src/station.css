@@ -1,0 +1,163 @@
+.station .stationTab {
+  display: flex;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  color: var(--icon);
+  margin-bottom: 4px;
+  flex-shrink: 0;
+}
+.stationTab[aria-pressed="true"] {
+  background: var(--pale);
+  color: var(--hot);
+  font-weight: 600;
+}
+.station .themeControl {
+  margin-top: auto;
+  margin-bottom: 18px;
+}
+.stationBar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: var(--head);
+  padding: 0 var(--g);
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+  flex: none;
+}
+.stationBar h1 {
+  font-size: 18px;
+  margin-right: auto;
+}
+.stationBar button {
+  padding: 9px 13px;
+  font-weight: 550;
+}
+.stationBar .stationAction {
+  background: var(--ink);
+  color: var(--paper);
+}
+.stationBar .stationAction:not(:disabled):hover {
+  background: var(--hot);
+  color: var(--paper);
+}
+.stationBody {
+  padding: var(--g);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+.stationBody > * {
+  flex: none;
+}
+.stationHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 6px;
+}
+.stationHead strong {
+  font-size: 26px;
+  letter-spacing: -0.5px;
+}
+.stationKicker {
+  color: var(--hot);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+  margin-bottom: 5px;
+}
+.stationTime {
+  text-align: right;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.8;
+}
+.station .stationIdle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: clamp(32px, 10vh, 92px) 20px;
+  gap: 14px;
+}
+.stationIdle .tile {
+  width: 54px;
+  height: 54px;
+  color: var(--hot);
+  background: var(--pale);
+  border-radius: 16px;
+}
+.stationIdle h2 {
+  margin: 0;
+}
+.stationIdle p,
+.stationPolicy p,
+.stationRow span {
+  color: var(--muted);
+}
+.stationPolicy p {
+  margin-top: 12px;
+}
+.stationRow {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+.stationRow span {
+  font-size: 12px;
+}
+.stationRow span[data-level="error"],
+.stationRow span[data-level="warn"] {
+  color: var(--hot);
+}
+.stationMore {
+  color: var(--hot);
+  margin-top: 14px;
+}
+.station .observationUnits {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.station .summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 900px) {
+  .station .summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .station .brand {
+    font-size: 15px;
+  }
+  .station .observationUnits {
+    grid-template-columns: 1fr;
+  }
+}
+
+.station.app {
+  --rail: clamp(184px, 19vw, 238px);
+}
+.station .hostText {
+  display: flex;
+}
+.station .summary {
+  display: grid;
+}
+.station .host {
+  align-items: center;
+}
+.station .stationTab {
+  white-space: nowrap;
+}
+.station .stationIdle .tile {
+  flex: none;
+}
+.station .stationBody .card h2 {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}

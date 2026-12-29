@@ -2919,6 +2919,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "moss-servicelink"
+version = "0.1.4"
+dependencies = [
+ "serde",
+ "serde_json",
+ "servicelink-core",
+ "servicelink-identity",
+ "tauri",
+ "tauri-build",
+]
+
+[[package]]
 name = "mossbridge-app"
 version = "0.1.4"
 dependencies = [
@@ -4756,6 +4768,8 @@ dependencies = [
 name = "servicelink-identity"
 version = "0.1.4"
 dependencies = [
+ "base64 0.22.1",
+ "dirs 6.0.0",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
@@ -4773,6 +4787,7 @@ name = "servicelink-transport"
 version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
+ "dirs 6.0.0",
  "ed25519-dalek",
  "hex",
  "rustix",

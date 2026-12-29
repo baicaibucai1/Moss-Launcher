@@ -1,0 +1,20 @@
+[package]
+name = "moss-servicelink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+desktop = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+servicelink-core = { path = "../../../crates/servicelink-core" }
+servicelink-identity = { path = "../../../crates/servicelink-identity" }
+tauri = "2.13"

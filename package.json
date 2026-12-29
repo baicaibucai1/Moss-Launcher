@@ -16,7 +16,9 @@
     "tauri": "tauri",
     "service:dev": "vite apps/service --config apps/service/vite.config.ts",
     "service:build": "tsc -p apps/service --noEmit && vite build apps/service --config apps/service/vite.config.ts",
-    "service:tauri": "cd apps/service && tauri"
+    "service:tauri": "cd apps/service && tauri",
+    "servicelink:ui": "tsc -p apps/servicelink --noEmit && vite build apps/servicelink/live --config apps/servicelink/vite.config.ts --outDir ../../../target/servicelink-live",
+    "servicelink:build": "pnpm servicelink:ui && cargo build --locked --release -p moss-servicelink --features desktop"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

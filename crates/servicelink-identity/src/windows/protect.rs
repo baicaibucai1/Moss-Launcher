@@ -21,7 +21,7 @@ fn blob(input: &[u8]) -> Result<CRYPT_INTEGER_BLOB> {
         pbData: input.as_ptr().cast_mut(),
     })
 }
-fn dpapi(input: &[u8], id: &[u8; 16], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn dpapi(input: &[u8], id: &[u8; 16], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
     if input.is_empty() || input.len() > MAX {
         return Err(Error::Corrupt);
     }

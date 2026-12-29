@@ -20,3 +20,6 @@ rustix = { version = "1.1", features = ["process"] }
 ed25519-dalek = "3"
 hex.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dirs.workspace = true

@@ -1,6 +1,7 @@
 //! Disposable, single-owner local storage. No external path parameters.
 mod protect;
 mod security;
+pub mod station;
 #[cfg(test)]
 mod tests;
 use crate::{Error, Identity, Record, Result, Write as Mode};
@@ -160,11 +161,20 @@ struct Root {
 }
 impl Root {
     fn open(id: [u8; 16], create: bool) -> Result<Self> {
-        let sec = Security::current()?;
         // GetTempPathW includes a trailing separator, final handle names do not.
         let base = std::env::temp_dir().components().collect::<PathBuf>();
+        Self::at(
+            id,
+            create,
+            base,
+            format!("moss-p2f-{}", hex::encode(id)),
+            create,
+        )
+    }
+    fn at(id: [u8; 16], create: bool, base: PathBuf, leaf: String, owned: bool) -> Result<Self> {
+        let sec = Security::current()?;
         let pins = base_pins(&base, &sec)?;
-        let path = base.join(format!("moss-p2f-{}", hex::encode(id)));
+        let path = base.join(leaf);
         wide(&path.join(NEXT))?;
         if create {
             let descriptor = sec.descriptor()?;
@@ -180,7 +190,7 @@ impl Root {
             sec,
             pins,
             dir: None,
-            owned: create,
+            owned,
         };
         let dir = open(
             &root.path,

@@ -1,6 +1,6 @@
 //! Closed OpenSSH command line. The caller never supplies paths, options or commands.
 use crate::{Config, Error};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::process::{Command, Stdio};
 
@@ -68,6 +68,10 @@ pub(super) fn hide(command: &mut Command) {
 }
 
 fn command(c: &Config) -> Command {
+    configured(c, HOSTS, LOGIN, &c.address.to_string())
+}
+
+fn configured(c: &Config, hosts: &str, login: &str, destination: &str) -> Command {
     let mut cmd = Command::new(SSH);
     hide(&mut cmd);
     cmd.env_clear()
@@ -75,6 +79,7 @@ fn command(c: &Config) -> Command {
         .env("LC_ALL", "C");
     #[cfg(windows)]
     cmd.env("SystemRoot", r"C:\Windows")
+        .env("ProgramData", r"C:\ProgramData")
         .current_dir(r"C:\Windows\System32");
     #[cfg(target_os = "linux")]
     cmd.current_dir("/");
@@ -83,19 +88,19 @@ fn command(c: &Config) -> Command {
         cmd.args(["-o", option]);
     }
     cmd.arg("-o")
-        .arg(format!("UserKnownHostsFile={HOSTS}"))
-        .args(["-i", LOGIN, "-p"])
+        .arg(format!("UserKnownHostsFile={hosts}"))
+        .args(["-i", login, "-p"])
         .arg(c.port.to_string())
         .args(["-l", &c.enrollment.login])
-        .arg(c.address.to_string())
+        .arg(destination)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     cmd
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn known_hosts(c: &Config) -> String {
+#[cfg(any(target_os = "linux", windows, test))]
+pub(super) fn known_hosts(c: &Config) -> String {
     format!(
         "moss-servicelink ssh-ed25519 {}\n",
         STANDARD.encode(c.enrollment.host_key)
@@ -189,13 +194,31 @@ fn profile(c: &Config) -> Result<(), Error> {
 #[cfg(not(target_os = "linux"))]
 fn profile(_: &Config) -> Result<(), Error> {
     // Never substitute a user's home or a PATH lookup. No approved Windows
-    // account attestation, ACL-checked identity or login provider exists yet.
+    // generic account provider exists. Windows test stations use a separate entry.
     Err(Error::Unavailable)
 }
 
 pub(super) fn prepare(c: &Config) -> Result<Command, Error> {
     profile(c)?;
     Ok(command(c))
+}
+
+#[cfg(windows)]
+pub(super) fn station(c: &Config, dns: &str) -> Result<Command, Error> {
+    let root = dirs::data_local_dir()
+        .ok_or(Error::Unavailable)?
+        .join("MossLinkStation");
+    let dir = root.to_str().ok_or(Error::Unavailable)?.replace('\\', "/");
+    if dir.contains(['%', '"', '$', '\n', '\r']) {
+        return Err(Error::Binding);
+    }
+    let hosts = format!("\"{dir}/known_hosts\"");
+    if std::fs::read(root.join("known_hosts")).map_err(|_| Error::Binding)?
+        != known_hosts(c).as_bytes()
+    {
+        return Err(Error::Binding);
+    }
+    Ok(configured(c, &hosts, &format!("{dir}/login"), dns))
 }
 
 #[cfg(test)]
@@ -239,7 +262,7 @@ mod tests {
         assert_eq!(known_hosts(&c).lines().count(), 1);
         assert!(cmd.get_envs().all(|(key, _)| matches!(
             key.to_str(),
-            Some("SSH_ASKPASS_REQUIRE" | "LC_ALL" | "SystemRoot")
+            Some("SSH_ASKPASS_REQUIRE" | "LC_ALL" | "SystemRoot" | "ProgramData")
         )));
     }
 }

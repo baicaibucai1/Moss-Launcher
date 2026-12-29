@@ -1,0 +1,16 @@
+{
+  "productName": "Moss ServiceLink",
+  "identifier": "com.mossbridge.servicelink",
+  "build": { "frontendDist": "../../../target/servicelink-live" },
+  "app": {
+    "windows": [{
+      "title": "Moss ServiceLink", "width": 1100, "height": 740,
+      "minWidth": 760, "minHeight": 520, "center": true,
+      "dragDropEnabled": false, "devtools": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["../../../src-tauri/icons/icon.ico"] }
+}

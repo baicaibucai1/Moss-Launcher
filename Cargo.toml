@@ -8,6 +8,7 @@ members = [
     "crates/launcher-core",
     "src-tauri",
     "apps/service/src-tauri",
+    "apps/servicelink/src-tauri",
     "tools/launcher-cli",
     "tools/mossctl",
     "tools/server-cli",

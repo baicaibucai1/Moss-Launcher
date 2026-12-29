@@ -1,0 +1,14 @@
+[Unit]
+Description=Moss ServiceLink single read-only test session
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/moss-link/owner.py
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+RuntimeMaxSec=400
