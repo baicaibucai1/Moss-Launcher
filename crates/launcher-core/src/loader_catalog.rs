@@ -103,12 +103,12 @@ pub fn fetch_loader_versions_with_client(
 
 /// Parse the Fabric meta loader response.
 pub fn parse_fabric_versions(json: &str, game_version: &str) -> Result<Vec<LoaderVersion>> {
-    parse_profile_loader_versions(json, game_version, "Fabric")
+    parse_profile_loader_versions(json, game_version, LoaderKind::Fabric)
 }
 
 /// Parse the Quilt meta loader response.
 pub fn parse_quilt_versions(json: &str, game_version: &str) -> Result<Vec<LoaderVersion>> {
-    parse_profile_loader_versions(json, game_version, "Quilt")
+    parse_profile_loader_versions(json, game_version, LoaderKind::Quilt)
 }
 
 /// Parse NeoForge Maven metadata and retain versions whose prefix maps to the
@@ -316,8 +316,13 @@ pub fn validate_loader_version(loader_version: &str) -> Result<()> {
 fn parse_profile_loader_versions(
     json: &str,
     game_version: &str,
-    source: &str,
+    kind: LoaderKind,
 ) -> Result<Vec<LoaderVersion>> {
+    let source = match kind {
+        LoaderKind::Fabric => "Fabric",
+        LoaderKind::Quilt => "Quilt",
+        _ => anyhow::bail!("unsupported profile loader"),
+    };
     validate_game_version(game_version)?;
     let entries: Vec<ProfileLoaderEntry> = serde_json::from_str(json)
         .with_context(|| format!("parse {source} loader versions JSON"))?;
@@ -329,9 +334,19 @@ fn parse_profile_loader_versions(
                 entry.loader.version
             )
         })?;
+        // Quilt v3 omits "stable". Only infer a release for an unqualified
+        // major.minor.patch number. Preserve explicit metadata, including false.
+        let stable =
+            entry.loader.stable.unwrap_or_else(|| {
+                kind == LoaderKind::Quilt
+                    && entry.loader.version.split('.').count() == 3
+                    && entry.loader.version.split('.').all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            });
         versions.push(LoaderVersion {
             version: entry.loader.version,
-            stable: entry.loader.stable,
+            stable,
             game_version: game_version.to_string(),
             channel: None,
             released_at: None,
@@ -551,8 +566,7 @@ struct ProfileLoaderEntry {
 #[derive(Debug, Deserialize)]
 struct ProfileLoaderInfo {
     version: String,
-    #[serde(default)]
-    stable: bool,
+    stable: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -654,6 +668,26 @@ mod tests {
             recommended(LoaderKind::Quilt, &quilt).map(|entry| entry.version.as_str()),
             Some("0.30.2")
         );
+    }
+
+    #[test]
+    fn quilt_v3_missing_stability_only_recommends_plain_release_numbers() {
+        let metadata = r#"[
+            {"loader":{"version":"0.31.0-beta.2","build":2}},
+            {"loader":{"version":"0.30.5-pre.1"}},
+            {"loader":{"version":"0.30.4","stable":false}},
+            {"loader":{"version":"0.30.3-build.1"}},
+            {"loader":{"version":"0.30.2","build":1}},
+            {"loader":{"version":"0.30"}}
+        ]"#;
+        let quilt = parse_quilt_versions(metadata, "1.21.1").unwrap();
+        assert_eq!(quilt.iter().filter(|v| v.stable).count(), 1);
+        assert_eq!(
+            recommended(LoaderKind::Quilt, &quilt).unwrap().version,
+            "0.30.2"
+        );
+        let fabric = parse_fabric_versions(metadata, "1.21.1").unwrap();
+        assert!(fabric.iter().all(|v| !v.stable));
     }
 
     #[test]
