@@ -3161,9 +3161,8 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
   flex-wrap: wrap;
   gap: 7px;
 }
-.instance-tiles .instance-tile:nth-child(n+5) svg { width: 24px; height: 24px; margin: 0; }
+.instance-tiles .instance-tile:nth-child(n+5) :is(svg, img) { width: 24px; height: 24px; margin: 0; }
 .instance-tiles .instance-tile:nth-child(n+5) span { width: 100%; order: 2; }
-.instance-tiles .instance-tile:last-child { grid-column: span 2; }
 .install-meter { flex: 1 1 350px; min-width: 0; font-variant-numeric: tabular-nums; }
 .install-meter > div:first-child { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-bottom: 7px; font-size: var(--font-sm); }
 .install-meter span:last-child { margin-left: auto; }

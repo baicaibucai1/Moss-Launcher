@@ -305,11 +305,37 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     window_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fullscreen: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<launcher_core::launch::GamePriority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launcher_visibility: Option<crate::commands::LauncherVisibility>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mouse_sensitivity: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     master_volume: Option<f64>,
+}
+
+#[cfg(test)]
+#[test]
+fn snapshots_roundtrip_launch_display_without_executable_settings() {
+    use serde_json::json;
+    for value in [
+        json!({"windowSize":"1280×720"}),
+        json!({"windowSize":"1366×768","priority":"aboveNormal","fullscreen":false,"launcherVisibility":"trayAndRestore"}),
+    ] {
+        let prefs: Preferences = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(prefs).unwrap(), value);
+    }
+    for value in [
+        json!({"priority":"realtime"}),
+        json!({"javaPath":"bad"}),
+        json!({"fullscreen":1}),
+    ] {
+        assert!(serde_json::from_value::<Preferences>(value).is_err());
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -513,6 +539,9 @@ pub(super) fn preview(
             ("memoryMode", "内存分配"),
             ("memoryMb", "内存上限 MiB"),
             ("windowSize", "窗口大小"),
+            ("fullscreen", "全屏启动"),
+            ("priority", "游戏进程优先级"),
+            ("launcherVisibility", "启动器窗口"),
             ("language", "显示语言"),
             ("masterVolume", "音量"),
             ("mouseSensitivity", "鼠标灵敏度"),
@@ -520,6 +549,16 @@ pub(super) fn preview(
             let show = |v: &serde_json::Value| match v.as_str() {
                 Some("manual") => "手动".into(),
                 Some("auto") => "自动".into(),
+                Some("low") => "低".into(),
+                Some("belowNormal") => "低于正常".into(),
+                Some("normal") => "正常".into(),
+                Some("aboveNormal") => "高于正常".into(),
+                Some("high") => "高".into(),
+                Some("keep") => "保持现状".into(),
+                Some("minimize") => "最小化".into(),
+                Some("tray") => "收至托盘".into(),
+                Some("trayAndRestore") => "退出游戏后恢复".into(),
+                None if v.is_boolean() => if v == true { "开启" } else { "关闭" }.into(),
                 Some(s) => s.to_string(),
                 None if v.is_null() => "跟随默认".into(),
                 None => v.to_string(),

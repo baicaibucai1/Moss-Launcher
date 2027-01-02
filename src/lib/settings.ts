@@ -1,3 +1,4 @@
+import { defaultDisplay, normalizeDisplay } from "./launchDisplay";
 import {
   DEFAULT_SETTINGS,
   GAME_LANGUAGE_OPTIONS,
@@ -89,6 +90,8 @@ export function loadSettings(): Settings {
 
     const saved = JSON.parse(raw) as Partial<Settings>;
     return {
+      ...defaultDisplay,
+      ...normalizeDisplay(saved),
       username:
         typeof saved.username === "string"
           ? saved.username.slice(0, 16)

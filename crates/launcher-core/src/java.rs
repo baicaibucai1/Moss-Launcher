@@ -192,6 +192,66 @@ pub fn find_java(
     choose_java(all, None, inspect_java)
 }
 
+/// Candidates for explicit selection. This never runs a path supplied by a client.
+pub fn selectable_java_paths(additional_roots: &[PathBuf], game_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = priority_candidates(additional_roots);
+    candidates.extend(system_candidates());
+    filter_selectable(candidates, game_dirs)
+}
+
+fn filter_selectable(candidates: Vec<PathBuf>, game_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let excluded: Vec<_> = game_dirs
+        .iter()
+        .map(|p| dunce::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut paths = Vec::new();
+    for candidate in candidates {
+        if !candidate.is_absolute() || !candidate.is_file() {
+            continue;
+        }
+        let Ok(path) = dunce::canonicalize(candidate) else {
+            continue;
+        };
+        if path.to_str().is_none()
+            || !path
+                .file_name()
+                .is_some_and(|v| v.eq_ignore_ascii_case(java_executable()))
+            || excluded.iter().any(|root| path.starts_with(root))
+            || paths.contains(&path)
+        {
+            continue;
+        }
+        #[cfg(windows)]
+        if path.to_string_lossy().starts_with(r"\\") {
+            continue;
+        }
+        paths.push(path);
+        if paths.len() == 32 {
+            break;
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+#[test]
+fn selectable_java_excludes_instance_files_aliases_and_non_java_programs() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    std::fs::create_dir(&game).unwrap();
+    let java = temp.path().join(java_executable());
+    let embedded = game.join(java_executable());
+    let other = temp.path().join("other.exe");
+    for path in [&java, &embedded, &other] {
+        std::fs::write(path, b"never executed").unwrap();
+    }
+    let paths = filter_selectable(
+        vec![embedded, other, java.clone(), java.clone(), "java".into()],
+        &[game],
+    );
+    assert_eq!(paths, [dunce::canonicalize(java).unwrap()]);
+}
+
 pub fn find_managed_java(base: &Path, preferred_major: Option<u32>) -> Option<JavaRuntime> {
     let mut candidates = Vec::new();
     for root in managed_java_search_roots(base) {

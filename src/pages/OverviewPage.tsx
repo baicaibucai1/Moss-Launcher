@@ -369,6 +369,7 @@ export function OverviewPage({ controller, onNavigate, book }: {
             { label: "服务器版本", value: offline ? "—" : serverStatus.data?.versionName ?? "—" },
           ] : []),
           { label: "启动行为", value: autoJoin === false ? "进入主界面" : "自动进入服务器" },
+          { label: "游戏窗口", value: controller.launchPreferences.fullscreen ? "全屏启动" : [controller.launchPreferences.width, controller.launchPreferences.height].join(" × ") },
           { label: "运行内存", value: `${controller.launchPreferences.memoryMode === "auto" ? "自动" : "手动"} · ${formatMemoryMb(memory)}` },
           { label: "Java", value: status?.javaVersion ?? status?.javaPath ?? "—", title: status?.javaPath ?? undefined },
           { label: "实例目录", value: activeInstance?.gameRoot ?? status?.dataRoot ?? "—" },

@@ -8,6 +8,7 @@ import type {
   StageLevel,
 } from "./api";
 import { DEFAULT_SERVER_ADDRESS } from "./launcher-config";
+import { defaultDisplay } from "./lib/launchDisplay";
 
 export const SETTINGS_KEY = "mossbridge-settings";
 export const LEGACY_SETTINGS_KEY = "mc-launcher-settings";
@@ -21,6 +22,7 @@ export type GameLanguage = (typeof GAME_LANGUAGE_OPTIONS)[number]["value"];
 export type MemoryMode = "auto" | "manual";
 
 export const DEFAULT_SETTINGS = {
+  ...defaultDisplay,
   username: "Player",
   memoryMode: "auto" as MemoryMode,
   lightweight: true,

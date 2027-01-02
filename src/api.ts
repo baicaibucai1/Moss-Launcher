@@ -1074,6 +1074,11 @@ export interface ModrinthInstallCompatibilityOptions {
 }
 
 export interface LaunchRequest {
+  instanceId: string;
+  world?: string;
+  fullscreen?: boolean;
+  priority: import("./lib/launchDisplay").GamePriority;
+  launcherVisibility: import("./lib/launchDisplay").LauncherVisibility;
   modSelection?: { key: string; disabled?: string[] };
   username: string;
   memoryMb: number;
@@ -2197,6 +2202,22 @@ export async function getMinecraftVersionJavaMajor(
   }
   return invoke<number | null>("get_minecraft_version_java_major", {
     versionId,
+  });
+}
+
+export interface JavaCatalog {
+  requiredMajor: number;
+  runtimes: { id: string; major: number; version: string; path: string }[];
+  failed: number;
+}
+
+export function listJavaRuntimes(instanceId: string) {
+  return invoke<JavaCatalog>("list_java_runtimes", { instanceId });
+}
+
+export function selectJavaRuntime(instance: GameInstance, runtimeId: string | null) {
+  return invoke<void>("select_java_runtime", {
+    instanceId: instance.id, expected: instance.java, runtimeId,
   });
 }
 

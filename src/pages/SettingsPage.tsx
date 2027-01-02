@@ -7,6 +7,8 @@ import {
   setCurseForgeApiKey,
 } from "../api";
 import { MemorySummary } from "../components/MemorySummary";
+import { LaunchDisplayFields } from "../components/LaunchDisplayFields";
+import { JavaPicker } from "../components/JavaPicker";
 import { AppearanceSettings } from "../components/AppearanceSettings";
 import type { LauncherController } from "../hooks/useLauncherState";
 import { errorMessage, formatMemoryMb } from "../lib/format";
@@ -265,6 +267,7 @@ export function SettingsPage({ controller }: { controller: LauncherController })
 
             {group === "preferences" ? (
               <div className="settings-section">
+                <LaunchDisplayFields value={settings} onChange={updateSettings} />
                 <Field label="游戏运行时轻量模式" hint="对所有实例生效。收起首页海报，暂停内存和服务器状态轮询。联机与游戏监控继续运行。">
                   <select aria-label="游戏运行时轻量模式" value={settings.lightweight ? "on" : "off"}
                     onChange={event => updateSettings({ lightweight: event.target.value === "on" })}>
@@ -606,6 +609,9 @@ export function SettingsPage({ controller }: { controller: LauncherController })
                   ]}
                 />
 
+                {tauriRuntime && activeInstance && <JavaPicker key={activeInstance.id}
+                  instance={activeInstance} locked={controller.derived.instanceActionsLocked}
+                  onApply={controller.setInstanceJava} />}
                 {status && !status.javaPath ? (
                   <div className="java-install">
                     <p>

@@ -17,7 +17,6 @@ tauri-build = { version = "2.8.0", features = [] }
 
 [dev-dependencies]
 tauri = { version = "2.13.0", features = ["test"] }
-zip.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 webview2-com = "0.39"
@@ -26,6 +25,7 @@ windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Window
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+cesu8 = "1.1"
 flate2.workspace = true
 getrandom = "0.4"
 hex.workspace = true
@@ -47,6 +47,7 @@ tauri-plugin-log = "2"
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 tempfile = "3"
+zip.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 url.workspace = true
 

@@ -4,9 +4,16 @@ import forge from "../assets/forge.png";
 import neoForge from "../assets/neoforge.ico";
 import fabric from "../assets/fabric.png";
 
-export type InstanceTile = Exclude<LoaderKind, "vanilla" | "quilt"> | "game" | "java" | "server" | "isolation";
+export type InstanceTile = Exclude<LoaderKind, "vanilla"> | "game" | "java" | "server" | "isolation";
 const logos = { game, forge, neoForge, fabric };
 const artwork = {
+  quilt: <>
+    <path fill="#684a83" d="M2 2h20v20H2z"/>
+    <path fill="#edc0eb" d="M3 3h8v8H3zm10 10h8v8h-8z"/>
+    <path fill="#aa88db" d="M13 3h8v8h-8zM3 13h8v8H3z"/>
+    <path fill="#8057af" d="M3 3h8v8zm18 0v8h-8zM3 21v-8h8zm18 0h-8v-8z"/>
+    <path fill="#fff1d1" d="M10 10h4v4h-4z"/>
+  </>,
   java: <>
     <path fill="#ec7438" d="M8 2h2v3H8v3H6V5h2zm6 0h2v3h-2v3h-2V5h2z"/>
     <path fill="#33709d" d="M3 10h18v6h-4v2H6v-2H3zm14 2v2h2v-2zM2 19h18v2H2z" fillRule="evenodd"/>

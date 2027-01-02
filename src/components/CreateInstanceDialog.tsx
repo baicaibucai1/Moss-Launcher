@@ -47,7 +47,12 @@ const SOURCES: Array<{
   { id: "server", label: "从服务器获取", hint: "Moss Server CLI", icon: ServerIcon },
 ];
 
-const LOADERS = ["forge", "neoForge", "fabric"] as const;
+const LOADERS = ["forge", "neoForge", "fabric", "quilt"] as const;
+const VERSION_CATEGORIES = {
+  release: "正式版", snapshot: "快照与预发布", old_beta: "历史 Beta",
+  old_alpha: "历史 Alpha", installed: "已安装", all: "全部",
+};
+const VERSION_PAGE = 120;
 function isLoader(id: InstanceTile): id is typeof LOADERS[number] {
   return LOADERS.some((kind) => kind === id);
 }
@@ -84,7 +89,8 @@ export function CreateInstanceDialog({
   const catalogRequest = useRef(0);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [versionFilter, setVersionFilter] = useState("");
-  const [versionCategory, setVersionCategory] = useState<"release" | "preview" | "all">("release");
+  const [versionCategory, setVersionCategory] = useState<keyof typeof VERSION_CATEGORIES>("release");
+  const [versionLimit, setVersionLimit] = useState(VERSION_PAGE);
   const [minecraftVersion, setMinecraftVersion] = useState("");
   const [loaderKind, setLoaderKind] = useState<LoaderKind>("vanilla");
   const [panel, setPanel] = useState<InstanceTile | null>("game");
@@ -223,6 +229,7 @@ export function CreateInstanceDialog({
       setCustomName(null);
       setVersionFilter("");
       setVersionCategory("release");
+      setVersionLimit(VERSION_PAGE);
       return;
     }
     void loadCatalog(false);
@@ -358,20 +365,20 @@ export function CreateInstanceDialog({
     };
   }, [javaMajor, javaProbeRevision, open, tauriRuntime]);
 
-  const visibleVersions = useMemo(() => {
+  const filteredVersions = useMemo(() => {
     const filter = versionFilter.trim().toLowerCase();
     return (catalog?.versions ?? [])
       .filter(
         (version) =>
           versionCategory === "all" ||
-          (versionCategory === "release" && version.versionType === "release") ||
-          (versionCategory === "preview" && version.versionType !== "release"),
+          version.versionType === versionCategory ||
+          (versionCategory === "installed" && version.installed),
       )
       .filter(
         (version) => !filter || version.id.toLowerCase().includes(filter),
-      )
-      .slice(0, 240);
+      );
   }, [catalog, versionCategory, versionFilter]);
+  const visibleVersions = filteredVersions.slice(0, versionLimit);
 
   const javaRequirementKnown =
     Boolean(minecraftVersion) &&
@@ -395,11 +402,11 @@ export function CreateInstanceDialog({
   const choosingGame = source === "download" && panel === "game";
   const progress = activeTask ? taskProgress(activeTask) : null;
   const tiles: Array<{ id: InstanceTile; title: string; detail: string }> = [
-    { id: "game", title: "Minecraft", detail: catalogBusy ? "读取版本中…" : catalog ? minecraftVersion : "选择版本" },
     ...LOADERS.map((id) => ({
       id, title: LOADER_LABELS[id],
       detail: id !== loaderKind ? (loaderKind === "vanilla" ? "不安装" : "与 " + LOADER_LABELS[loaderKind] + " 不兼容") : loaderBusy ? "加载中…" : loaderVersion || "暂无兼容版本",
     })),
+    { id: "game", title: "Minecraft", detail: catalogBusy ? "读取版本中…" : catalog ? minecraftVersion : "选择版本" },
     { id: "java", title: "Java", detail: javaMetadataBusy || javaCheckBusy ? "检测中…" : javaMajor ? javaMajor + (javaReady ? " · 已匹配" : " · 待配置") : "自动检测" },
     { id: "isolation", title: "实例隔离", detail: ISOLATION_LABELS[isolation].label },
     { id: "server", title: "服务器", detail: effectiveServer || "单人游戏" },
@@ -657,13 +664,15 @@ export function CreateInstanceDialog({
                       value={versionFilter}
                       placeholder="搜索版本，例如 1.21"
                       disabled={locked}
-                      onChange={(event) => setVersionFilter(event.target.value)}
+                      onChange={(event) => { setVersionFilter(event.target.value); setVersionLimit(VERSION_PAGE); }}
                     />
                     <select aria-label="版本类别" value={versionCategory} disabled={locked}
-                      onChange={(event) => setVersionCategory(event.target.value as typeof versionCategory)}>
-                      <option value="release">正式版</option>
-                      <option value="preview">快照与 Beta / Alpha</option>
-                      <option value="all">全部</option>
+                      onChange={(event) => {
+                        setVersionCategory(event.target.value as typeof versionCategory);
+                        setVersionLimit(VERSION_PAGE);
+                      }}>
+                      {Object.entries(VERSION_CATEGORIES).map(([id, label]) =>
+                        <option key={id} value={id}>{label}</option>)}
                     </select>
                   </div>
                   {catalogError ? (
@@ -671,7 +680,7 @@ export function CreateInstanceDialog({
                       {catalogError}
                     </Notice>
                   ) : null}
-                  <div className="version-options" role="listbox" aria-label="Minecraft 版本">
+                  <div className="version-options" role="listbox" aria-label="Minecraft 版本" key={versionCategory + ":" + versionFilter}>
                     {visibleVersions.map((version) => (
                       <button
                         key={version.id}
@@ -689,11 +698,7 @@ export function CreateInstanceDialog({
                         <span>
                           <strong>{version.id}</strong>
                           <small>
-                            {version.versionType === "release"
-                              ? "正式版"
-                              : version.versionType === "snapshot"
-                                ? "快照"
-                                : version.versionType}
+                            {VERSION_CATEGORIES[version.versionType as keyof typeof VERSION_CATEGORIES] ?? version.versionType}
                             {version.id === catalog?.latestRelease ? " · 最新稳定" : ""}
                             {version.javaMajor ? ` · Java ${version.javaMajor}` : ""}
                             {version.releaseTime
@@ -710,6 +715,12 @@ export function CreateInstanceDialog({
                       <p className="muted-note">没有匹配的版本。</p>
                     ) : null}
                   </div>
+                  {filteredVersions.length > visibleVersions.length && (
+                    <button type="button" className="text-button" disabled={locked || catalogBusy}
+                      onClick={() => setVersionLimit(n => n + VERSION_PAGE)}>
+                      加载更多版本 · 已显示 {visibleVersions.length} / {filteredVersions.length}
+                    </button>
+                  )}
                 </div>
               )}
               {panel === "server" && (

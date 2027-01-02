@@ -1,5 +1,7 @@
 pub(crate) mod incremental;
+pub(crate) mod level;
 mod pack_files;
+mod world;
 use crate::{
     AppState,
     commands::{emit_task_snapshot, pack_install_blocker},
@@ -134,6 +136,23 @@ fn names(dir: &Path) -> Result<Vec<String>> {
     items.sort();
     Ok(items)
 }
+pub(crate) fn check_launch_world(root: &Path, world: &str) -> Result<()> {
+    component(world)?;
+    ensure!(
+        !world.starts_with('-') && !world.contains('$'),
+        "此存档名称无法安全地用于快速启动，请在游戏内选择"
+    );
+    let dir = inspect(root, "saves")?;
+    ensure!(
+        metadata(&dir)?.is_some_and(|m| m.is_dir())
+            && names(&dir)?.iter().any(|name| name == world)
+            && metadata(&dir.join(world))?.is_some_and(|m| m.is_dir())
+            && metadata(&dir.join(world).join("level.dat"))?.is_some_and(|m| m.is_file()),
+        "存档已移动或缺少 level.dat，请刷新世界列表"
+    );
+    Ok(())
+}
+
 fn worlds(root: &Path) -> Result<Vec<String>> {
     let dir = inspect(root, "saves")?;
     if metadata(&dir)?.is_none() {
@@ -842,6 +861,18 @@ pub async fn instance_library(
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Operation {
+    DuplicateWorld {
+        world: String,
+        name: String,
+    },
+    ImportWorld {
+        path: PathBuf,
+        name: String,
+    },
+    ExportWorld {
+        world: String,
+        path: PathBuf,
+    },
     Backup {
         world: String,
     },
@@ -879,6 +910,25 @@ fn execute(
     let cancel = context.cancel_token();
     cancel.check()?;
     match operation {
+        Operation::DuplicateWorld { world, name } => {
+            ensure!(state.active_launch()?.is_none(), "请先退出游戏");
+            world::duplicate(&i.game_root, &world, &name, &cancel)?;
+            Ok(format!(
+                "已复制到存档目录「{name}」。游戏内的世界名称保持不变。"
+            ))
+        }
+        Operation::ImportWorld { path, name } => {
+            ensure!(state.active_launch()?.is_none(), "请先退出游戏");
+            world::import(&i.game_root, &path, &name, &cancel)?;
+            Ok(format!(
+                "已导入到存档目录「{name}」。游戏内的世界名称保持不变。"
+            ))
+        }
+        Operation::ExportWorld { world, path } => {
+            ensure!(state.active_launch()?.is_none(), "请先退出游戏");
+            world::export(&i.game_root, &world, &path, &cancel)?;
+            Ok("已导出世界 ZIP。分享前请检查玩家数据和数据包。".into())
+        }
         Operation::Automatic { enabled } => {
             if enabled {
                 atomic_write_file(&dir.join("auto"), b"1")?;

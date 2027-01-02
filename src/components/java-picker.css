@@ -1,0 +1,15 @@
+.java-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.java-picker small { color: var(--muted); user-select: text; line-height: 1.55; }
+.java-picker > div:first-of-type { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.java-picker > button { justify-self: start; }
+.java-picker select { min-width: 0; max-width: 100%; text-overflow: ellipsis; }

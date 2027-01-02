@@ -6,6 +6,7 @@ mod diagnosis;
 mod friends;
 mod guest_sessions;
 mod instances;
+mod java_selection;
 mod library;
 mod local_skins;
 mod mod_batch;
@@ -654,6 +655,8 @@ pub fn run() {
             performance::change_performance,
             performance::experiment::change_distance_trial,
             commands::get_java_match,
+            java_selection::list_java_runtimes,
+            java_selection::select_java_runtime,
             commands::list_tasks,
             commands::get_task,
             commands::cancel_task,
@@ -672,6 +675,7 @@ pub fn run() {
             library::create_game_instance,
             library::migration::preview_runtime_change,
             backups::instance_library,
+            backups::level::world_info,
             backups::incremental::preview_snapshot,
             backups::manage_instance_files,
             library::install_instance,

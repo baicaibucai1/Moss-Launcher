@@ -6,11 +6,12 @@ import {
   effectivePreferences,
   isolationLabels,
   preferencesEqual,
-  windowSizes,
   type InstancePreferences,
   type InstancePreferencesSaveResult,
 } from "../lib/instancePreferences";
 import { MemorySummary } from "./MemorySummary";
+import { LaunchDisplayFields } from "./LaunchDisplayFields";
+import { validSize } from "../lib/launchDisplay";
 import { resolveMemoryMb } from "../lib/settings";
 import { GAME_LANGUAGE_OPTIONS, type GameLanguage } from "../types";
 import { CoverThumbnail, type InstanceCover } from "./Homepage";
@@ -101,7 +102,8 @@ export function InstanceSettingsDialog({
   const choices = tauriRuntime
     ? (instance.isolationOptions ?? [])
     : (["modded", "full"] as GameInstance["isolation"][]);
-  const changed =
+  const invalidSize = draft.windowSize !== undefined && !validSize(draft.windowSize);
+  const changed = invalidSize ||
     mode !== instance.isolation ||
     !preferencesEqual(draft, instancePreferences);
   const busy = saving || refreshing;
@@ -176,7 +178,7 @@ export function InstanceSettingsDialog({
   }
 
   async function save() {
-    if (savingRef.current || busy) {
+    if (savingRef.current || busy || invalidSize) {
       return;
     }
     savingRef.current = true;
@@ -265,6 +267,8 @@ export function InstanceSettingsDialog({
   const pending = {
     memory: draft.memoryMode !== instancePreferences.memoryMode || draft.memoryMb !== instancePreferences.memoryMb,
     game: draft.language !== instancePreferences.language || draft.windowSize !== instancePreferences.windowSize ||
+      draft.fullscreen !== instancePreferences.fullscreen || draft.priority !== instancePreferences.priority ||
+      draft.launcherVisibility !== instancePreferences.launcherVisibility ||
       draft.masterVolume !== instancePreferences.masterVolume || draft.mouseSensitivity !== instancePreferences.mouseSensitivity,
     storage: mode !== instance.isolation,
     performance: performanceDirty,
@@ -390,24 +394,7 @@ export function InstanceSettingsDialog({
                         ))}
                       </select>
                     </label>
-                    <label className="pref-line">
-                      启动窗口
-                      <select
-                        value={draft.windowSize ?? ""}
-                        onChange={(e) =>
-                          patch({
-                            windowSize: (e.target.value || undefined) as InstancePreferences["windowSize"],
-                          })
-                        }
-                      >
-                        {windowSizes.map((size, i) => (
-                          <option key={size} value={i === 0 ? "" : size}>
-                            {i === 0 ? "默认 · " : ""}
-                            {size}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <LaunchDisplayFields value={draft} inherited={settings} onChange={patch} />
                     {(["masterVolume", "mouseSensitivity"] as const).map((key, i) => {
                       const value = Math.round(effective[key] * 100);
                       const title = i === 0 ? "主音量" : "鼠标灵敏度";
@@ -480,7 +467,7 @@ export function InstanceSettingsDialog({
               </fieldset>
             </div>
             <footer className="instance-actions">
-              <button type="button" className="text-button instance-reset" disabled={busy || preferencesEqual(draft, {})}
+              <button type="button" className="text-button instance-reset" disabled={busy || (!invalidSize && preferencesEqual(draft, {}))}
                 title="将运行内存和游戏偏好恢复为全局默认值，不改变实例隔离和性能方案"
                 onClick={() => {
                   dirtyRef.current = true;
@@ -493,8 +480,8 @@ export function InstanceSettingsDialog({
                 {changed || performanceDirty ? "取消" : "关闭"}
               </button>
               <button type="button" className="button button-primary"
-                disabled={!changed || busy || derived.instanceActionsLocked} onClick={() => void save()}>
-                {saving ? "保存中…" : refreshing ? "刷新中…" : "保存设置"}
+                disabled={!changed || invalidSize || busy || derived.instanceActionsLocked} onClick={() => void save()}>
+                {saving ? "保存中…" : refreshing ? "刷新中…" : invalidSize ? "请检查游戏偏好中的尺寸" : "保存设置"}
               </button>
             </footer>
           </>}

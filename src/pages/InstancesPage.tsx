@@ -519,6 +519,11 @@ export function InstancesPage({
       />
 
       {libraryTarget && <InstanceLibrary task={activeTask} cancel={() => void controller.cancelActiveTask()} instance={libraryTarget} instances={instances}
+        onLaunchWorld={tauriRuntime && !locked && controller.derived.javaAvailable &&
+          libraryTarget.id === activeInstance?.id && activeInstance.installState === "ready" ? (world) => {
+            setLibraryTarget(null);
+            void controller.launchWorld(world);
+          } : undefined}
         onPreferences={async () => {
           if (libraryTarget.id === activeInstance?.id) {
             const result = await controller.refreshInstanceState(libraryTarget.id);

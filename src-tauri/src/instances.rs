@@ -900,6 +900,33 @@ impl InstanceManager {
         Ok(self.view(&self.store.instances[index]))
     }
 
+    pub(crate) fn update_active_java(
+        &mut self,
+        id: &str,
+        expected: &InstanceJavaConfig,
+        next: InstanceJavaConfig,
+    ) -> Result<()> {
+        if self.store.active_id != id {
+            bail!("实例已切换，请重新选择 Java");
+        }
+        self.ensure_manifest_mutable(id)?;
+        let record = self.active_record()?;
+        let root = self.instance_dir_for(record);
+        ensure_safe_directory_path(&root, true)?;
+        let mut manifest = self.manifest_for(record);
+        if &manifest.java != expected || read_instance_manifest(&root)? != manifest {
+            bail!("实例清单或 Java 设置已变化，请刷新后重试");
+        }
+        if manifest.java != next {
+            manifest.java = next;
+            manifest.touch();
+            // Java is stored only in the per-instance manifest.
+            write_instance_manifest(&root, &manifest)?;
+            self.manifests.insert(id.into(), manifest);
+        }
+        Ok(())
+    }
+
     pub fn update_isolation(
         &mut self,
         instance_id: &str,
@@ -3332,6 +3359,48 @@ mod tests {
         assert_eq!(active.id, created.id);
         assert_eq!(active.server, "");
         assert!(!active.auto_join);
+    }
+
+    #[test]
+    fn java_selection_survives_reload_and_rejects_stale_or_corrupt_manifests() {
+        let temp = TemporaryDirectory::new("selected-java");
+        let load = || InstanceManager::load(temp.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let mut manager = load();
+        let created = manager
+            .create(&request("单机", "play.example.com"))
+            .unwrap();
+        let original = created.java;
+        let pinned = InstanceJavaConfig {
+            path: Some(r"C:\Java\bin\java.exe".into()),
+            major: Some(21),
+        };
+        assert!(
+            manager
+                .update_active_java("stale", &original, pinned.clone())
+                .is_err()
+        );
+        manager
+            .update_active_java(&created.id, &original, pinned.clone())
+            .unwrap();
+        let mut manager = load();
+        assert_eq!(manager.active().unwrap().java, pinned);
+        assert!(
+            manager
+                .update_active_java(&created.id, &original, original.clone())
+                .is_err()
+        );
+        manager
+            .update_active_java(&created.id, &pinned, original.clone())
+            .unwrap();
+        assert_eq!(load().active().unwrap().java, original);
+        let path = manifest_path(&manager, &created.id);
+        fs::write(&path, b"changed").unwrap();
+        assert!(
+            manager
+                .update_active_java(&created.id, &original, pinned)
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"changed");
     }
 
     #[test]

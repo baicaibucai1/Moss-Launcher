@@ -2,6 +2,7 @@ import { PendingPackFiles } from "./PackError";
 import type { TaskSnapshot } from "../api";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { choosePackFile, inspectPack, type GameInstance, type PackInspection } from "../api";
 import { errorMessage, formatBytes, LOADER_LABELS } from "../lib/format";
 import { Modal, Notice } from "./Primitives";
@@ -40,7 +41,52 @@ interface Library {
   pack: string | null;
 }
 
+interface WorldInfo {
+  name: string | null;
+  version: string | null;
+  mode: number | null;
+  hardcore: boolean;
+  lastPlayed: number | null;
+}
+
+function WorldDetails({ world, instance }: { world: string; instance: GameInstance }) {
+  const [info, setInfo] = useState<WorldInfo>();
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  async function inspect() {
+    if (loading) return;
+    setLoading(true);
+    setError("");
+    setInfo(undefined);
+    try {
+      setInfo(await invoke<WorldInfo>("world_info", { instanceId: instance.id, world }));
+    } catch (reason) { setError(errorMessage(reason)); }
+    finally { setLoading(false); }
+  }
+  return <details className="world-details" onToggle={event => {
+    if (event.currentTarget.open) void inspect();
+  }}>
+    <summary>世界信息</summary>
+    {loading && <p role="status">正在读取存档…</p>}
+    {error && <p role="alert">{error}</p>}
+    {info && <>
+      <dl>
+        <dt>世界名称</dt><dd>{info.name || world}</dd>
+        <dt>游戏版本</dt><dd>{info.version || "未记录"}</dd>
+        <dt>游戏模式</dt><dd>{info.hardcore ? "极限" :
+          ["生存", "创造", "冒险", "旁观"][info.mode ?? -1] ?? "未记录"}</dd>
+        <dt>上次游玩</dt><dd>{info.lastPlayed ? new Date(info.lastPlayed).toLocaleString("zh-CN") : "未记录"}</dd>
+      </dl>
+      {instance.minecraftVersion && info.version && instance.minecraftVersion !== info.version &&
+        <Notice tone="warning">当前实例版本为 {instance.minecraftVersion}，与存档版本不同。建议先备份，再使用副本测试。</Notice>}
+    </>}
+  </details>;
+}
+
 type Operation =
+  | { type: "duplicateWorld"; world: string; name: string }
+  | { type: "importWorld"; path: string; name: string }
+  | { type: "exportWorld"; world: string; path: string }
   | { type: "backup"; world: string }
   | { type: "snapshot"; preferences?: InstancePreferences }
   | { type: "automatic"; enabled: boolean }
@@ -51,7 +97,8 @@ type Operation =
 const labels = { manual: "手动", restore: "恢复前", auto: "自动", update: "更新前" };
 const tabs = ["世界存档", "快照与回退", "跨实例复制", "整合包更新"];
 
-export function InstanceLibrary({ instance, instances, onClose, onPreferences, task, cancel }: {
+export function InstanceLibrary({ instance, instances, onClose, onPreferences, task, cancel, onLaunchWorld }: {
+  onLaunchWorld?: (world: string) => void;
   task?: TaskSnapshot | null;
   cancel: () => void;
   instance: GameInstance;
@@ -71,6 +118,8 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
   const [mods, setMods] = useState(true);
   const [config, setConfig] = useState(false);
   const [pack, setPack] = useState<PackInspection>();
+  const [transfer, setTransfer] = useState<{ type: "import"; path: string } | { type: "copy"; world: string }>();
+  const [worldName, setWorldName] = useState("");
   const instanceId = instance.id;
   const targets = instances.filter(i => i.id !== instanceId && i.isolation !== "shared" &&
     i.gameRoot !== instance.gameRoot && i.minecraftVersion && i.minecraftVersion === instance.minecraftVersion &&
@@ -106,6 +155,7 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
         await onPreferences();
       }
       setMessage(result);
+      if (operation.type === "duplicateWorld" || operation.type === "importWorld") setTransfer(undefined);
       if (operation.type === "update") setPack(undefined);
       setData(await load());
     } catch (e) {
@@ -148,6 +198,28 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
     finally { setBusy(""); }
   }
 
+  async function worldZip(world?: string) {
+    const filters = [{ name: "Minecraft 世界 ZIP", extensions: ["zip"] }];
+    setError("");
+    setMessage("");
+    setBusy("正在选择 ZIP 文件");
+    try {
+      if (world === undefined) {
+        const path = await open({ title: "导入单个世界", filters, directory: false, multiple: false });
+        if (typeof path === "string") {
+          setTransfer({ type: "import", path });
+          setWorldName(path.split(/[\\/]/).pop()?.replace(/\.zip$/i, "") ?? "");
+        }
+      } else {
+        const path = await save({ title: "导出世界到新 ZIP 文件", filters, defaultPath: world + ".zip" });
+        if (path) await run({ type: "exportWorld", world, path }, "正在导出世界");
+      }
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setBusy(""); }
+  }
+
+  const folder = worldName.trim();
+  const duplicate = data?.worlds.some(world => world.toLowerCase() === folder.toLowerCase());
   const backups = data?.backups.filter(b => (b.kind === "world") === (tab === 0)) ?? [];
   const shared = instance.isolation === "shared";
   return (
@@ -159,12 +231,14 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
       <div className="library-tabs" role="group" aria-label="维护项目">
         {tabs.map((name, index) => <button key={name} type="button" aria-pressed={tab === index}
           disabled={!!busy} onClick={() => {
-            setTab(index); setMessage(""); setError(""); setConfirmation(undefined); setPreview(undefined);
+            setTab(index); setMessage(""); setError(""); setConfirmation(undefined); setPreview(undefined); setTransfer(undefined);
           }}>{name}</button>)}
       </div>
-      {busy && task?.kind === "instance-files" && task.pendingFiles?.length ? <>
-        <PendingPackFiles task={task} />
-        <button type="button" className="text-button" disabled={task.status === "cancelling"} onClick={cancel}>取消更新</button>
+      {busy && task?.kind === "instance-files" ? <>
+        {task.pendingFiles?.length ? <PendingPackFiles task={task} /> : null}
+        <button type="button" className="text-button" disabled={task.status === "cancelling"} onClick={cancel}>
+          {task.pendingFiles?.length ? "取消更新" : "取消操作"}
+        </button>
       </> : null}
       {data && <fieldset className="library-body" disabled={!!busy}>
         {data.warnings?.map(w => <Notice key={w} tone="warning">{w}</Notice>)}
@@ -174,11 +248,44 @@ export function InstanceLibrary({ instance, instances, onClose, onPreferences, t
             onChange={e => void run({ type: "automatic", enabled: e.target.checked }, "正在保存设置")} />
             启动游戏前自动备份全部世界</label>
           <p>每个世界保留最近 5 份自动备份。手动备份会一直保留。大型世界会增加启动时间和磁盘占用。</p>
-          {data.worlds.length === 0 && !data.warnings?.length && <p>还没有本地世界。创建单人世界并退出游戏后，可在这里备份。</p>}
-          {data.worlds.map(world => <div key={world} className="library-row">
-            <strong>{world}</strong>
-            <button className="button button-secondary button-compact"
-              onClick={() => void run({ type: "backup", world }, "正在备份世界")}>备份存档</button>
+          <div className="library-row"><strong>本地世界 · {data.worlds.length}</strong>
+            <button type="button" className="button button-secondary button-compact"
+              onClick={() => void worldZip()}>导入世界 ZIP</button>
+          </div>
+          {transfer && <div className="world-transfer">
+            <strong>{transfer.type === "copy" ? "复制「" + transfer.world + "」" : "导入 " + transfer.path.split(/[\\/]/).pop()}</strong>
+            <label>新存档目录名<input autoFocus type="text" maxLength={128} value={worldName}
+              onChange={e => setWorldName(e.target.value)} /></label>
+            {duplicate && <p role="alert">已存在同名目录，请使用其他名称。</p>}
+            <p>游戏内的世界名称保持不变。{transfer.type === "import" && "仅导入可信来源的单世界 ZIP，其中可能包含数据包。"}</p>
+            <div className="library-row">
+              <button type="button" className="text-button" onClick={() => setTransfer(undefined)}>取消</button>
+              <button type="button" className="button button-primary button-compact" disabled={!folder || duplicate}
+                onClick={() => transfer.type === "copy"
+                  ? void run({ type: "duplicateWorld", name: folder, world: transfer.world }, "正在复制世界")
+                  : void run({ type: "importWorld", name: folder, path: transfer.path }, "正在导入世界")}>
+                {transfer.type === "copy" ? "确认复制" : "确认导入"}
+              </button>
+            </div>
+          </div>}
+          {data.worlds.length > 0 && <p>{onLaunchWorld
+            ? "启动并进入需要游戏版本支持快速启动（通常为 1.20 及以上）。使用当前游戏身份，本次不自动进服。"
+            : "要启动存档，请先将该实例设为当前实例，完成游戏和 Java 安装后再试。"}</p>}
+          {data.worlds.map(world => <div key={world} className="world-item">
+            <div className="library-row world-row">
+              <strong>{world}</strong>
+              <button type="button" className="text-button" onClick={() => {
+                setTransfer({ type: "copy", world });
+                setWorldName(world.slice(0, 125) + " 副本");
+                setMessage(""); setError("");
+              }}>复制</button>
+              <button type="button" className="text-button" onClick={() => void worldZip(world)}>导出 ZIP</button>
+              {onLaunchWorld && <button type="button" className="button button-primary button-compact"
+                onClick={() => onLaunchWorld(world)}>启动并进入</button>}
+              <button className="button button-secondary button-compact"
+                onClick={() => void run({ type: "backup", world }, "正在备份世界")}>备份存档</button>
+            </div>
+            <WorldDetails world={world} instance={instance} />
           </div>)}
         </>}
         {tab === 1 && <>

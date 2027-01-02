@@ -44,6 +44,12 @@ pub(crate) struct Selection {
     disabled: Option<Vec<String>>,
 }
 
+impl Selection {
+    pub(crate) fn is_trial(&self) -> bool {
+        self.disabled.is_some()
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {

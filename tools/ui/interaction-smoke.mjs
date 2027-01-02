@@ -20,7 +20,7 @@ async function isolatedPage(width, height) {
     if (url.origin !== origin || !(url.pathname === "/" || /^\/assets\/[\w.-]+$/.test(url.pathname))) {
       return route.abort();
     }
-    return route.fulfill({ path: "dist" + (url.pathname === "/" ? "/index.html" : url.pathname) });
+    return route.fulfill({ path: (process.env.MOSS_UI_DIST || "dist") + (url.pathname === "/" ? "/index.html" : url.pathname) });
   });
 
   return page;
@@ -142,7 +142,7 @@ async function check(width, height, dark) {
   console.log("PASS", width, height, dark ? "dark" : "light");
 }
 
-async function checkDesktopEvents(benchmark = false) {
+async function checkDesktopEvents(benchmark = false, launchOptions = false) {
   const page = await isolatedPage(900, 640);
   await page.addInitScript(() => {
     const instance = {
@@ -174,6 +174,15 @@ async function checkDesktopEvents(benchmark = false) {
             if (++window.writes === 1) throw Error("模拟保存失败");
             await new Promise(resolve => { window.finishSave = resolve; });
             return Object.assign(instance, { server: args.server, autoJoin: args.autoJoin });
+          case "list_java_runtimes":
+            return { requiredMajor: 21, failed: 0, runtimes: [
+              { id: "old", major: 17, version: "17.0.1", path: "C:/Test/17/java.exe" },
+              { id: "current", major: 21, version: "21.0.6", path: "C:/Test/21/java.exe" },
+            ] };
+          case "select_java_runtime":
+            window.javaSelection = args;
+            instance.java = args.runtimeId ? { major: 21, path: "C:/Test/21/java.exe" } : {};
+            return;
           case "get_launcher_status":
             return { launcherVersion: "0.1.4", dataRoot: "test", installRoot: "test",
               instanceId: instance.id, instanceName: instance.name, instanceServer: instance.server,
@@ -209,12 +218,18 @@ async function checkDesktopEvents(benchmark = false) {
             window.leftSession = args.id;
             window.mockRoom = null;
             return;
-          case "list_minecraft_versions": return { versions: [{ id: "1.21.1", versionType: "release" }, { id: "1.20.1", versionType: "release" }] };
+          case "list_minecraft_versions": return { latestRelease: "1.21.1", versions: [
+            { id: "1.21.1", versionType: "release", installed: true }, { id: "1.20.1", versionType: "release" },
+            { id: "b1.8.1", versionType: "old_beta" }, { id: "a1.2.6", versionType: "old_alpha" },
+            ...Array.from({length: 242}, (_, n) => ({ id: "snapshot-" + n, versionType: "snapshot" })),
+          ] };
           case "preview_runtime_change":
             window.reviewedRuntime = args.selection;
             return { files: 3, bytes: 3240, enabled: 1, forceDisabled: true, javaMajor: 17, fingerprint: "reviewed",
               report: { errorCount: 1, warningCount: 0, unknownCount: 0, issues: [{ modName: "Sample", message: "旧版依赖不兼容" }] } };
-          case "list_loader_versions": return [{ version: "21.1.268", gameVersion: "1.21.1" }];
+          case "list_loader_versions": return args.kind === "quilt"
+            ? [{ version: "0.30.2", gameVersion: args.minecraftVersion, stable: true, recommended: true }]
+            : [{ version: "21.1.268", gameVersion: "1.21.1" }];
           case "create_game_instance":
             if (args.migration) {
               window.runtimeChange = args;
@@ -224,8 +239,10 @@ async function checkDesktopEvents(benchmark = false) {
             return { ...instance, ...args.request, id: "temp-id", gameRoot: "isolated" };
           case "switch_instance": return instance;
           case "get_instances": return { activeId: instance.id, installRoot: "test", instances: [instance, failedInstance] };
+          case "world_info":
+            return { name: "小屋 🌱", version: "1.20.1", mode: 1, lastPlayed: 1700000000000, hardcore: false };
           case "instance_library":
-            return { warnings: [], worlds: ["world"], invalid: 0, automatic: false, backups: ["first", "second"].map((id, index) => ({
+            return { warnings: [], worlds: ["苔藓 小屋"], invalid: 0, automatic: false, backups: ["first", "second"].map((id, index) => ({
               id, kind: "snapshot", packFiles: index === 0, reason: "manual", created: 1700000000000 - index * 10000, bytes: 1024, reused: 512,
               preferences: { memoryMode: "manual", memoryMb: 6144, windowSize: "1600×900" },
             })) };
@@ -235,6 +252,12 @@ async function checkDesktopEvents(benchmark = false) {
               ...args.compare ? [] : [{ part: "pack", add: 0, change: 1, remove: 1, examples: ["替换 · patchouli_books/demo/book.json"], fields: [] }],
               { part: "graphics", add: 0, change: 1, remove: 0, examples: ["替换 · options.txt"], fields: ["渲染距离 · 12 → 8"] },
             ] };
+          case "plugin:dialog|open":
+            if (args.options.title === "导入单个世界") return "C:/Test/新世界.zip";
+            return null;
+          case "plugin:dialog|save":
+            if (args.options.title === "导出世界到新 ZIP 文件") return "C:/Test/export.zip";
+            return null;
           case "manage_instance_files":
             window.restoreRequest = args;
             return "已从测试快照恢复";
@@ -345,6 +368,94 @@ async function checkDesktopEvents(benchmark = false) {
   await page.waitForSelector(".app-shell:not(.app-booting)");
   const readyMs = Math.round(await page.evaluate(() => performance.now()));
   const click = name => page.getByRole("button", { name, exact: true }).last().click();
+  if (launchOptions) {
+    await page.setViewportSize({ width: 760, height: 520 });
+    await click("设置");
+    await click("运行环境");
+    await click("检测本机 Java");
+    await page.getByLabel("可用运行时").waitFor();
+    assert.ok(await page.locator('option[value="old"]').isDisabled());
+    await page.getByLabel("可用运行时").selectOption("current");
+    await click("固定此 Java");
+    await page.getByText("固定使用 C:/Test/21/java.exe").waitFor();
+    assert.equal(await page.evaluate(() => window.javaSelection.runtimeId), "current");
+    await click("恢复自动匹配");
+    await page.getByText("随游戏版本自动匹配", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.javaSelection.runtimeId), null);
+    await click("游戏偏好");
+    await page.getByLabel("启动窗口").selectOption("custom");
+    await page.getByLabel("宽度", { exact: true }).fill("1366");
+    await page.getByLabel("高度", { exact: true }).fill("768");
+    await page.getByLabel("全屏启动").selectOption("true");
+    await page.getByLabel("游戏进程优先级").selectOption("belowNormal");
+    await click("首页");
+    await click("实例管理");
+    await click("游戏偏好");
+    await page.getByLabel("启动窗口").selectOption("custom");
+    await page.getByLabel("宽度", { exact: true }).fill("10");
+    await page.getByText(/当前尺寸无效/).waitFor();
+    assert.ok(await page.getByRole("button", { name: /请检查游戏偏好/ }).isDisabled());
+    await click("运行内存");
+    await click("游戏偏好");
+    await page.getByLabel("宽度", { exact: true }).fill("1536");
+    await page.getByLabel("高度", { exact: true }).fill("864");
+    await page.getByLabel("全屏启动").selectOption("false");
+    await page.getByLabel("游戏启动后", { exact: true }).selectOption("trayAndRestore");
+    assert.ok(await page.locator(".instance-content").evaluate(el => el.scrollWidth <= el.clientWidth + 2));
+    await click("保存设置");
+    await page.getByText("设置已保存", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await click("实例列表");
+    await click("创建实例");
+    const category = page.getByLabel("版本类别");
+    for (const [type, expected] of [["old_beta","b1.8.1"], ["old_alpha","a1.2.6"], ["installed","1.21.1"]]) {
+      await category.selectOption(type);
+      await page.locator(".version-option").getByText(expected, { exact: true }).waitFor();
+      assert.equal(await page.locator(".version-option").count(), 1);
+    }
+    await category.selectOption("snapshot");
+    for (let n = 0; n < 2; n++) await page.getByRole("button", {name: /加载更多版本/}).click();
+    assert.equal(await page.locator(".version-option").count(), 242);
+    await category.selectOption("release");
+    await page.locator(".version-option").first().click();
+    await page.locator(".instance-tile").filter({hasText: "Quilt"}).click();
+    await page.getByText("0.30.2", { exact: true }).first().click();
+    await page.locator('.instance-tile[data-selected="true"]').filter({hasText:"Quilt"}).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "实例维护", exact: true }).first().click();
+    await page.locator(".world-details summary").click();
+    await page.getByText("小屋 🌱", { exact: true }).waitFor();
+    await page.getByText(/与存档版本不同/).waitFor();
+    await page.locator(".world-row").getByText("复制", { exact: true }).click();
+    await page.getByLabel("新存档目录名").fill("苔藓 小屋");
+    assert.ok(await page.getByRole("button", { name: "确认复制" }).isDisabled());
+    await page.getByLabel("新存档目录名").fill("存档副本");
+    await click("确认复制");
+    await page.waitForFunction(() => window.restoreRequest?.operation?.type === "duplicateWorld");
+    assert.deepEqual(await page.evaluate(() => window.restoreRequest.operation),
+      { type: "duplicateWorld", name: "存档副本", world: "苔藓 小屋" });
+    await click("导入世界 ZIP");
+    await click("确认导入");
+    await page.waitForFunction(() => window.restoreRequest.operation.type === "importWorld");
+    assert.equal(await page.evaluate(() => window.restoreRequest.operation.name), "新世界");
+    await click("导出 ZIP");
+    await page.waitForFunction(() => window.restoreRequest.operation.type === "exportWorld");
+    assert.equal(await page.evaluate(() => window.restoreRequest.operation.path), "C:/Test/export.zip");
+    await click("启动并进入");
+    await click("仍然启动一次");
+    await page.waitForFunction(() => window.launchNumber === 1);
+    const request = await page.evaluate(() => window.launched);
+    assert.equal(request.instanceId, "test");
+    assert.equal(request.launcherVisibility, "trayAndRestore");
+    assert.equal(request.world, "苔藓 小屋");
+    assert.equal(request.server, null);
+    assert.equal(request.friendRoomId, undefined);
+    assert.deepEqual([request.width, request.height, request.fullscreen, request.priority],
+      [1536, 864, false, "belowNormal"]);
+    await page.close();
+    console.log("PASS launch settings and singleplayer IPC simulation");
+    return;
+  }
   if (!benchmark) {
     const header = page.locator(".app-header");
     assert.equal(await header.getAttribute("data-tauri-drag-region"), "deep");
@@ -720,11 +831,14 @@ async function checkDesktopEvents(benchmark = false) {
 }
 
 try {
-  if (process.argv.includes("--bench")) {
+  if (process.argv.includes("--launch-options")) {
+    await checkDesktopEvents(false, true);
+  } else if (process.argv.includes("--bench")) {
     for (let i = 0; i < 3; i++) await checkDesktopEvents(true);
   } else {
     await check(760, 520, true);
     await check(1160, 760, false);
+    await checkDesktopEvents(false, true);
     await checkDesktopEvents();
   }
   assert.deepEqual(errors, []);

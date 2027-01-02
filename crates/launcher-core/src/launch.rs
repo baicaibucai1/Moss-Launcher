@@ -10,6 +10,38 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GamePriority {
+    Low,
+    BelowNormal,
+    #[default]
+    Normal,
+    AboveNormal,
+    High,
+}
+
+#[cfg(windows)]
+impl GamePriority {
+    fn creation_flags(self) -> u32 {
+        // CommandExt::creation_flags replaces all previous flags.
+        crate::process::CREATE_NO_WINDOW
+            | match self {
+                Self::Low => 0x40,
+                Self::BelowNormal => 0x4000,
+                Self::Normal => 0x20,
+                Self::AboveNormal => 0x8000,
+                Self::High => 0x80,
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GameOptionsOverride<'a> {
+    pub fullscreen: bool,
+    pub world: Option<&'a str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchConfig {
     pub java: PathBuf,
@@ -49,6 +81,15 @@ pub fn prepare_launch(
     paths: &GamePaths,
     config: &LaunchConfig,
 ) -> Result<PreparedLaunch> {
+    prepare_launch_with_options(version, paths, config, GameOptionsOverride::default())
+}
+
+pub fn prepare_launch_with_options(
+    version: &InstalledVersion,
+    paths: &GamePaths,
+    config: &LaunchConfig,
+    options: GameOptionsOverride<'_>,
+) -> Result<PreparedLaunch> {
     let mut config = LaunchConfig {
         game_dir: absolute_game_dir(&config.game_dir)?,
         ..config.clone()
@@ -77,14 +118,28 @@ pub fn prepare_launch(
         .collect::<Vec<_>>()
         .join(GamePaths::classpath_separator());
 
-    let features = build_feature_flags(
+    let mut features = build_feature_flags(
         config.width > 0 && config.height > 0,
         config.server.as_deref(),
     );
 
     let quick_play_path = config.game_dir.join("quickPlay.log");
-    let substitutions =
+    let mut substitutions =
         launch_substitutions(version, paths, config, &uuid, &classpath, &quick_play_path);
+    if let Some(world) = options.world {
+        anyhow::ensure!(
+            config.server.is_none()
+                && !world.trim().is_empty()
+                && !world.starts_with('-')
+                && !world.ends_with(['.', ' '])
+                && !world.contains(['/', '\\', ':', '$'])
+                && !world.chars().any(char::is_control),
+            "单人存档名称无效或与联机目标冲突"
+        );
+        features.insert("has_quick_plays_support".into(), true);
+        features.insert("is_quick_play_singleplayer".into(), true);
+        substitutions.insert("quickPlaySingleplayer".into(), world.into());
+    }
     let os = OsContext::default();
 
     let mut jvm_args = vec![
@@ -123,7 +178,7 @@ pub fn prepare_launch(
             .split_whitespace()
             .map(|value| crate::arguments::substitute(value, &substitutions))
             .collect::<Vec<_>>();
-        game_args.extend(config.extra_game_args.iter().cloned());
+        finish_game_args(&mut game_args, config, options)?;
         jvm_args.push("-cp".to_string());
         jvm_args.push(classpath.clone());
         let main_class = required_str(&version.version_json, "mainClass")?;
@@ -143,7 +198,7 @@ pub fn prepare_launch(
         .and_then(|value| value.get("game"))
         .context("version JSON has no arguments.game")?;
     let mut game_args = collect_arguments(game_section, &features, &os, &substitutions);
-    game_args.extend(config.extra_game_args.iter().cloned());
+    finish_game_args(&mut game_args, config, options)?;
     let main_class = required_str(&version.version_json, "mainClass")?;
 
     Ok(PreparedLaunch {
@@ -154,6 +209,82 @@ pub fn prepare_launch(
         game_dir: config.game_dir.clone(),
         environment: config.environment.clone(),
     })
+}
+
+fn option_name(argument: &str) -> &str {
+    argument.split_once('=').map_or(argument, |(key, _)| key)
+}
+
+fn finish_game_args(
+    args: &mut Vec<String>,
+    config: &LaunchConfig,
+    options: GameOptionsOverride<'_>,
+) -> Result<()> {
+    let extra = &config.extra_game_args;
+    if let Some(world) = options.world {
+        // Require actual support in the resolved version, before adding custom arguments.
+        anyhow::ensure!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--quickPlaySingleplayer" && pair[1] == world),
+            "此版本未提供单人世界快速启动，请进入游戏后手动选择存档"
+        );
+        let targets = args
+            .iter()
+            .chain(extra)
+            .filter(|arg| {
+                matches!(
+                    option_name(arg),
+                    "--quickPlaySingleplayer"
+                        | "--quickPlayMultiplayer"
+                        | "--quickPlayRealms"
+                        | "--server"
+                        | "--port"
+                        | "--world"
+                )
+            })
+            .count();
+        anyhow::ensure!(
+            targets == 1 && !extra.iter().any(|arg| option_name(arg) == "--gameDir"),
+            "现有游戏参数与单人世界快速启动冲突"
+        );
+    }
+    // Explicit instance arguments take precedence over the version's defaults.
+    for (name, value) in [
+        ("--width", config.width),
+        ("--height", config.height),
+        ("--fullscreen", 0),
+    ] {
+        let explicit = extra.iter().any(|arg| option_name(arg) == name);
+        let mut found = false;
+        let mut i = 0;
+        while i < args.len() {
+            if option_name(&args[i]) != name {
+                i += 1;
+                continue;
+            }
+            let takes_value = args[i] == name && name != "--fullscreen";
+            let count = if takes_value && args.get(i + 1).is_some_and(|v| !v.starts_with("--")) {
+                2
+            } else {
+                1
+            };
+            if explicit || found {
+                args.drain(i..i + count);
+            } else {
+                found = true;
+                i += count;
+            }
+        }
+        if !found && !explicit {
+            if name == "--fullscreen" && options.fullscreen {
+                args.push(name.into());
+            } else if value != 0 && config.width != 0 && config.height != 0 {
+                args.extend([name.into(), value.to_string()]);
+            }
+        }
+    }
+    args.extend(extra.iter().cloned());
+    Ok(())
 }
 
 impl PreparedLaunch {
@@ -174,6 +305,10 @@ impl PreparedLaunch {
     }
 
     pub fn spawn(&self) -> Result<Child> {
+        self.spawn_with_priority(GamePriority::Normal)
+    }
+
+    pub fn spawn_with_priority(&self, priority: GamePriority) -> Result<Child> {
         println!(
             "Launching Minecraft with {} (memory {})",
             self.java.display(),
@@ -183,7 +318,15 @@ impl PreparedLaunch {
                 .cloned()
                 .unwrap_or_default()
         );
-        self.command()
+        let mut command = self.command();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(priority.creation_flags());
+        }
+        #[cfg(not(windows))]
+        let _ = priority;
+        command
             .spawn()
             .with_context(|| format!("spawn Java process {}", self.java.display()))
     }
@@ -337,6 +480,129 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    fn fixture(root: &Path) -> (InstalledVersion, GamePaths, LaunchConfig) {
+        let version = InstalledVersion {
+            id: "test".into(),
+            version_json: json!({
+                "mainClass": "test.Main",
+                "arguments": {"jvm": [], "game": [
+                    {"rules":[{"action":"allow","features":{"has_custom_resolution":true}}],
+                     "value":["--width","${resolution_width}","--height","${resolution_height}"]},
+                    {"rules":[{"action":"allow","features":{"has_quick_plays_support":true}}],
+                     "value":["--quickPlayPath","${quickPlayPath}"]},
+                    {"rules":[{"action":"allow","features":{"is_quick_play_singleplayer":true}}],
+                     "value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]},
+                    {"rules":[{"action":"allow","features":{"is_quick_play_multiplayer":true}}],
+                     "value":["--quickPlayMultiplayer","${quickPlayMultiplayer}"]}
+                ]}
+            }),
+            client_jar: PathBuf::new(),
+            classpath: vec![],
+            natives_dir: root.join("natives"),
+            assets_dir: root.join("assets"),
+            asset_index_id: "17".into(),
+            logging_config: None,
+            required_java_major: 21,
+        };
+        let config = LaunchConfig {
+            java: "never-run".into(),
+            username: "Player".into(),
+            uuid: None,
+            memory_mb: 1024,
+            width: 1536,
+            height: 864,
+            game_dir: root.join("game"),
+            server: None,
+            auth: None,
+            environment: vec![],
+            extra_game_args: vec![],
+            extra_jvm_args: vec![],
+        };
+        (version, GamePaths::new(root), config)
+    }
+
+    #[test]
+    fn world_is_one_argument_and_never_a_multiplayer_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let (version, paths, mut config) = fixture(temp.path());
+        let options = super::GameOptionsOverride {
+            world: Some("苔藓 小屋"),
+            fullscreen: true,
+        };
+        let prepared =
+            super::prepare_launch_with_options(&version, &paths, &config, options).unwrap();
+        let args = prepared.game_args;
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--quickPlaySingleplayer", "苔藓 小屋"])
+        );
+        assert!(args.iter().any(|v| v == "--quickPlayPath"));
+        assert!(!args.iter().any(|v| v == "--quickPlayMultiplayer"));
+        assert_eq!(
+            args.iter().filter(|v| v.as_str() == "--fullscreen").count(),
+            1
+        );
+        assert!(
+            args.windows(4)
+                .any(|pair| pair == ["--width", "1536", "--height", "864"])
+        );
+        let plain = super::prepare_launch(&version, &paths, &config).unwrap();
+        assert_eq!(plain.game_args, ["--width", "1536", "--height", "864"]);
+        for conflict in [
+            "--server=x",
+            "--quickPlayRealms",
+            "--quickPlayMultiplayer",
+            "--gameDir",
+            "--quickPlaySingleplayer",
+        ] {
+            config.extra_game_args = vec![conflict.into()];
+            assert!(
+                super::prepare_launch_with_options(&version, &paths, &config, options).is_err()
+            );
+        }
+        config.extra_game_args.clear();
+        config.server = Some("localhost".into());
+        assert!(super::prepare_launch_with_options(&version, &paths, &config, options).is_err());
+    }
+
+    #[test]
+    fn legacy_resolution_and_explicit_arguments_are_not_duplicated() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut version, paths, mut config) = fixture(temp.path());
+        config.extra_game_args = vec!["--width=1440".into(), "--fullscreen".into()];
+        let mut options = super::GameOptionsOverride {
+            fullscreen: true,
+            world: None,
+        };
+        let check = |version: &InstalledVersion| {
+            let args = super::prepare_launch_with_options(version, &paths, &config, options)
+                .unwrap()
+                .game_args;
+            assert_eq!(args, ["--height", "864", "--width=1440", "--fullscreen"]);
+        };
+        check(&version);
+        version.version_json = json!({"mainClass":"test.Main","minecraftArguments":""});
+        check(&version);
+        options.world = Some("World");
+        assert!(super::prepare_launch_with_options(&version, &paths, &config, options).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn priority_preserves_hidden_console_and_excludes_realtime() {
+        use super::GamePriority::*;
+        for (priority, flags) in [
+            (Low, 64),
+            (BelowNormal, 16384),
+            (Normal, 32),
+            (AboveNormal, 32768),
+            (High, 128),
+        ] {
+            assert_eq!(priority.creation_flags(), 0x08000000 | flags);
+        }
+        assert!(serde_json::from_str::<super::GamePriority>(r#""realtime""#).is_err());
+    }
 
     #[test]
     fn offline_uuid_is_stable_and_well_formed() {

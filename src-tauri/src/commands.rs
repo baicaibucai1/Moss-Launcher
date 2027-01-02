@@ -7,8 +7,7 @@ use launcher_core::{
     GamePaths, InstalledVersion, IsolationMode, LaunchConfig, LoaderKind, LoaderRef,
     MinecraftProfile, PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
     TaskId, TaskSnapshot, authenticate_with_device_code, find_java, http, inspect_java,
-    inspect_pack, microsoft_client_id, ping_server, prepare_launch, refresh_saved_account,
-    saved_profile, sign_out,
+    inspect_pack, microsoft_client_id, ping_server, refresh_saved_account, saved_profile, sign_out,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -72,9 +71,55 @@ pub struct JavaInstallResult {
     task_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LauncherVisibility {
+    #[default]
+    Keep,
+    Minimize,
+    Tray,
+    TrayAndRestore,
+}
+
+impl LauncherVisibility {
+    fn on_game_started(self, app: &AppHandle) -> bool {
+        if self == Self::Keep {
+            return false;
+        }
+        let Some(window) = app.get_webview_window("main") else {
+            return false;
+        };
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(true) {
+            return false;
+        }
+        let result = match self {
+            Self::Keep => return false,
+            Self::Minimize => window.minimize(),
+            Self::Tray | Self::TrayAndRestore if app.tray_by_id("main").is_some() => window.hide(),
+            Self::Tray | Self::TrayAndRestore => {
+                log::warn!("系统托盘不可用，保留启动器窗口");
+                return false;
+            }
+        };
+        if let Err(error) = result {
+            log::warn!("无法调整启动器窗口状态: {error}");
+            return false;
+        }
+        self == Self::TrayAndRestore
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchRequest {
+    instance_id: String,
+    #[serde(default)]
+    launcher_visibility: LauncherVisibility,
+    world: Option<String>,
+    #[serde(default)]
+    fullscreen: Option<bool>,
+    #[serde(default)]
+    priority: launcher_core::launch::GamePriority,
     username: String,
     memory_mb: u32,
     server: Option<String>,
@@ -1323,6 +1368,7 @@ pub async fn launch_game(
         };
         cancel.check()?;
         let mut instance = launch_state.active_instance()?;
+        validate_launch_target(&request, &instance.id, &instance.game_root)?;
         let diagnosis = if let Some(selection) = &request.mod_selection {
             report("checking", "checking", "正在核对模组和排查范围");
             Some(crate::diagnosis::Run::prepare(
@@ -1339,9 +1385,14 @@ pub async fn launch_game(
             .is_some_and(crate::diagnosis::Run::is_trial);
         let launch_account = if trial {
             anyhow::ensure!(
-                request.friend_room_id.is_none() && request.server.is_none(),
+                request.friend_room_id.is_none()
+                    && request.server.is_none()
+                    && request.world.is_none(),
                 "排查副本仅支持本地测试"
             );
+            None
+        } else if request.world.is_some() {
+            // A server account must never supply the identity of a local world.
             None
         } else if let Some(id) = request.friend_room_id {
             anyhow::ensure!(
@@ -1435,8 +1486,6 @@ pub async fn launch_game(
                 .unwrap_or(launcher_core::DEFAULT_MASTER_VOLUME),
         };
         cancel.check()?;
-        report("preferences", "preparing", "正在同步 Minecraft 游戏偏好");
-        launcher_core::configure_game_options(&instance_root, &game_options)?;
         let installed = prepare_instance_runtime(
             &client,
             &paths,
@@ -1476,7 +1525,21 @@ pub async fn launch_game(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
             .unwrap_or_default();
-        let mut prepared = prepare_launch(&installed, &paths, &config)?;
+        let mut prepared = launcher_core::launch::prepare_launch_with_options(
+            &installed,
+            &paths,
+            &config,
+            launcher_core::launch::GameOptionsOverride {
+                fullscreen: request.fullscreen.unwrap_or_default(),
+                world: request.world.as_deref(),
+            },
+        )?;
+        report("preferences", "preparing", "正在同步 Minecraft 游戏偏好");
+        launcher_core::game_options::configure_window_options(
+            &instance.game_root,
+            &game_options,
+            request.fullscreen,
+        )?;
         let tuning = crate::performance::tune(&instance, java.major, &mut prepared.jvm_args);
         if let Some(note) = &tuning.note {
             report("arguments", "preparing", note);
@@ -1495,7 +1558,10 @@ pub async fn launch_game(
         }
         report("launching", "launching", "正在创建 Minecraft 进程");
         cancel.check()?;
-        let mut child = prepared.spawn()?;
+        if let Some(world) = &request.world {
+            crate::backups::check_launch_world(&instance.game_root, world)?;
+        }
+        let mut child = prepared.spawn_with_priority(request.priority)?;
         let game_clock = std::time::Instant::now();
         let pid = child.id();
         if let Err(error) = launch_state.set_active_launch(ActiveLaunch {
@@ -1521,6 +1587,7 @@ pub async fn launch_game(
         );
 
         let busy = task.take_launch_guard();
+        let restore_window = request.launcher_visibility.on_game_started(&app_for_task);
         std::thread::spawn(move || {
             let _busy = busy;
             let result = child.wait();
@@ -1547,6 +1614,18 @@ pub async fn launch_game(
                         None
                     })
             });
+            // report_exit already restores the window on crashes.
+            if restore_window
+                && success
+                && crash.is_none()
+                && !launch_state
+                    .exit_requested
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && let Some(window) = app_for_task.get_webview_window("main")
+                && !window.is_visible().unwrap_or(true)
+            {
+                let _ = window.show();
+            }
             report_exit(
                 &app_for_task,
                 ExitedPayload {
@@ -1875,6 +1954,31 @@ fn recover_instance_before_launch(root: &std::path::Path) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn validate_launch_target(
+    request: &LaunchRequest,
+    active_id: &str,
+    root: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        request.instance_id == active_id,
+        "当前实例已切换，请重新启动"
+    );
+    if let Some(world) = &request.world {
+        anyhow::ensure!(
+            request.server.is_none()
+                && request.friend_room_id.is_none()
+                && request.friend_instance_id.is_none()
+                && !request
+                    .mod_selection
+                    .as_ref()
+                    .is_some_and(crate::diagnosis::Selection::is_trial),
+            "单人存档不能与联机目标或排查副本同时启动"
+        );
+        crate::backups::check_launch_world(root, world)?;
+    }
+    Ok(())
+}
+
 fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest, String> {
     request.username = request.username.trim().to_string();
     if request.username.is_empty() || request.username.chars().count() > 16 {
@@ -1929,8 +2033,52 @@ mod tests {
         validate_server_sync_write_target,
     };
 
+    #[test]
+    fn launch_contract_rejects_stale_instances_and_mixed_world_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let world_dir = root.join("saves/我的 世界");
+        std::fs::create_dir_all(&world_dir).unwrap();
+        let mut req: LaunchRequest = serde_json::from_value(serde_json::json!({
+            "instanceId":"active","world":"我的 世界","username":"Player","memoryMb":2048,
+            "width":1366, "height":768, "priority":"aboveNormal","fullscreen":true,
+        }))
+        .unwrap();
+        assert_eq!(
+            req.priority,
+            launcher_core::launch::GamePriority::AboveNormal
+        );
+        assert_eq!(req.fullscreen, Some(true));
+        assert_eq!(req.launcher_visibility, super::LauncherVisibility::Keep);
+        let valid =
+            |req: &LaunchRequest| super::validate_launch_target(req, "active", root).is_ok();
+        assert!(!valid(&req));
+        std::fs::write(world_dir.join("level.dat"), b"data").unwrap();
+        assert!(valid(&req));
+        assert!(super::validate_launch_target(&req, "previous", root).is_err());
+        req.server = Some("localhost".into());
+        assert!(!valid(&req));
+        req.server = None;
+        req.friend_room_id = Some(12);
+        assert!(!valid(&req));
+        req.friend_room_id = None;
+        req.mod_selection =
+            Some(serde_json::from_value(serde_json::json!({"key":"id","disabled":[]})).unwrap());
+        assert!(!valid(&req));
+        req.mod_selection = None;
+        for name in ["../x", r"..\x", ".", "CON", "-server", "", "我的 世界."] {
+            req.world = Some(name.into());
+            assert!(!valid(&req));
+        }
+    }
+
     fn request(username: &str) -> LaunchRequest {
         LaunchRequest {
+            instance_id: "local".into(),
+            launcher_visibility: Default::default(),
+            world: None,
+            fullscreen: None,
+            priority: Default::default(),
             username: username.to_string(),
             memory_mb: 2048,
             server: Some("  ".to_string()),

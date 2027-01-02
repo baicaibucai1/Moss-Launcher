@@ -37,6 +37,36 @@
 }
 .library-body > button { justify-self: start; }
 .library-row > :first-child { flex: 1; min-width: 0; }
+.library-row.world-row { flex-wrap: wrap; row-gap: 6px; }
+.library-row.world-row > strong { flex: 1 0 105px; }
+.world-item { padding-block: 10px; border-top: 1px solid var(--border); }
+.world-details { font-size: 13px; margin-top: 6px; }
+.world-details summary { color: var(--muted); cursor: pointer; width: fit-content; }
+.world-details dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 18px;
+  background: var(--surface-soft);
+  padding: 12px 14px;
+  margin: 8px 0;
+  border-radius: 8px;
+}
+.world-details dt { color: var(--muted); }
+.world-details dd { margin: 0; user-select: text; }
+.world-transfer { display: grid; gap: 10px; padding: 14px; background: var(--surface-soft); border-radius: 10px; }
+.world-transfer input {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--border-strong);
+  padding: 9px 12px;
+  border-radius: 8px;
+  font: inherit;
+  background: var(--surface);
+  color: inherit;
+}
+.world-transfer .library-row > :first-child { flex: none; }
+.world-transfer .library-row { justify-content: end; }
 .library-record { border-top: 1px solid var(--border); padding-top: 10px; }
 .library-body p, .library-result { margin: 0; color: var(--muted); line-height: 1.55; font-size: 13px; }
 .library-toggle input { width: 16px; height: 16px; flex-shrink: 0; }

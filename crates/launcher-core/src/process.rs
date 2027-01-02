@@ -1,7 +1,7 @@
 use std::process::Command;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(crate) fn hide_console_window(command: &mut Command) {
     #[cfg(windows)]

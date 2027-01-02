@@ -46,6 +46,14 @@ pub fn normalize_game_language(value: &str) -> Result<String> {
 }
 
 pub fn configure_game_options(game_dir: &Path, options: &GameOptions) -> Result<()> {
+    configure_window_options(game_dir, options, None)
+}
+
+pub fn configure_window_options(
+    game_dir: &Path,
+    options: &GameOptions,
+    fullscreen: Option<bool>,
+) -> Result<()> {
     let options = options.clone().normalized()?;
     crate::paths::safe_absolute_directory(game_dir)
         .with_context(|| format!("创建游戏目录 {} 失败", game_dir.display()))?;
@@ -79,7 +87,7 @@ pub fn configure_game_options(game_dir: &Path, options: &GameOptions) -> Result<
                 .with_context(|| format!("读取游戏设置 {} 失败", options_path.display()));
         }
     };
-    let values = [
+    let mut values = vec![
         ("lang", options.language),
         (
             "mouseSensitivity",
@@ -90,6 +98,11 @@ pub fn configure_game_options(game_dir: &Path, options: &GameOptions) -> Result<
             format_option_number(options.master_volume),
         ),
     ];
+    // A previous in-game fullscreen choice survives even without --fullscreen.
+    // Leave it untouched unless the user explicitly overrides the window mode.
+    if let Some(value) = fullscreen {
+        values.push(("fullscreen", value.to_string()));
+    }
     let updated = upsert_options(&content, &values);
     if updated == content {
         return Ok(());
@@ -188,6 +201,20 @@ mod tests {
             language: "zh_cn".to_string(),
             mouse_sensitivity: 0.65,
             master_volume: 0.4,
+        }
+    }
+
+    #[test]
+    fn explicit_window_mode_overrides_saved_fullscreen_but_default_preserves_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("options.txt");
+        fs::write(&path, "fullscreen:true\nfov:0.7\n").unwrap();
+        for (mode, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+            super::configure_window_options(tmp.path(), &options(), mode).unwrap();
+            let contents = fs::read_to_string(&path).unwrap();
+            assert!(contents.contains(&format!("fullscreen:{expected}")));
+            assert_eq!(contents.matches("fullscreen:").count(), 1);
+            assert!(contents.contains("fov:0.7"));
         }
     }
 

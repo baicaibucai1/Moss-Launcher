@@ -1,0 +1,28 @@
+.launch-size { display: grid; min-width: 0; gap: 8px; }
+.launch-size > div {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 12px;
+}
+.launch-size label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.launch-size input {
+  flex: 1 1 72px;
+  min-width: 0;
+  color: inherit;
+  background: var(--surface);
+  font: inherit;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  font-variant-numeric: tabular-nums;
+}
+.launch-size small { color: var(--muted); }
+.launch-size input[aria-invalid=true] { border-color: var(--orange); }
+.launch-size small[role=alert], .priority-warning { color: var(--highlight); }

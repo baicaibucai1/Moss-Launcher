@@ -2,14 +2,14 @@ import type { GameInstance } from "../api";
 import type { GameLanguage, Settings } from "../types";
 import { isGameLanguage, loadUnitPreference } from "./settings";
 
-export const windowSizes = ["1280×720", "1600×900", "1920×1080", "2560×1440"] as const;
-export type InstancePreferences = {
+import { normalizeDisplay, resolveDisplay, type LaunchDisplay } from "./launchDisplay";
+
+export type InstancePreferences = Partial<LaunchDisplay> & {
   memoryMode?: "auto" | "manual";
   memoryMb?: number;
   language?: GameLanguage;
   masterVolume?: number;
   mouseSensitivity?: number;
-  windowSize?: (typeof windowSizes)[number];
 };
 
 export type InstancePreferencePart = "preferences" | "isolation";
@@ -68,10 +68,7 @@ export function normalizePreferences(
       normalized[option] = loadUnitPreference(prefs[option], 0);
     }
   }
-  if (prefs.windowSize && windowSizes.includes(prefs.windowSize)) {
-    normalized.windowSize = prefs.windowSize;
-  }
-  return normalized;
+  return { ...normalized, ...normalizeDisplay(prefs) };
 }
 
 function parsePreferences(raw: string | null): InstancePreferences {
@@ -128,7 +125,10 @@ export function preferencesEqual(
     a.language === b.language &&
     a.masterVolume === b.masterVolume &&
     a.mouseSensitivity === b.mouseSensitivity &&
-    a.windowSize === b.windowSize
+    a.windowSize === b.windowSize &&
+    a.fullscreen === b.fullscreen &&
+    a.launcherVisibility === b.launcherVisibility &&
+    a.priority === b.priority
   );
 }
 
@@ -145,10 +145,8 @@ export function writePreferences(id: GameInstance["id"], prefs: InstancePreferen
 }
 
 export function effectivePreferences(settings: Settings, prefs: InstancePreferences) {
-  const [width, height] = (prefs.windowSize ?? windowSizes[0]).split("×").map(Number);
   return {
-    width,
-    height,
+    ...resolveDisplay(settings, prefs),
     memoryMode: prefs.memoryMode ?? settings.memoryMode,
     memoryMb: prefs.memoryMb ?? settings.memoryMb,
     language: prefs.language ?? settings.language,

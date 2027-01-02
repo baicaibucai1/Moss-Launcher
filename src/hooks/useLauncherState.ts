@@ -28,6 +28,7 @@ import {
   listTasks,
   listServerAccounts,
   renameInstance,
+  selectJavaRuntime,
   signInMicrosoft,
   signOutMicrosoft,
   subscribeToLauncherEvents,
@@ -265,6 +266,7 @@ function taskBusyState(kind: string): BusyState {
 
 export interface DiagnosisSession {
   instanceId: string;
+  world?: string;
   report?: ModDiagnosis;
   error?: string;
   crash?: CrashReport | null;
@@ -325,6 +327,7 @@ export interface LauncherController {
     isolation: GameInstance["isolation"],
   ) => Promise<InstancePreferencesSaveResult>;
   refreshInstanceState: (id: string) => Promise<InstanceStateRefreshResult>;
+  setInstanceJava: (instance: GameInstance, runtimeId: string | null) => Promise<void>;
   instanceBusy: boolean;
   instanceError: string | null;
   clearInstanceError: () => void;
@@ -340,6 +343,7 @@ export interface LauncherController {
   refreshServerSync: (addressOverride?: string) => Promise<void>;
   handleSync: () => Promise<void>;
   handleLaunch: (friendRoomId?: number) => Promise<void>;
+  launchWorld: (world: string) => Promise<void>;
   handleInstallJava: (major?: number) => Promise<boolean>;
   handleMicrosoftSignIn: () => Promise<void>;
   handleMicrosoftSignOut: () => Promise<void>;
@@ -1780,14 +1784,15 @@ export function useLauncherState(): LauncherController {
     }
   }, [activeInstance, busy, phase, instanceBusy, tauriRuntime]);
 
-  const handleLaunch = useCallback(async (friendRoomId?: number, reviewed?: DiagnosisSession, disabled?: string[]) => {
+  const handleLaunch = useCallback(async (friendRoomId?: number, reviewed?: DiagnosisSession, disabled?: string[], world?: string) => {
+    const useInstanceServer = friendRoomId === undefined && !disabled && world === undefined;
     if (
       activeInstance?.installState !== "ready" ||
       !tauriRuntime ||
       busy ||
       instanceBusy ||
       phase !== "idle" ||
-      (friendRoomId === undefined && !disabled && (
+      (useInstanceServer && (
         serverAddressPending ||
         serverSync.phase === "probing" ||
         serverSync.phase === "update" ||
@@ -1798,7 +1803,7 @@ export function useLauncherState(): LauncherController {
     }
 
     const username = (
-      (friendRoomId === undefined && !disabled ? serverAccount?.account.playerName : undefined) ??
+      (useInstanceServer ? serverAccount?.account.playerName : undefined) ??
       accountProfile?.name ??
       settings.username
     ).trim();
@@ -1830,7 +1835,7 @@ export function useLauncherState(): LauncherController {
       const unchanged = inspection?.baseline && !inspection.added.length && !inspection.changed.length && !inspection.removed.length;
       if (!inspection || inspection.incomplete || inspection.issues.some(issue => issue.blocking) ||
           (!unchanged && (inspection.issues.length || inspection.rendering.length))) {
-        setDiagnosis({ instanceId: activeInstance.id, report: inspection, error: warning, friendRoomId, beforeLaunch: true });
+        setDiagnosis({ instanceId: activeInstance.id, report: inspection, error: warning, friendRoomId, world, beforeLaunch: true });
         setPhase("idle");
         setBusy(null);
         return;
@@ -1847,6 +1852,11 @@ export function useLauncherState(): LauncherController {
 
     try {
       const result = await launchGame({
+        instanceId: activeInstance.id,
+        world,
+        fullscreen: launchPreferences.fullscreen,
+        priority: launchPreferences.priority,
+        launcherVisibility: launchPreferences.launcherVisibility,
         username,
         memoryMb: resolveMemoryMb(
           launchPreferences,
@@ -1854,7 +1864,7 @@ export function useLauncherState(): LauncherController {
           systemMemory?.availableMb,
         ),
         modSelection: inspection ? { key: inspection.key, disabled } : undefined,
-        server: friendRoomId === undefined && !disabled ? activeServerAddress || null : null,
+        server: useInstanceServer ? activeServerAddress || null : null,
         friendRoomId,
         friendInstanceId: friendRoomId === undefined ? undefined : activeInstance.id,
         width: launchPreferences.width,
@@ -2177,6 +2187,25 @@ export function useLauncherState(): LauncherController {
       return { ok: true };
     } catch (reason) {
       return { ok: false, error: errorDetail(reason) };
+    }
+  }
+
+  async function setInstanceJava(instance: GameInstance, runtimeId: string | null) {
+    if (activeInstance?.id !== instance.id || !tauriRuntime || busy || phase !== "idle" ||
+        serverAddressPending || saveInFlightRef.current || instanceOperationActive.current) {
+      throw Error("实例已切换或有任务正在进行，请稍后重试。");
+    }
+    instanceOperationActive.current = true;
+    setInstanceBusy(true);
+    try {
+      await selectJavaRuntime(instance, runtimeId);
+      const refreshed = await refreshBackendStateUnlocked(instance.id, instance);
+      if (refreshed.errors.length) {
+        throw Error("Java 已保存，刷新状态失败。" + refreshed.errors.join("，"));
+      }
+    } finally {
+      instanceOperationActive.current = false;
+      setInstanceBusy(false);
     }
   }
 
@@ -2710,7 +2739,7 @@ export function useLauncherState(): LauncherController {
     closeDiagnosis: () => setDiagnosis(null),
     clearTrialResult: () => setDiagnosis(value => value && ({ ...value, result: undefined, error: undefined })),
     runChecked: async (disabled) => {
-      if (diagnosis) await handleLaunch(disabled ? undefined : diagnosis.friendRoomId, diagnosis, disabled);
+      if (diagnosis) await handleLaunch(disabled ? undefined : diagnosis.friendRoomId, diagnosis, disabled, disabled ? undefined : diagnosis.world);
     },
     dismissCrash: () => {
       if (gameCrash) void dismissGameCrash(gameCrash).catch(() => undefined);
@@ -2747,6 +2776,7 @@ export function useLauncherState(): LauncherController {
     launchPreferences,
     saveInstancePreferences,
     refreshInstanceState,
+    setInstanceJava,
     instanceBusy,
     instanceError,
     clearInstanceError,
@@ -2762,6 +2792,7 @@ export function useLauncherState(): LauncherController {
     refreshServerSync,
     handleSync,
     handleLaunch,
+    launchWorld: (world) => handleLaunch(undefined, undefined, undefined, world),
     handleInstallJava,
     handleMicrosoftSignIn,
     handleMicrosoftSignOut,
